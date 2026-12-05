@@ -2,6 +2,7 @@
 
 #include <tracktion_engine/tracktion_engine.h>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -9,12 +10,15 @@
 namespace te = tracktion;
 
 /**
-    Loudness and stereo analysis of what the Main output plays.
+    Loudness and stereo analysis of what the Main output plays, and mono audition.
 
     A Tap, on the audio thread, K-weights the signal (ITU-R BS.1770) and hands on one summary
     for each 100 ms, plus a thinned-out stream of sample pairs for the vectorscope. update(),
     on the message thread, turns them into momentary (400 ms), short-term (3 s) and gated
     integrated loudness in LUFS, the highest sample peak, and the stereo correlation.
+
+    Mono audition sums what you hear to mono after it has been measured. It is for listening
+    only: bounces and exports don't go through the tap.
 */
 class MasterAnalysis
 {
@@ -30,6 +34,8 @@ public:
         void prepare(double sampleRate);
         /** right may be the same as left for a mono signal. */
         void process(const float* left, const float* right, int numSamples);
+        /** Mono audition: fades between stereo and (L + R) / 2 on both sides, in place. */
+        void monitor(float* left, float* right, int numSamples);
 
     private:
         struct Biquad
@@ -48,6 +54,7 @@ public:
         int blockLength = 4800, filled = 0, scopeStep = 4, scopeCount = 0;
         double weightedL = 0, weightedR = 0, ll = 0, rr = 0, lr = 0;
         float peak = 0;
+        float mono = 0, monoStep = 0.002f;   // 0 stereo .. 1 mono, and how far it moves each sample
     };
 
     /** Collects what the taps have measured. Call it regularly from the message thread.
@@ -55,6 +62,9 @@ public:
     void update(bool integrate);
     /** Starts the integrated loudness and the peak again. */
     void reset();
+
+    void setMonoAudition(bool on) { monoAudition = on; }
+    bool isMonoAudition() const { return monoAudition; }
 
     static constexpr float kSilence = -100.0f;   // the loudness of nothing, in LUFS
     float getMomentary() const { return momentary; }
@@ -81,6 +91,8 @@ private:
     void pushScope(float left, float right);
     void addBlock(const Block&, bool integrate);
     float computeIntegrated() const;
+
+    std::atomic<bool> monoAudition { false };
 
     // Audio thread -> message thread.
     juce::AbstractFifo blockFifo { 128 };

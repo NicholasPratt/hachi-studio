@@ -19,7 +19,7 @@ namespace
         TapNode(std::shared_ptr<MasterAnalysis> a, std::unique_ptr<te::graph::Node> in)
             : analysis(std::move(a)), input(std::move(in)), tap(*analysis)
         {
-            setOptimisations({ te::graph::ClearBuffers::no, te::graph::AllocateAudioBuffer::no });
+            setOptimisations({ te::graph::ClearBuffers::no, te::graph::AllocateAudioBuffer::yes });
         }
 
         te::graph::NodeProperties getNodeProperties() override
@@ -37,19 +37,22 @@ namespace
         void process(ProcessContext& pc) override
         {
             auto source = input->getProcessedOutput();
-            setAudioOutput(input.get(), source.audio);
+            auto& out = pc.buffers.audio;
+            choc::buffer::copy(out, source.audio);
             if (input->numOutputNodes == 1)
                 pc.buffers.midi.swapWith(source.midi);
             else
                 pc.buffers.midi.copyFrom(source.midi);
 
-            const auto channels = (int) source.audio.getNumChannels();
-            const auto frames = (int) source.audio.getNumFrames();
+            const auto channels = (int) out.getNumChannels();
+            const auto frames = (int) out.getNumFrames();
             if (channels == 0 || frames == 0)
                 return;
-            const float* left = source.audio.getChannel(0).data.data;
-            const float* right = channels > 1 ? source.audio.getChannel(1).data.data : left;
-            tap.process(left, right, frames);
+            float* left = out.getChannel(0).data.data;
+            float* right = channels > 1 ? out.getChannel(1).data.data : left;
+            tap.process(left, right, frames);   // what the mix is
+            if (channels > 1)
+                tap.monitor(left, right, frames);   // what you hear
         }
 
     private:
@@ -101,6 +104,8 @@ void MasterAnalysis::Tap::prepare(double sampleRate)
     }
     blockLength = juce::jmax(1, juce::roundToInt(sampleRate * 0.1));
     scopeStep = juce::jmax(1, juce::roundToInt(sampleRate / 12000.0));
+    monoStep = (float) (1.0 / juce::jmax(1.0, sampleRate * 0.01));   // 10 ms between stereo and mono
+    mono = analysis.isMonoAudition() ? 1.0f : 0.0f;
     filled = scopeCount = 0;
     weightedL = weightedR = ll = rr = lr = 0;
     peak = 0;
@@ -133,6 +138,21 @@ void MasterAnalysis::Tap::process(const float* left, const float* right, int num
             weightedL = weightedR = ll = rr = lr = 0;
             peak = 0;
         }
+    }
+}
+
+void MasterAnalysis::Tap::monitor(float* left, float* right, int numSamples)
+{
+    const float target = analysis.isMonoAudition() ? 1.0f : 0.0f;
+    if (juce::exactlyEqual(mono, 0.0f) && juce::exactlyEqual(target, 0.0f))
+        return;
+    for (int i = 0; i < numSamples; ++i)
+    {
+        if (!juce::exactlyEqual(mono, target))
+            mono = target > mono ? juce::jmin(target, mono + monoStep) : juce::jmax(target, mono - monoStep);
+        const float l = left[i], r = right[i], sum = 0.5f * (l + r);
+        left[i] = l + mono * (sum - l);
+        right[i] = r + mono * (sum - r);
     }
 }
 

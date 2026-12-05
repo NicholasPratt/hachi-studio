@@ -95,6 +95,7 @@ private:
     juce::TextButton reverb { "Reverb" }, toMain { "Main" }, toBus2 { "Bus 2" };
     InsertSlots inserts;
     juce::TextButton mute { "M" }, solo { "S" };   // the buses
+    juce::TextButton mono { "MONO" };              // Main
     juce::Slider fader;
     juce::Label faderValue;
     LevelMeter meter { true, true };

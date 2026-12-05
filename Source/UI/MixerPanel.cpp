@@ -619,6 +619,15 @@ OutputStrip::OutputStrip(AudioEngine& e, Project& p, int mixerIndex)
         addAndMakeVisible(mute);
         addAndMakeVisible(solo);
     }
+    else
+    {
+        mono.setClickingTogglesState(true);
+        mono.setColour(juce::TextButton::buttonOnColourId, Theme::mute);   // a warning: it's easy to forget
+        mono.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+        mono.setTooltip("Hear the mix in mono, to check it holds up on one speaker. Only what you hear: bounces stay stereo");
+        mono.onClick = [this] { engine.getMasterAnalysis().setMonoAudition(mono.getToggleState()); };
+        addAndMakeVisible(mono);
+    }
 
     setupFader(fader, faderValue);
     meter.signalColour = colour;
@@ -655,6 +664,8 @@ void OutputStrip::refresh()
         mute.setToggleState(params.mute.load(), juce::dontSendNotification);
         solo.setToggleState(params.solo.load(), juce::dontSendNotification);
     }
+    else
+        mono.setToggleState(engine.getMasterAnalysis().isMonoAudition(), juce::dontSendNotification);
     sync(fader, params.volumeDb.load());
     const auto text = dbText(fader.getValue());
     if (faderValue.getText() != text)
@@ -693,14 +704,16 @@ void OutputStrip::resized()
     }
     r.removeFromTop(4);
     inserts.setBounds(r.removeFromTop(InsertSlots::preferredHeight()).reduced(2, 0));
-    r.removeFromTop(isBus ? 4 : 8);
+    r.removeFromTop(4);
+    auto buttons = r.removeFromTop(20);
     if (isBus)
     {
-        auto buttons = r.removeFromTop(20);
         mute.setBounds(buttons.removeFromLeft(buttons.getWidth() / 2).reduced(2, 0));
         solo.setBounds(buttons.reduced(2, 0));
-        r.removeFromTop(6);
     }
+    else
+        mono.setBounds(buttons.reduced(2, 0));
+    r.removeFromTop(6);
 
     const auto valueRow = r.removeFromBottom(14);
     if (bus1)

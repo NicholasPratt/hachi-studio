@@ -5347,6 +5347,40 @@ public:
             // A left-only tone: 3 dB quieter than the same tone on both sides.
             expectWithinAbsoluteError(analysis.getMomentary(), -26.0f, 0.1f);
         }
+
+        beginTest("Mono audition fades to (L + R) / 2 on both sides and back, without a jump");
+        {
+            MasterAnalysis analysis;
+            MasterAnalysis::Tap tap(analysis);
+            tap.prepare(rate);
+            const int n = (int) (rate * 0.02);   // longer than the 10 ms fade
+            std::vector<float> left((size_t) n), right((size_t) n);
+            const auto run = [&]
+            {
+                std::fill(left.begin(), left.end(), 0.8f);
+                std::fill(right.begin(), right.end(), 0.2f);
+                tap.monitor(left.data(), right.data(), n);
+            };
+
+            run();
+            expectEquals(left.back(), 0.8f, "stereo while it's off");
+            expectEquals(right.back(), 0.2f);
+
+            analysis.setMonoAudition(true);
+            run();
+            expectWithinAbsoluteError(left.front(), 0.8f, 0.01f, "it fades rather than jumps");
+            expectWithinAbsoluteError(left.back(), 0.5f, 1.0e-5f, "mono");
+            expectWithinAbsoluteError(right.back(), 0.5f, 1.0e-5f);
+            float biggestStep = 0.0f;
+            for (int i = 1; i < n; ++i)
+                biggestStep = juce::jmax(biggestStep, std::abs(left[(size_t) i] - left[(size_t) i - 1]));
+            expect(biggestStep < 0.001f, "smoothly");
+
+            analysis.setMonoAudition(false);
+            run();
+            expectWithinAbsoluteError(left.back(), 0.8f, 1.0e-5f, "and back to stereo");
+            expectWithinAbsoluteError(right.back(), 0.2f, 1.0e-5f);
+        }
     }
 };
 static MasterAnalysisTests masterAnalysisTests;
