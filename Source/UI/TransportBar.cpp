@@ -20,7 +20,7 @@ void SongTitle::paintButton(juce::Graphics& g, bool highlighted, bool down)
         g.fillRoundedRectangle(getLocalBounds().toFloat(), 4.0f);
     }
     g.setColour(Theme::text);
-    g.setFont(Theme::font(14.0f, true));
+    g.setFont(Theme::heading(14.0f));
     g.drawFittedText(text, getLocalBounds().reduced(5, 1), juce::Justification::centredLeft, 1, 0.7f);
 }
 

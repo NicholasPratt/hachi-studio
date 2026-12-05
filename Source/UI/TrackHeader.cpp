@@ -52,7 +52,7 @@ void applyInputSelection(const juce::ComboBox& box, TrackParams& p)
 TrackHeader::TrackHeader(AudioEngine& e, Project& pr, int trackIndex)
     : engine(e), project(pr), index(trackIndex), params(e.getTrack(trackIndex))
 {
-    name.setFont(Theme::font(13.0f, true));
+    name.setFont(Theme::heading(13.0f));
     name.setEditable(false, true, false);
     name.setTooltip("Double-click to rename");
     name.onTextChange = [this]
@@ -120,7 +120,6 @@ TrackHeader::TrackHeader(AudioEngine& e, Project& pr, int trackIndex)
     volume.setScrollWheelEnabled(false);
     volume.setPopupDisplayEnabled(true, true, nullptr);
     volume.textFromValueFunction = dbText;
-    volume.setColour(juce::Slider::trackColourId, juce::Colour(params.colour));
     volume.onValueChange = [this] { params.volumeDb = (float) volume.getValue(); };
     volume.onDragEnd = [this] { project.markDirty(); };
     addAndMakeVisible(volume);
@@ -496,6 +495,13 @@ void TrackHeader::setInputs(const std::vector<AudioEngine::Input>& inputs)
 
 void TrackHeader::refresh()
 {
+    const juce::Colour ink(params.colour);
+    if (meter.signalColour != ink || !volume.isColourSpecified(juce::Slider::trackColourId))
+    {
+        meter.signalColour = ink;
+        volume.setColour(juce::Slider::trackColourId, ink);
+        pan.setColour(juce::Slider::rotarySliderFillColourId, ink);
+    }
     if (!name.isBeingEdited() && name.getText() != params.name)
         name.setText(params.name, juce::dontSendNotification);
 

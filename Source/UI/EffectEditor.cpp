@@ -37,6 +37,9 @@ class ControlView : public EffectControls::Item
 public:
     ControlView(EffectPlugin& e, const EffectPlugin::Control& c) : effect(e), param(*c.param), kind(c.kind)
     {
+        auto* track = effect.getOwnerTrack();
+        auto ink = track != nullptr ? track->getColour() : Theme::accent;
+        if (ink.isTransparent()) ink = Theme::accent;
         cells = c.cells;
         using Kind = EffectPlugin::Control::Kind;
         name.setText(c.label.isNotEmpty() ? c.label : param.getParameterName(), juce::dontSendNotification);
@@ -52,7 +55,7 @@ public:
             slider.setNormalisableRange({ (double) r.start, (double) r.end, (double) r.interval, (double) r.skew });
             slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
             slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-            slider.setColour(juce::Slider::rotarySliderFillColourId, Theme::accent);
+            slider.setColour(juce::Slider::rotarySliderFillColourId, ink);
             slider.setScrollWheelEnabled(false);
             slider.textFromValueFunction = [this](double v) { return param.valueToString((float) v); };
             if (auto def = param.getDefaultValue())
@@ -83,7 +86,7 @@ public:
         else
         {
             toggle.setClickingTogglesState(false);
-            toggle.setColour(juce::TextButton::buttonOnColourId, Theme::accent);
+            toggle.setColour(juce::TextButton::buttonOnColourId, ink);
             toggle.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
             toggle.onClick = [this] { change(param.getCurrentValue() >= 0.5f ? 0.0f : 1.0f); };
             addAndMakeVisible(toggle);
@@ -428,7 +431,7 @@ void EffectControls::resized()
 void EffectControls::paint(juce::Graphics& g)
 {
     const int columns = columnsFor(getWidth());
-    const auto font = Theme::font(10.0f, true);
+    const auto font = Theme::heading(10.0f);
     g.setFont(font);
     int y = 0;
     for (auto& row : rows)

@@ -475,7 +475,6 @@ ChannelStrip::ChannelStrip(AudioEngine& e, Project& p, int trackIndex)
     addAndMakeVisible(solo);
 
     setupFader(fader, faderValue);
-    fader.setColour(juce::Slider::trackColourId, juce::Colour(params.colour));
     bind(fader, project, [this](float v) { params.volumeDb = v; });
     addAndMakeVisible(fader);
     addAndMakeVisible(faderValue);
@@ -485,6 +484,16 @@ ChannelStrip::ChannelStrip(AudioEngine& e, Project& p, int trackIndex)
 
 void ChannelStrip::refresh()
 {
+    const juce::Colour ink(params.colour);
+    if (meter.signalColour != ink || !fader.isColourSpecified(juce::Slider::trackColourId))
+    {
+        meter.signalColour = ink;
+        for (auto* knob : { &lowCut, &highCut, &midFreq, &midGain, &send1, &send2, &pan })
+            knob->slider.setColour(juce::Slider::rotarySliderFillColourId, ink);
+        for (auto* button : { &mute, &solo })
+            button->setColour(juce::TextButton::buttonOnColourId, ink);
+        fader.setColour(juce::Slider::trackColourId, ink);
+    }
     sync(lowCut.slider, params.lowCut.load());
     sync(highCut.slider, params.highCut.load());
     sync(midFreq.slider, params.midFreq.load());
@@ -517,7 +526,7 @@ void ChannelStrip::paint(juce::Graphics& g)
     g.fillRect(2, 0, getWidth() - 4, 3);
 
     g.setColour(Theme::text);
-    g.setFont(Theme::font(11.0f, true));
+    g.setFont(Theme::heading(12.0f));
     g.drawText(params.name, getLocalBounds().withHeight(22).withTrimmedTop(4).reduced(4, 0),
                juce::Justification::centred, true);
 }
@@ -603,8 +612,8 @@ OutputStrip::OutputStrip(AudioEngine& e, Project& p, int mixerIndex)
 
     if (isBus)
     {
-        styleToggle(mute, Theme::mute, params.mute, project);
-        styleToggle(solo, Theme::solo, params.solo, project);
+        styleToggle(mute, colour, params.mute, project);
+        styleToggle(solo, colour, params.solo, project);
         mute.setTooltip("Mute this bus");
         solo.setTooltip("Solo this bus: hear only what goes through it.\nSolo a track as well to hear it alone through the bus, along with its direct sound");
         addAndMakeVisible(mute);
@@ -612,6 +621,7 @@ OutputStrip::OutputStrip(AudioEngine& e, Project& p, int mixerIndex)
     }
 
     setupFader(fader, faderValue);
+    meter.signalColour = colour;
     fader.setColour(juce::Slider::trackColourId, colour);
     bind(fader, p, [this](float v) { params.volumeDb = v; });
     addAndMakeVisible(fader);
@@ -658,7 +668,7 @@ void OutputStrip::paint(juce::Graphics& g)
     g.setColour(colour);
     g.fillRect(2, 0, getWidth() - 4, 3);
     g.setColour(Theme::text);
-    g.setFont(Theme::font(11.0f, true));
+    g.setFont(Theme::heading(12.0f));
     g.drawText(name, getLocalBounds().withHeight(22).withTrimmedTop(4),
                juce::Justification::centred, false);
 }

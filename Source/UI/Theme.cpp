@@ -53,7 +53,9 @@ void DawLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& butto
         colour = colour.brighter(0.08f);
 
     g.setColour(colour);
-    g.fillRoundedRectangle(bounds, 4.0f);
+    g.fillRoundedRectangle(bounds, 2.0f);
+    g.setColour(button.hasKeyboardFocus(false) ? Theme::text : Theme::outline);
+    g.drawRoundedRectangle(bounds, 2.0f, 1.0f);
 }
 
 juce::Font DawLookAndFeel::getTextButtonFont(juce::TextButton&, int buttonHeight)
@@ -70,27 +72,30 @@ void DawLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int w, in
     const float lineW = juce::jmax(2.0f, radius * 0.2f);
     const float arcR = radius - lineW * 0.5f;
 
-    juce::Path track;
-    track.addCentredArc(centre.x, centre.y, arcR, arcR, 0.0f, startAngle, endAngle, true);
-    g.setColour(slider.findColour(juce::Slider::rotarySliderOutlineColourId));
-    g.strokePath(track, juce::PathStrokeType(lineW, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-    // Bipolar controls (pan, gain) fill from the centre.
-    const bool bipolar = slider.getMinimum() < 0.0 && slider.getMaximum() > 0.0;
-    const float zeroPos = bipolar ? (float) slider.valueToProportionOfLength(0.0) : 0.0f;
-    const float from = startAngle + zeroPos * (endAngle - startAngle);
-    const float to = startAngle + pos * (endAngle - startAngle);
-
-    if (std::abs(to - from) > 0.001f)
+    if (arcR <= 0.0f) return;
+    const auto ink = slider.findColour(juce::Slider::rotarySliderFillColourId)
+                           .withMultipliedAlpha(slider.isEnabled() ? 1.0f : 0.4f);
+    const bool bipolar = slider.getMinimum() < 0 && slider.getMaximum() > 0;
+    const float origin = bipolar ? (float) slider.valueToProportionOfLength(0) : 0.0f;
+    const float sweep = endAngle - startAngle;
+    const float to = startAngle + pos * sweep;
+    const int count = juce::jlimit(7, 24, juce::roundToInt(arcR * 0.9f));
+    for (int i = 0; i < count; ++i)
     {
-        juce::Path value;
-        value.addCentredArc(centre.x, centre.y, arcR, arcR, 0.0f, juce::jmin(from, to), juce::jmax(from, to), true);
-        g.setColour(slider.findColour(juce::Slider::rotarySliderFillColourId).withMultipliedAlpha(slider.isEnabled() ? 1.0f : 0.4f));
-        g.strokePath(value, juce::PathStrokeType(lineW, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        const float mid = ((float) i + 0.5f) / (float) count;
+        const float halfSegment = 0.38f / (float) count;
+        juce::Path segment;
+        segment.addCentredArc(centre.x, centre.y, arcR, arcR, 0.0f,
+                              startAngle + sweep * (mid - halfSegment),
+                              startAngle + sweep * (mid + halfSegment), true);
+        g.setColour(mid >= std::min(origin, pos) && mid <= std::max(origin, pos)
+                        ? ink : Theme::control.interpolatedWith(ink, 0.23f));
+        g.strokePath(segment, juce::PathStrokeType(lineW));
     }
-
+    g.setColour(Theme::control);
+    g.fillEllipse(bounds.withSizeKeepingCentre(arcR * 1.55f, arcR * 1.55f));
     const auto tip = centre.getPointOnCircumference(arcR * 0.65f, to);
-    g.setColour(Theme::text);
+    g.setColour(ink);
     g.drawLine({ centre.getPointOnCircumference(arcR * 0.15f, to), tip }, 1.8f);
 }
 
@@ -114,14 +119,20 @@ void DawLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int w, in
         auto track = juce::Rectangle<float>(bounds.getCentreX() - trackW / 2, bounds.getY(), trackW, bounds.getHeight());
         g.setColour(slider.findColour(juce::Slider::backgroundColourId));
         g.fillRoundedRectangle(track, 2.0f);
-        g.setColour(fill.withAlpha(0.8f));
-        g.fillRoundedRectangle(track.withTop(pos), 2.0f);
-
-        auto cap = juce::Rectangle<float>(bounds.getCentreX() - 11.0f, pos - 7.0f, 22.0f, 14.0f);
-        g.setColour(Theme::panelLight.brighter(0.3f));
-        g.fillRoundedRectangle(cap, 3.0f);
-        g.setColour(Theme::text);
-        g.drawLine(cap.getX() + 4, cap.getCentreY(), cap.getRight() - 4, cap.getCentreY(), 1.5f);
+        g.setColour(Theme::outline);
+        g.drawRoundedRectangle(track, 2.0f, 1.0f);
+        auto cap = juce::Rectangle<float>(juce::jmin(22.0f, bounds.getWidth()), 14.0f)
+                       .withCentre({bounds.getCentreX(), pos});
+        g.setColour(Theme::control);
+        g.fillRoundedRectangle(cap, 2.0f);
+        g.setColour(Theme::textDim);
+        g.drawRoundedRectangle(cap, 2.0f, 0.8f);
+        for (int rib = -1; rib <= 1; ++rib)
+        {
+            g.setColour(rib == 0 ? fill : Theme::outline);
+            const float ribY = pos + (float) rib * 4.0f;
+            g.drawLine(cap.getX() + 2, ribY, cap.getRight() - 2, ribY, 1.0f);
+        }
     }
     else
     {
@@ -131,8 +142,12 @@ void DawLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int w, in
         g.fillRoundedRectangle(track, 2.0f);
         g.setColour(fill.withAlpha(0.8f));
         g.fillRoundedRectangle(track.withRight(pos), 2.0f);
-        g.setColour(Theme::text);
-        g.fillEllipse(pos - 5.0f, bounds.getCentreY() - 5.0f, 10.0f, 10.0f);
+        auto cap = juce::Rectangle<float>(9.0f, juce::jmin(14.0f, bounds.getHeight())).withCentre({pos, bounds.getCentreY()});
+        g.setColour(Theme::control);
+        g.fillRoundedRectangle(cap, 2.0f);
+        g.setColour(Theme::textDim);
+        g.drawRoundedRectangle(cap, 2.0f, 1.0f);
+        g.drawVerticalLine(juce::roundToInt(pos), cap.getY() + 2, cap.getBottom() - 2);
     }
 }
 
@@ -140,7 +155,9 @@ void DawLookAndFeel::drawComboBox(juce::Graphics& g, int w, int h, bool, int, in
 {
     auto bounds = juce::Rectangle<int>(0, 0, w, h).toFloat().reduced(0.5f);
     g.setColour(box.findColour(juce::ComboBox::backgroundColourId));
-    g.fillRoundedRectangle(bounds, 4.0f);
+    g.fillRoundedRectangle(bounds, 2.0f);
+    g.setColour(Theme::outline);
+    g.drawRoundedRectangle(bounds, 2.0f, 1.0f);
 
     juce::Path arrow;
     const float ax = (float) w - 12.0f, ay = (float) h * 0.5f;

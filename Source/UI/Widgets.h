@@ -12,6 +12,8 @@ public:
     explicit LevelMeter(bool isVertical = true, bool showScale = false)
         : vertical(isVertical), scale(showScale) {}
 
+    juce::Colour signalColour { Theme::monitor };
+
     void setPeaks(float left, float right)
     {
         const double now = juce::Time::getMillisecondCounterHiRes();
@@ -81,15 +83,14 @@ private:
     void drawBar(juce::Graphics& g, juce::Rectangle<float> bar, float db, float holdDb) const
     {
         const float p = proportion(db);
-        if (p > 0.0f)
+        const float length = vertical ? bar.getHeight() : bar.getWidth();
+        for (float offset = 0; offset < length; offset += 5.0f)
         {
-            juce::ColourGradient grad(Theme::monitor, vertical ? bar.getX() : bar.getX(), vertical ? bar.getBottom() : bar.getY(),
-                                      Theme::record, vertical ? bar.getX() : bar.getRight(), vertical ? bar.getY() : bar.getY(), false);
-            grad.addColour(proportion(-12.0f), Theme::monitor);
-            grad.addColour(proportion(-3.0f), Theme::mute);
-            g.setGradientFill(grad);
-            if (vertical) g.fillRect(bar.withTop(bar.getBottom() - p * bar.getHeight()));
-            else          g.fillRect(bar.withWidth(p * bar.getWidth()));
+            const float size = juce::jmin(4.0f, length - offset);
+            auto segment = vertical ? bar.withY(bar.getBottom() - offset - size).withHeight(size)
+                                    : bar.withX(bar.getX() + offset).withWidth(size);
+            g.setColour(offset < p * length ? signalColour : Theme::control);
+            g.fillRect(segment);
         }
 
         const float hp = proportion(holdDb);
@@ -124,7 +125,9 @@ public:
         if (down) bg = bg.brighter(0.15f);
         else if (highlighted) bg = bg.brighter(0.08f);
         g.setColour(bg);
-        g.fillRoundedRectangle(bounds, 5.0f);
+        g.fillRoundedRectangle(bounds, 2.0f);
+        g.setColour(on ? activeColour : Theme::outline);
+        g.drawRoundedRectangle(bounds, 2.0f, 1.0f);
 
         auto c = on ? activeColour : (icon == Icon::Record ? Theme::record.withAlpha(0.85f) : Theme::text);
         g.setColour(c);
