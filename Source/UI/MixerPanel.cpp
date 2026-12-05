@@ -718,7 +718,8 @@ void OutputStrip::resized()
 MixerPanel::MixerPanel(AudioEngine& e, Project& p)
     : bus1(e, p, AudioEngine::kFirstStereoBus),
       bus2(e, p, AudioEngine::kFirstStereoBus + 1),
-      master(e, p, AudioEngine::kMasterBus)
+      master(e, p, AudioEngine::kMasterBus),
+      loudness(e.getMasterAnalysis())
 {
     for (int t = 0; t < kNumTracks; ++t)
     {
@@ -727,6 +728,7 @@ MixerPanel::MixerPanel(AudioEngine& e, Project& p)
     }
     for (auto* output : { &bus1, &bus2, &master })
         addAndMakeVisible(output);
+    addAndMakeVisible(loudness);
 }
 
 void MixerPanel::refresh()
@@ -748,7 +750,8 @@ void MixerPanel::paint(juce::Graphics& g)
 void MixerPanel::resized()
 {
     auto r = getLocalBounds().withTrimmedTop(kTopGap);
-    const int outputWidth = juce::jmin(124, r.getWidth() / (kNumTracks + AudioEngine::kStereoBusCount + 1));
+    const int outputWidth = juce::jmin(124, r.getWidth() / (kNumTracks + AudioEngine::kStereoBusCount + 2));
+    loudness.setBounds(r.removeFromRight(juce::jmin(140, outputWidth + 16)));
     master.setBounds(r.removeFromRight(outputWidth));
     bus2.setBounds(r.removeFromRight(outputWidth));
     bus1.setBounds(r.removeFromRight(outputWidth));

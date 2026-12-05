@@ -354,6 +354,7 @@ void AudioEngine::attachEdit(te::Edit* newEdit, bool freshEdit)
     chordPreview.stop();
     detachMeters();
     edit = newEdit;
+    analysedContext = nullptr;
     for (auto& s : strips)
     {
         s.track = nullptr;
@@ -538,6 +539,13 @@ void AudioEngine::attachMeters()
         meteredContext = context;
         masterMeasurer = &context->masterLevels;
         masterMeasurer->addClient(masterMeter);
+        if (context != analysedContext)
+        {
+            // Put the loudness tap after everything on the Main output, and rebuild the graph with it.
+            analysedContext = context;
+            MasterAnalysis::tapMainOutput(*context, masterAnalysis);
+            edit->restartPlayback();
+        }
     }
 }
 
@@ -1791,6 +1799,13 @@ void AudioEngine::drainMeters()
             }
         }
     }
+
+    // Integrated loudness measures one pass of the song: it starts again with each play.
+    const bool playing = getState() != State::Stopped;
+    if (playing && !analysisWasPlaying)
+        masterAnalysis->reset();
+    analysisWasPlaying = playing;
+    masterAnalysis->update(playing);
 
     if (masterMeasurer != nullptr)
     {

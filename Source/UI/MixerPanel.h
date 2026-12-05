@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Widgets.h"
+#include "LoudnessPanel.h"
 #include "../Project/Project.h"
 
 /** A small labelled rotary knob. */
@@ -107,6 +108,7 @@ public:
     void setMeter(int track, float l, float r) { strips[(size_t) track]->setMeter(l, r); }
     void setMasterMeter(float l, float r) { master.setMeter(l, r); }
     void setBusMeter(int bus, float l, float r) { (bus == 0 ? bus1 : bus2).setMeter(l, r); }
+    void tickLoudness() { loudness.tick(); }
     void paint(juce::Graphics&) override;
     void resized() override;
 
@@ -117,4 +119,5 @@ public:
 private:
     std::array<std::unique_ptr<ChannelStrip>, kNumTracks> strips;
     OutputStrip bus1, bus2, master;
+    LoudnessPanel loudness;
 };

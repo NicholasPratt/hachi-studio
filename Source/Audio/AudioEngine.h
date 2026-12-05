@@ -4,6 +4,7 @@
 #include "Parameters.h"
 #include "MidiOut.h"
 #include "ChordPreview.h"
+#include "MasterAnalysis.h"
 #include "../Model/Arrangement.h"
 #include <array>
 #include <functional>
@@ -96,6 +97,8 @@ public:
     // Mixer
     TrackParams& getTrack(int index) { return tracks[(size_t) index]; }
     OutputParams& getMaster() { return master; }
+    /** Loudness and stereo analysis of the Main output, brought up to date by the engine's timer. */
+    MasterAnalysis& getMasterAnalysis() { return *masterAnalysis; }
     OutputParams& getBus(int bus) { return buses[(size_t) bus].params; }
     ReverbParams& getBusReverb() { return busReverb; }
     enum class Route { Main, Bus1, Bus2 };
@@ -429,7 +432,10 @@ private:
     te::ReverbPlugin* reverb = nullptr;
     te::LevelMeasurer::Client masterMeter;
     te::LevelMeasurer* masterMeasurer = nullptr;
-    te::EditPlaybackContext* meteredContext = nullptr;   // owner of masterMeasurer: Tracktion replaces it (e.g. around a render)
+    te::EditPlaybackContext* meteredContext = nullptr;
+    std::shared_ptr<MasterAnalysis> masterAnalysis = std::make_shared<MasterAnalysis>();
+    te::EditPlaybackContext* analysedContext = nullptr;   // has the tap on its Main output
+    bool analysisWasPlaying = false;   // owner of masterMeasurer: Tracktion replaces it (e.g. around a render)
     float syncedMasterVolumeDb = 0.0f;
     struct { float room = 0.5f, damping = 0.5f, wet = 0.33f; } syncedReverb;
     // Input meters for armed tracks, keyed by the Tracktion input they listen to.

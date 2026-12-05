@@ -281,6 +281,7 @@ void MainComponent::timerCallback()
     if (mixerVisible)
     {
         mixer->setMasterMeter(ml, mr);
+        mixer->tickLoudness();
         mixer->refresh();
     }
 

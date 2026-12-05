@@ -5257,6 +5257,99 @@ public:
     }
 };
 
+class MasterAnalysisTests : public juce::UnitTest
+{
+public:
+    MasterAnalysisTests() : juce::UnitTest("Main loudness", "hachi") {}
+
+    void runTest() override
+    {
+        constexpr double rate = 48000.0;
+        const auto feed = [&](MasterAnalysis& analysis, MasterAnalysis::Tap& tap, double seconds, float leftGain, float rightGain, bool integrate = true)
+        {
+            // In 100 ms pieces, collecting after each, as the UI timer would.
+            const int piece = (int) (rate * 0.1);
+            std::vector<float> left((size_t) piece), right((size_t) piece);
+            for (int done = 0; done < (int) (seconds * rate); done += piece)
+            {
+                for (int i = 0; i < piece; ++i)
+                {
+                    const auto s = (float) std::sin(2.0 * juce::MathConstants<double>::pi * 1000.0 * (done + i) / rate);
+                    left[(size_t) i] = leftGain * s;
+                    right[(size_t) i] = rightGain * s;
+                }
+                tap.process(left.data(), right.data(), piece);
+                analysis.update(integrate);
+            }
+        };
+        const float minus23 = juce::Decibels::decibelsToGain(-23.0f);
+
+        beginTest("A 1 kHz stereo tone at -23 dBFS reads -23 LUFS, at 44.1 kHz too");
+        {
+            for (double r : { rate, 44100.0 })
+            {
+                MasterAnalysis analysis;
+                MasterAnalysis::Tap tap(analysis);
+                tap.prepare(r);
+                const int piece = (int) (r * 0.1);
+                std::vector<float> tone((size_t) piece);
+                for (int done = 0; done < (int) (5.0 * r); done += piece)
+                {
+                    for (int i = 0; i < piece; ++i)
+                        tone[(size_t) i] = minus23 * (float) std::sin(2.0 * juce::MathConstants<double>::pi * 1000.0 * (done + i) / r);
+                    tap.process(tone.data(), tone.data(), piece);
+                    analysis.update(true);
+                }
+                expectWithinAbsoluteError(analysis.getMomentary(), -23.0f, 0.1f, "momentary");
+                expectWithinAbsoluteError(analysis.getShortTerm(), -23.0f, 0.1f, "short-term");
+                expectWithinAbsoluteError(analysis.getIntegrated(), -23.0f, 0.1f, "integrated");
+                expectWithinAbsoluteError(analysis.getPeakDb(), -23.0f, 0.05f, "peak");
+                expectWithinAbsoluteError(*analysis.getCorrelation(), 1.0f, 0.001f, "the same on both sides");
+                expect(!analysis.getScope().empty(), "the scope has points");
+            }
+        }
+
+        beginTest("Integrated loudness gates out quiet passages, and starts again on reset");
+        {
+            MasterAnalysis analysis;
+            MasterAnalysis::Tap tap(analysis);
+            tap.prepare(rate);
+            feed(analysis, tap, 10.0, minus23, minus23);
+            const float quiet = juce::Decibels::decibelsToGain(-45.0f);
+            feed(analysis, tap, 10.0, quiet, quiet);
+            // Ungated, the average of the two would be about -26 LUFS.
+            expectWithinAbsoluteError(analysis.getIntegrated(), -23.0f, 0.2f, "the relative gate ignores the quiet half");
+            expectWithinAbsoluteError(analysis.getShortTerm(), -45.0f, 0.2f);
+
+            feed(analysis, tap, 5.0, 0.0f, 0.0f);
+            expectEquals(analysis.getMomentary(), MasterAnalysis::kSilence, "silence");
+            expect(!analysis.getCorrelation().has_value(), "no phase reading in silence");
+            expectWithinAbsoluteError(analysis.getIntegrated(), -23.0f, 0.2f, "silence is gated out");
+
+            analysis.reset();
+            expectEquals(analysis.getIntegrated(), MasterAnalysis::kSilence);
+            expectEquals(analysis.getPeakDb(), MasterAnalysis::kSilence);
+            feed(analysis, tap, 3.0, quiet, quiet, false);
+            expectEquals(analysis.getIntegrated(), MasterAnalysis::kSilence, "only counts while playing");
+            feed(analysis, tap, 3.0, quiet, quiet);
+            expectWithinAbsoluteError(analysis.getIntegrated(), -45.0f, 0.2f);
+        }
+
+        beginTest("Correlation: out of phase reads -1, one side alone reads 0");
+        {
+            MasterAnalysis analysis;
+            MasterAnalysis::Tap tap(analysis);
+            tap.prepare(rate);
+            feed(analysis, tap, 1.0, minus23, -minus23);
+            expectWithinAbsoluteError(*analysis.getCorrelation(), -1.0f, 0.001f);
+            feed(analysis, tap, 1.0, minus23, 0.0f);
+            expectWithinAbsoluteError(*analysis.getCorrelation(), 0.0f, 0.001f);
+            // A left-only tone: 3 dB quieter than the same tone on both sides.
+            expectWithinAbsoluteError(analysis.getMomentary(), -26.0f, 0.1f);
+        }
+    }
+};
+static MasterAnalysisTests masterAnalysisTests;
 static ShortcutTests shortcutTests;
 static PianoRollTests pianoRollTests;
 static SongwritingTests songwritingTests;

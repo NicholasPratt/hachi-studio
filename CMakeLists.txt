@@ -171,6 +171,7 @@ target_sources(HachiStudioTests PRIVATE
     Source/Audio/ChordPreview.cpp
     Source/Audio/TunerCapture.cpp
     Source/Audio/Mp3Encoder.cpp
+    Source/Audio/MasterAnalysis.cpp
     Source/Project/Project.cpp
     Source/Project/DrumClip.cpp
     Source/Model/DrumPresets.cpp
