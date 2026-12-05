@@ -81,3 +81,43 @@ private:
     float history[2][3] {};                // the last samples, for inter-sample peaks
     std::atomic<float> reductionNow { 0.0f };
 };
+
+class StereoUtility : public EffectPlugin
+{
+public:
+    explicit StereoUtility(te::PluginCreationInfo);
+    ~StereoUtility() override { notifyListenersOfDeletion(); }
+    static const char* getPluginName() { return "Stereo Utility"; }
+    static inline const char* xmlTypeName = "hachiStereoUtility";
+    juce::String getName() const override { return getPluginName(); }
+    juce::String getPluginType() override { return xmlTypeName; }
+    juce::String getSelectableDescription() override { return getPluginName(); }
+    BusLayout getBusses() const override { return BusLayout::singleStereoInOut(); }
+    int getNumOutputChannelsGivenInputs(int) override { return 2; }
+    void initialise(const te::PluginInitialisationInfo&) override { reset(); }
+    void deinitialise() override {}
+    void reset() override {  }
+    void applyToBuffer(const te::PluginRenderContext&) override;
+    te::AutomatableParameter *source, *invertL, *invertR, *width, *trim;
+};
+
+class TransientShaper : public EffectPlugin
+{
+public:
+    explicit TransientShaper(te::PluginCreationInfo);
+    ~TransientShaper() override { notifyListenersOfDeletion(); }
+    static const char* getPluginName() { return "Transient Shaper"; }
+    static inline const char* xmlTypeName = "hachiTransientShaper";
+    juce::String getName() const override { return getPluginName(); }
+    juce::String getPluginType() override { return xmlTypeName; }
+    juce::String getSelectableDescription() override { return getPluginName(); }
+    BusLayout getBusses() const override { return BusLayout::singleStereoInOut(); }
+    int getNumOutputChannelsGivenInputs(int) override { return 2; }
+    void initialise(const te::PluginInitialisationInfo&) override { reset(); }
+    void deinitialise() override {}
+    void reset() override { fast = slow = 0; }
+    void applyToBuffer(const te::PluginRenderContext&) override;
+    te::AutomatableParameter *attack, *sustain;
+private:
+    float fast = 0, slow = 0;
+};

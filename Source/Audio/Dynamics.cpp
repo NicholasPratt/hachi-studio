@@ -348,3 +348,70 @@ void LimiterEffect::applyToBuffer(const te::PluginRenderContext& fc)
         b.copyFrom(1, fc.bufferStartSample, b, 0, fc.bufferStartSample, fc.bufferNumSamples);
     reductionNow.store(-juce::Decibels::gainToDecibels(lowest, -60.0f), std::memory_order_relaxed);
 }
+
+StereoUtility::StereoUtility(te::PluginCreationInfo info) : EffectPlugin(info)
+{
+    source = addChoice("source", "Source", { "Stereo", "Swap L/R", "Left only", "Right only", "Mono sum" }, 0, "Routing");
+    invertL = addToggle("invertL", "Invert L", false, "Polarity");
+    invertR = addToggle("invertR", "Invert R", false, "Polarity");
+    width = addKnob("width", "Width", { 0.f, 2.f, 0.01f }, 1.f, percentText, "Output");
+    trim = addKnob("trim", "Trim", { -36.f, 18.f, 0.1f }, 0.f, dbText, "Output");
+}
+
+void StereoUtility::applyToBuffer(const te::PluginRenderContext& fc)
+{
+    auto* buffer = fc.destBuffer;
+    if (!buffer || !buffer->getNumChannels()) return;
+    auto* left = buffer->getWritePointer(0, fc.bufferStartSample);
+    auto* right = buffer->getNumChannels() > 1 ? buffer->getWritePointer(1, fc.bufferStartSample) : nullptr;
+    const float gain = juce::Decibels::decibelsToGain(trim->getCurrentValue());
+    const float leftGain = isOn(*invertL) ? -gain : gain;
+    const float rightGain = isOn(*invertR) ? -gain : gain;
+    const float spread = width->getCurrentValue();
+    const int route = choiceOf(*source);
+    for (int i = 0; i < fc.bufferNumSamples; ++i)
+    {
+        float l = left[i] * leftGain;
+        float r = (right ? right[i] : left[i]) * rightGain;
+        switch (route)
+        {
+            case 1: std::swap(l, r); break;
+            case 2: r = l; break;
+            case 3: l = r; break;
+            case 4: l = r = 0.5f * (l + r); break;
+            default: break;
+        }
+        const float delta = 0.5f * (spread - 1.f) * (l - r);
+        left[i] = l + delta;
+        if (right) right[i] = r - delta;
+    }
+}
+
+TransientShaper::TransientShaper(te::PluginCreationInfo info) : EffectPlugin(info)
+{
+    attack = addKnob("attack", "Attack", { -18.f, 18.f, 0.1f }, 0.f, dbText, "Envelope");
+    sustain = addKnob("sustain", "Sustain", { -18.f, 18.f, 0.1f }, 0.f, dbText, "Envelope");
+}
+
+void TransientShaper::applyToBuffer(const te::PluginRenderContext& fc)
+{
+    auto* buffer = fc.destBuffer;
+    if (!buffer || !buffer->getNumChannels()) return;
+    juce::ScopedNoDenormals noDenormals;
+    auto* left = buffer->getWritePointer(0, fc.bufferStartSample);
+    auto* right = buffer->getNumChannels() > 1 ? buffer->getWritePointer(1, fc.bufferStartSample) : nullptr;
+    const float attackGain = juce::Decibels::decibelsToGain(attack->getCurrentValue());
+    const float sustainGain = juce::Decibels::decibelsToGain(sustain->getCurrentValue());
+    const float fastRise = coefficient(0.5, sampleRate), slowRise = coefficient(28, sampleRate);
+    const float release = coefficient(65, sampleRate);
+    for (int i = 0; i < fc.bufferNumSamples; ++i)
+    {
+        const float peak = std::max(std::abs(left[i]), right ? std::abs(right[i]) : 0.f);
+        fast = peak + (peak > fast ? fastRise : release) * (fast - peak);
+        slow = peak + (peak > slow ? slowRise : release) * (slow - peak);
+        const float onset = juce::jlimit(0.f, 1.f, (fast - slow) / std::max(fast, 1.e-8f));
+        const float gain = sustainGain + onset * (attackGain - sustainGain);
+        left[i] *= gain;
+        if (right) right[i] *= gain;
+    }
+}

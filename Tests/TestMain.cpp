@@ -3655,6 +3655,50 @@ public:
 
             auto& fresh = project.getEdit();
 
+            beginTest("Dynamic bell responds to a loud tone and releases its cut when disabled");
+            {
+                Standalone<EqEffect> eq(fresh);
+                auto& band = eq->bands[2];
+                set(band.freq, 1000.f);
+                set(band.maxCut, 12.f);
+                set(band.threshold, -24.f);
+                auto buffer = sine(1000, 0.5, 0.5f);
+                render(*eq.plugin, buffer);
+                expectWithinAbsoluteError(buffer.getMagnitude(0, 16000, 2048), 0.126f, 0.012f);
+                set(band.maxCut, 0);
+                buffer = sine(1000, 0.5, 0.5f);
+                render(*eq.plugin, buffer);
+                expectWithinAbsoluteError(buffer.getMagnitude(0, 16000, 2048), 0.5f, 0.005f);
+            }
+            beginTest("Stereo Utility swaps channels, sums mono and inverts polarity");
+            {
+                Standalone<StereoUtility> u(fresh);
+                juce::AudioBuffer<float> buffer(2, 1);
+                buffer.setSample(0, 0, 0.25f);
+                buffer.setSample(1, 0, -0.5f);
+                set(u->source, 1);
+                render(*u.plugin, buffer);
+                expectEquals(buffer.getSample(0, 0), -0.5f);
+                expectEquals(buffer.getSample(1, 0), 0.25f);
+                set(u->source, 4);
+                set(u->invertL, 1);
+                render(*u.plugin, buffer);
+                expectEquals(buffer.getSample(0, 0), 0.375f);
+                expectEquals(buffer.getSample(1, 0), 0.375f);
+            }
+            beginTest("Transient Shaper separates a leading edge from a sustained signal");
+            {
+                Standalone<TransientShaper> shaper(fresh);
+                juce::AudioBuffer<float> buffer(2, 24000);
+                for (int ch = 0; ch < 2; ++ch)
+                    std::fill_n(buffer.getWritePointer(ch), buffer.getNumSamples(), 0.2f);
+                set(shaper->attack, 6);
+                set(shaper->sustain, -6);
+                render(*shaper.plugin, buffer);
+                expect(buffer.getSample(0, 0) > 0.35f);
+                expectWithinAbsoluteError(buffer.getSample(1, 23999), 0.1f, 0.002f);
+            }
+
             beginTest("Noise Gate: closes on quiet noise, opens for a note, and closes after it");
             {
                 Standalone<GateEffect> gate(fresh);
@@ -4539,6 +4583,35 @@ public:
                     expectWithinAbsoluteError(ons[2].time, 0.25, 1.0e-6, "the beat isn't");
                 }
                 set(arp->swing, 0.0f);
+
+                arp.plugin->reset();
+                set(arp->rhythm, 2.0f); // Tresillo: steps 0, 3, 6
+                set(arp->mode, ArpeggiatorEffect::Chord);
+                set(arp->vamp, 1.0f);
+                ons = onsOf(run(1.0, true, [&](double t, auto& midi) { if (t == 0.0) press(midi, {64, 60, 67}); }));
+                expectEquals((int) ons.size(), 4);
+                if (ons.size() == 4)
+                {
+                    expect(ons[0].note == 60 && ons[3].note == 60);
+                    expect(ons[1].note + ons[2].note == 64 + 67 && ons[1].note != ons[2].note);
+                    expectWithinAbsoluteError(ons[1].time, 0.375, 1.0e-6);
+                    expectWithinAbsoluteError(ons[2].time, 0.375, 1.0e-6);
+                    expectWithinAbsoluteError(ons[3].time, 0.75, 1.0e-6);
+                }
+
+                arp.plugin->reset();
+                set(arp->vamp, 0);
+                set(arp->rhythm, 0);
+                set(arp->strum, 3);
+                set(arp->strumTime, 40);
+                ons = onsOf(run(0.25, true, [&](double t, auto& midi) { if (t == 0.0) press(midi, {67, 60, 64}); }));
+                expectEquals((int) ons.size(), 6);
+                if (ons.size() == 6)
+                {
+                    expect(ons[0].note == 60 && ons[2].note == 67 && ons[3].note == 67 && ons[5].note == 60);
+                    expectWithinAbsoluteError(ons[2].time, 0.040, 1.0e-6);
+                    expectWithinAbsoluteError(ons[5].time, 0.165, 1.0e-6);
+                }
             }
 
             beginTest("Arpeggiator: only on MIDI tracks, ahead of the instrument");
@@ -4755,6 +4828,22 @@ public:
                 Standalone<DrumSampler> again(fresh);
                 again.plugin->restorePluginStateFromValueTree(padState);
                 expect(again->getPadSample(0) != nullptr && again->getPadSample(2) != nullptr, "the pads come back with the project");
+            }
+
+            beginTest("Sampler factory pianos load their embedded waveforms offline");
+            {
+                Standalone<KeySampler> keys(fresh);
+                for (int bank : { 1, 2 })
+                {
+                    set(keys->sound, (float) bank);
+                    expect(keys->getSample() != nullptr);
+                    keys->playKey(60, true);
+                    juce::AudioBuffer<float> buffer(2, 8192);
+                    buffer.clear();
+                    render(*keys.plugin, buffer);
+                    expect(buffer.getMagnitude(0, 8192) > 0.001f);
+                    keys->reset();
+                }
             }
 
             beginTest("Sampler: plays one sound up the keyboard from its root, loops, and keeps a recording");

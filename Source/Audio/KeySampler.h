@@ -40,14 +40,14 @@ public:
     /** Keeps a recording: writes it into the project's Audio folder and plays it. */
     bool useRecording(Sample::Ptr, juce::String& error);
     juce::File getFile() const { return getFileProperty(fileProperty); }
-    Sample::Ptr getSample() const { return slot.get(); }
+    Sample::Ptr getSample() const;
     /** Guesses the recording's note from its pitch, and sets Root to it. */
     bool detectRoot();
 
     /** Plays a key now (from the window's keyboard). Any thread. */
     void playKey(int note, bool on);
 
-    te::AutomatableParameter *root, *fine, *start, *loop, *loopStart;
+    te::AutomatableParameter *sound, *root, *fine, *start, *loop, *loopStart;
     te::AutomatableParameter *attack, *decay, *sustain, *release;
     te::AutomatableParameter *velocity, *tone, *volume;
 

@@ -80,7 +80,7 @@ public:
 
     struct Band
     {
-        te::AutomatableParameter *on, *type, *freq, *gain, *q;
+        te::AutomatableParameter *on, *type, *freq, *gain, *q, *threshold, *maxCut;
         Type getType() const { return (Type) choiceOf(*type); }
         bool isOn() const { return EffectPlugin::isOn(*on); }
     };
@@ -127,6 +127,13 @@ private:
         }
     };
 
+    struct Detector
+    {
+        EffectSvf channel[2];
+        float envelope = 0;
+        std::atomic<float> cut { 0.f };
+    };
+    std::array<Detector, kBands> detectors;
     std::array<Biquad, kBands> filters;
     std::array<Settings, kBands> applied;
     float outputGain = 1.0f;

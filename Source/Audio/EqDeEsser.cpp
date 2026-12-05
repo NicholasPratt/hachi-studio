@@ -51,6 +51,10 @@ EqEffect::EqEffect(te::PluginCreationInfo info) : EffectPlugin(info)
         b.gain = addKnob(id + "Gain", name + "Gain", { -kMaxGainDb, kMaxGainDb, 0.1f }, 0.0f, dbText, row);
         b.q    = addKnob(id + "Q", name + "Q", skewed(0.1f, 18.0f, 1.0f, 0.01f), d.q,
                          [](float v) { return juce::String(v, 2); }, row);
+        b.maxCut = addKnob(id + "MaxCut", name + "Max Cut", { 0.f, 18.f, 0.1f }, 0.f, dbText, row);
+        b.threshold = addKnob(id + "Threshold", name + "Threshold", { -60.f, 0.f, 0.1f }, -24.f, dbText, row);
+        setLabel(b.maxCut, "Max Cut");
+        setLabel(b.threshold, "Threshold");
         setLabel(b.on, "On");
         setLabel(b.type, "Type");
         setLabel(b.freq, "Freq");
@@ -66,6 +70,8 @@ bool EqEffect::isControlActive(const te::AutomatableParameter& p) const
 {
     for (auto& b : bands)
     {
+        if (&p == b.maxCut || &p == b.threshold)
+            return b.isOn() && b.getType() == Bell && (&p == b.maxCut || b.maxCut->getCurrentValue() > 0);
         if (&p == b.on)
             return true;
         if (&p == b.type || &p == b.freq || &p == b.gain || &p == b.q)
@@ -81,6 +87,12 @@ void EqEffect::reset()
     for (auto& f : filters)
         for (int ch = 0; ch < 2; ++ch)
             f.z1[ch] = f.z2[ch] = 0.0;
+    for (auto& detector : detectors)
+    {
+        for (auto& channel : detector.channel) channel.reset();
+        detector.envelope = 0;
+        detector.cut.store(0.f, std::memory_order_relaxed);
+    }
     applied = {};
 }
 
@@ -142,7 +154,7 @@ double EqEffect::bandResponseDb(int index, double hz) const
     const auto& b = bands[(size_t) index];
     if (!b.isOn())
         return 0.0;
-    return design(b.getType(), rate(), b.freq->getCurrentValue(), b.gain->getCurrentValue(), b.q->getCurrentValue())
+    return design(b.getType(), rate(), b.freq->getCurrentValue(), b.gain->getCurrentValue() - detectors[(size_t) index].cut.load(std::memory_order_relaxed), b.q->getCurrentValue())
         .magnitudeDb(hz, rate());
 }
 
@@ -179,6 +191,41 @@ void EqEffect::applyToBuffer(const te::PluginRenderContext& fc)
             applied[(size_t) i] = now;
             if (now.on)
                 f.c = design((Type) now.type, rate(), now.freq, now.gain, now.q);
+        }
+        auto& detector = detectors[(size_t) i];
+        const float maxCut = b.maxCut->getCurrentValue();
+        if (now.on && now.type == Bell && maxCut > 0)
+        {
+            for (auto& channel : detector.channel) channel.set(rate(), now.freq, now.q);
+            const float attack = (float) std::exp(-1.0 / (0.005 * rate()));
+            const float release = (float) std::exp(-1.0 / (0.120 * rate()));
+            const float threshold = b.threshold->getCurrentValue();
+            for (int first = 0; first < n; first += 16)
+            {
+                const int end = std::min(n, first + 16);
+                const float cut = juce::jlimit(0.f, maxCut,
+                    juce::Decibels::gainToDecibels(detector.envelope) - threshold);
+                f.c = design(Bell, rate(), now.freq, now.gain - cut, now.q);
+                detector.cut.store(cut, std::memory_order_relaxed);
+                for (int s = first; s < end; ++s)
+                {
+                    float peak = 0;
+                    for (int ch = 0; ch < channels; ++ch)
+                    {
+                        peak = std::max(peak, std::abs(detector.channel[ch].process(io[ch][s], EffectSvf::BandPass)));
+                        io[ch][s] = f.process(io[ch][s], ch);
+                    }
+                    detector.envelope = peak + (peak > detector.envelope ? attack : release) * (detector.envelope - peak);
+                }
+            }
+            continue;
+        }
+        if (detector.envelope > 0 || detector.cut.load(std::memory_order_relaxed) > 0)
+        {
+            detector.envelope = 0;
+            detector.cut.store(0.f, std::memory_order_relaxed);
+            for (auto& channel : detector.channel) channel.reset();
+            if (now.on) f.c = design((Type) now.type, rate(), now.freq, now.gain, now.q);
         }
         if (!now.on)
             continue;

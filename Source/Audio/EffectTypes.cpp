@@ -25,6 +25,8 @@ namespace
 std::vector<EffectPlugin::Type> EffectPlugin::getTypes()
 {
     return {
+        type<StereoUtility>("Trim, route, invert and adjust stereo width"),
+        type<TransientShaper>("Shape the attack and sustain of percussion and instruments"),
         type<GateEffect>("Opens above the threshold, keyed from this track or another track or bus"),
         type<CompressorEffect>("Evens out the level, keyed from any track or bus"),
         type<LimiterEffect>("Stops peaks going over a ceiling: for the master"),
@@ -47,6 +49,8 @@ std::vector<EffectPlugin::Type> EffectPlugin::getTypes()
 
 void EffectPlugin::registerTypes(te::PluginManager& pm)
 {
+    pm.createBuiltInType<StereoUtility>();
+    pm.createBuiltInType<TransientShaper>();
     pm.createBuiltInType<GateEffect>();
     pm.createBuiltInType<CompressorEffect>();
     pm.createBuiltInType<LimiterEffect>();

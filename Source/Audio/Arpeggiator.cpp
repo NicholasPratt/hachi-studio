@@ -9,6 +9,20 @@ namespace
                 return i;
         return 0;
     }
+    enum Rhythm { Straight, Offbeat, Tresillo, Charleston };
+
+    bool rhythmHits(int rhythm, long long step)
+    {
+        const auto beat = step & 7;
+        switch (rhythm)
+        {
+            case Offbeat:    return (beat & 1) != 0;
+            case Tresillo:   return beat == 0 || beat == 3 || beat == 6;
+            case Charleston: return beat == 0 || beat == 3;
+            default:         return true;
+        }
+    }
+
     juce::String percentText(float v) { return juce::String(juce::roundToInt(v * 100.0f)) + "%"; }
 }
 
@@ -23,6 +37,11 @@ ArpeggiatorEffect::ArpeggiatorEffect(te::PluginCreationInfo info) : EffectPlugin
     swing    = addKnob("swing", "Swing", { 0.0f, 0.75f, 0.01f }, 0.0f, percentText, "Feel");
     velocity = addKnob("velocity", "Velocity", { 0.0f, 127.0f, 1.0f }, 0.0f,
                        [](float v) { return v < 0.5f ? juce::String("As Played") : juce::String(juce::roundToInt(v)); }, "Feel");
+    rhythm   = addChoice("rhythm", "Rhythm", { "Straight", "Offbeat", "Tresillo", "Charleston" }, Straight, "Pattern");
+    vamp     = addToggle("bassChord", "Bass / Chord", false, "Pattern");
+    strum = addChoice("strum", "Stroke", { "Together", "Downstroke", "Upstroke", "Alternating" }, 0, "Pattern");
+    strumTime = addKnob("strumTime", "Strum time", { 2.f, 120.f, 1.f }, 35.f,
+                        [](float v) { return juce::String(juce::roundToInt(v)) + " ms"; }, "Pattern");
     latch    = addToggle("latch", "Latch", false, "Feel");
 }
 
@@ -30,6 +49,9 @@ ArpeggiatorEffect::~ArpeggiatorEffect() { notifyListenersOfDeletion(); }
 
 bool ArpeggiatorEffect::isControlActive(const te::AutomatableParameter& p) const
 {
+    if (&p == strumTime) return choiceOf(*mode) == Chord && choiceOf(*strum) != 0;
+    if (&p == strum || &p == vamp)
+        return choiceOf(*mode) == Chord;
     if (&p == octaves)
         return choiceOf(*mode) != Chord;
     return true;
@@ -46,9 +68,11 @@ void ArpeggiatorEffect::reset()
     numHeld = 0;
     down.fill(false);
     numDown = 0;
-    numSounding = 0;
+    numSounding = nextStroke = strokeSize = 0;
+    upwardStroke = false;
     cycle.clear();
     position = 0;
+    chordResponse = false;
     lastStep = -1;
     clockBeats = 0;
     lastBlockEndBeat = -1;
@@ -146,7 +170,7 @@ void ArpeggiatorEffect::rebuild()
 void ArpeggiatorEffect::stopSounding(te::MidiMessageArray& midi, double time)
 {
     for (int i = 0; i < numSounding; ++i)
-        midi.addMidiMessage(juce::MidiMessage::noteOff(channel, sounding[(size_t) i]), time, {});
+        midi.addMidiMessage(juce::MidiMessage::noteOff(soundingChannel, sounding[(size_t) i]), time, {});
     numSounding = 0;
 }
 
@@ -170,14 +194,14 @@ void ArpeggiatorEffect::applyToBuffer(const te::PluginRenderContext& fc)
             clockBeats = 0;
         startBeat = clockBeats;
     }
-    if (fc.isPlaying != wasPlaying || midi.isAllNotesOff
-        || (lastBlockEndBeat >= 0 && std::abs(startBeat - lastBlockEndBeat) > 1.0e-6))
+    const bool discontinuity = fc.isPlaying != wasPlaying || midi.isAllNotesOff
+        || (lastBlockEndBeat >= 0 && std::abs(startBeat - lastBlockEndBeat) > 1.0e-6);
+    if (discontinuity)
     {
-        // A jump (a loop, a locate, start or stop): stop what's sounding, start the step count afresh.
-        stopSounding(midi, 0.0);
+        chordResponse = upwardStroke = false;
+        nextStroke = strokeSize = 0;
         lastStep = -1;
-        if (midi.isAllNotesOff)
-            reset();
+        if (midi.isAllNotesOff) reset();
     }
     wasPlaying = fc.isPlaying;
 
@@ -198,6 +222,12 @@ void ArpeggiatorEffect::applyToBuffer(const te::PluginRenderContext& fc)
             noteOff(m.getNoteNumber());
     }
     midi.removeNoteOnsAndOffs();
+    if (discontinuity || numHeld == 0)
+    {
+        stopSounding(midi, 0.0);
+        nextStroke = strokeSize = 0;
+    }
+    if (freshChord) chordResponse = upwardStroke = false;
 
     const double stepBeats = divisionBeats(choiceOf(*rate));
     const double endBeat = startBeat + blockSeconds * beatsPerSecond;
@@ -222,9 +252,18 @@ void ArpeggiatorEffect::applyToBuffer(const te::PluginRenderContext& fc)
     if (position >= (int) cycle.size())
         position = 0;
 
-    // Note-offs due in this block
-    if (numSounding > 0 && offBeat < blockEnd)
-        stopSounding(midi, toSeconds(offBeat));
+    auto emitUntil = [&](double limit)
+    {
+        while (nextStroke < strokeSize && stroke[(size_t) nextStroke].beat < limit)
+        {
+            const auto& note = stroke[(size_t) nextStroke++];
+            midi.addMidiMessage(juce::MidiMessage::noteOn(soundingChannel, note.note, (juce::uint8) note.velocity),
+                                toSeconds(note.beat), {});
+            sounding[(size_t) numSounding++] = note.note;
+        }
+        if (numSounding > 0 && offBeat < limit)
+            stopSounding(midi, toSeconds(offBeat));
+    };
 
     const double swingAmount = swing->getCurrentValue();
     auto stepStart = [&](long long k)
@@ -241,10 +280,12 @@ void ArpeggiatorEffect::applyToBuffer(const te::PluginRenderContext& fc)
             break;
         if (at < startBeat - 1.0e-9 || k <= lastStep)
             continue;
+        emitUntil(at);
+        nextStroke = strokeSize = 0;
         lastStep = k;
         if (numSounding > 0)
             stopSounding(midi, toSeconds(at));
-        if (cycle.empty())
+        if (cycle.empty() || !rhythmHits(choiceOf(*rhythm), k))
             continue;
 
         const auto m = (Mode) choiceOf(*mode);
@@ -259,28 +300,43 @@ void ArpeggiatorEffect::applyToBuffer(const te::PluginRenderContext& fc)
             return 100;
         };
         const double t = toSeconds(at);
+        soundingChannel = channel;
+        const double length = (stepStart(k + 1) - at) * gate->getCurrentValue();
+        offBeat = at + juce::jmax(length, 0.01);
         if (m == Chord)
         {
+            const int direction = choiceOf(*strum);
+            if (direction != 0)
+            {
+                std::sort(cycle.begin(), cycle.end());
+                if (direction == 2 || (direction == 3 && upwardStroke))
+                    std::reverse(cycle.begin(), cycle.end());
+            }
+            const bool bassChord = isOn(*vamp) && cycle.size() > 1;
+            const int bass = *std::min_element(cycle.begin(), cycle.end());
             for (int n : cycle)
-                if (numSounding < (int) sounding.size())
-                {
-                    midi.addMidiMessage(juce::MidiMessage::noteOn(channel, n, (juce::uint8) velocityOf(n)), t, {});
-                    sounding[(size_t) numSounding++] = n;
-                }
+                if (!bassChord || (chordResponse ? n != bass : n == bass))
+                    stroke[(size_t) strokeSize++] = { n, velocityOf(n), at };
+            if (direction != 0 && strokeSize > 1)
+            {
+                const double spread = std::min(length * 0.85, 0.001 * strumTime->getCurrentValue() * beatsPerSecond);
+                for (int j = 1; j < strokeSize; ++j)
+                    stroke[(size_t) j].beat += spread * j / (strokeSize - 1);
+                upwardStroke = !upwardStroke;
+            }
+            chordResponse = bassChord && !chordResponse;
         }
         else
         {
+            chordResponse = false;
             const int index = m == Random ? random.nextInt((int) cycle.size()) : position % (int) cycle.size();
             position = (position + 1) % juce::jmax(1, (int) cycle.size());
             const int n = cycle[(size_t) index];
             midi.addMidiMessage(juce::MidiMessage::noteOn(channel, n, (juce::uint8) velocityOf(n)), t, {});
             sounding[(size_t) numSounding++] = n;
         }
-        const double length = (stepStart(k + 1) - at) * gate->getCurrentValue();
-        offBeat = at + juce::jmax(length, 0.01);
-        if (offBeat < blockEnd)
-            stopSounding(midi, toSeconds(offBeat));
     }
+    emitUntil(blockEnd);
 
     if (numHeld == 0)
     {

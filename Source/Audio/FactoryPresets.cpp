@@ -148,6 +148,8 @@ namespace
             { "hachiArpeggiator", "Triplet Run", { { "mode", "Up & Down" }, { "rate", "1/8 T" }, { "octaves", 2.0 }, { "gate", 0.5 } } },
 
             // Sampler: these shape the sound you've loaded, and keep it
+            { "hachiSampler", "Upright Piano", { { "soundBank", "Upright Piano" }, { "release", 0.6 } }, {}, true },
+            { "hachiSampler", "FM Electric Piano", { { "soundBank", "FM Electric Piano" }, { "release", 0.4 } }, {}, true },
             { "hachiSampler", "Pad (Slow and Looped)", { { "loop", "On" }, { "loopStart", 0.3 }, { "attack", 0.6 }, { "decay", 1.0 }, { "sustain", 1.0 }, { "release", 1.5 },
                                                               { "tone", -0.2 } }, {}, true },
             { "hachiSampler", "Pluck", { { "loop", "Off" }, { "attack", 0.001 }, { "decay", 0.4 }, { "sustain", 0.0 }, { "release", 0.2 } }, {}, true },

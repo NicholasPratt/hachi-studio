@@ -46,7 +46,7 @@ public:
         return out;
     }
 
-    te::AutomatableParameter *mode, *rate, *octaves, *gate, *swing, *latch, *velocity;
+    te::AutomatableParameter *mode, *rate, *octaves, *gate, *swing, *latch, *velocity, *rhythm, *vamp, *strum, *strumTime;
 
 private:
     struct Held { int note; int velocity; };
@@ -62,8 +62,13 @@ private:
     int numDown = 0;
     std::vector<int> cycle;          // reserved in initialise
     int position = 0;
+    bool chordResponse = false;
 
-    std::array<int, 16> sounding {};
+    struct StrokeNote { int note, velocity; double beat; };
+    std::array<StrokeNote, kMaxHeld> stroke {};
+    int nextStroke = 0, strokeSize = 0, soundingChannel = 1;
+    bool upwardStroke = false;
+    std::array<int, kMaxHeld> sounding {};
     int numSounding = 0;
     double offBeat = 0;              // when the sounding notes stop
     long long lastStep = -1;

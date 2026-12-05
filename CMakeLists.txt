@@ -70,6 +70,13 @@ juce_add_binary_data(FactoryDrumSamples
     SOURCES ${FACTORY_DRUM_SAMPLES})
 
 # Settings shared by the app and the tests (both build Tracktion Engine).
+file(GLOB FACTORY_KEY_SAMPLES CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/factory-keys/*.flac)
+juce_add_binary_data(FactoryKeySamples
+    HEADER_NAME FactoryKeySamples.h
+    NAMESPACE FactoryKeySamples
+    SOURCES ${FACTORY_KEY_SAMPLES})
+
 function(configure_hachi_target target)
     target_compile_definitions(${target} PRIVATE
         JUCE_WEB_BROWSER=0
@@ -82,6 +89,7 @@ function(configure_hachi_target target)
     target_link_libraries(${target}
         PRIVATE
             NaveCabinetIRs
+            FactoryKeySamples
             FactoryDrumSamples
             tracktion::tracktion_core
             tracktion::tracktion_engine

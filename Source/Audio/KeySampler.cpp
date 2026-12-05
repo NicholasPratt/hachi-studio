@@ -1,8 +1,34 @@
 #include "KeySampler.h"
 #include "TunerCapture.h"
+#include <FactoryKeySamples.h>
 
 namespace
 {
+    struct FactoryKeys
+    {
+        std::array<std::array<Sample::Ptr, 6>, 5> samples;
+        FactoryKeys()
+        {
+            for (int layer = 0; layer < 5; ++layer)
+                for (int key = 0; key < 6; ++key)
+                {
+                    const auto id = juce::String(layer < 2 ? "upright_" : "fm_")
+                                  + juce::String(layer < 2 ? layer : layer - 2) + "_"
+                                  + juce::String(36 + key * 12) + "_flac";
+                    int size = 0;
+                    juce::String error;
+                    if (auto* bytes = FactoryKeySamples::getNamedResource(id.toRawUTF8(), size))
+                        samples[(size_t) layer][(size_t) key] = Sample::load(
+                            std::make_unique<juce::MemoryInputStream>(bytes, (size_t) size, false),
+                            layer < 2 ? "Upright Piano" : "FM Electric Piano", error);
+                }
+        }
+    };
+    const FactoryKeys& factoryKeys()
+    {
+        static const FactoryKeys banks;
+        return banks;
+    }
     juce::String percentText(float v) { return juce::String(juce::roundToInt(v * 100.0f)) + "%"; }
     juce::String secondsText(float v) { return v < 1.0f ? juce::String(juce::roundToInt(v * 1000.0f)) + " ms" : juce::String(v, 2) + " s"; }
 }
@@ -11,6 +37,8 @@ const char* KeySampler::xmlTypeName = "hachiSampler";
 
 KeySampler::KeySampler(te::PluginCreationInfo info) : EffectPlugin(info)
 {
+    factoryKeys(); // Decode once, before the audio callback can play a voice.
+    sound = addChoice("soundBank", "Sound", { "User Sample", "Upright Piano", "FM Electric Piano" }, 0, "Sample");
     root      = addKnob("root", "Root", { 0.0f, 127.0f, 1.0f }, 60.0f,
                         [](float v) { return juce::MidiMessage::getMidiNoteName(juce::roundToInt(v), true, true, 4); }, "Sample");
     fine      = addKnob("fine", "Fine", { -100.0f, 100.0f, 1.0f }, 0.0f, [](float v) { return signedText(v, 0, " ct"); }, "Sample");
@@ -34,6 +62,7 @@ KeySampler::~KeySampler() { notifyListenersOfDeletion(); }
 
 bool KeySampler::isControlActive(const te::AutomatableParameter& p) const
 {
+    if (&p == root) return choiceOf(*sound) == 0;
     if (&p == loopStart)
         return isOn(*loop);
     return true;
@@ -74,6 +103,7 @@ bool KeySampler::loadFile(const juce::File& file, juce::String& error)
     const juce::ScopedValueSetter<bool> loading(ignoreFileChanges, true);
     setFileProperty(fileProperty, adoptFile(file));
     slot.set(sample);
+    sound->setParameter(0, juce::sendNotification);
     return true;
 }
 
@@ -108,8 +138,15 @@ bool KeySampler::useRecording(Sample::Ptr sample, juce::String& error)
     const juce::ScopedValueSetter<bool> loading(ignoreFileChanges, true);
     setFileProperty(fileProperty, file);
     slot.set(sample);
+    sound->setParameter(0, juce::sendNotification);
     detectRoot();
     return true;
+}
+
+Sample::Ptr KeySampler::getSample() const
+{
+    const int bank = choiceOf(*sound);
+    return bank == 0 ? slot.get() : factoryKeys().samples[bank == 1 ? 0 : 2][2];
 }
 
 bool KeySampler::detectRoot()
@@ -171,7 +208,10 @@ void KeySampler::playKey(int note, bool on)
 
 void KeySampler::noteOn(int note, int vel)
 {
-    auto sample = slot.get();
+    const int bank = choiceOf(*sound);
+    const int key = juce::jlimit(0, 5, juce::roundToInt((note - 36) / 12.0));
+    const int layer = bank == 1 ? (vel <= 80 ? 0 : 1) : (vel <= 69 ? 2 : vel <= 109 ? 3 : 4);
+    auto sample = bank == 0 ? slot.get() : factoryKeys().samples[(size_t) layer][(size_t) key];
     if (sample == nullptr)
         return;
     Voice* voice = nullptr;
@@ -188,7 +228,8 @@ void KeySampler::noteOn(int note, int vel)
     v.sample = sample;
     v.note = note;
     v.pos = (double) start->getCurrentValue() * sample->audio.getNumSamples();
-    const double semis = (double) note - root->getCurrentValue() - fine->getCurrentValue() / 100.0;
+    const int factoryRoot = 36 + key * 12 + (layer == 1 && key == 2 ? 3 : 0);
+    const double semis = (double) note - (bank == 0 ? root->getCurrentValue() : (float) factoryRoot) - fine->getCurrentValue() / 100.0;
     v.step = sample->rate / sampleRate * std::pow(2.0, semis / 12.0);
     const float sens = velocity->getCurrentValue();
     v.gain = 1.0f - sens + sens * (float) vel / 127.0f;
