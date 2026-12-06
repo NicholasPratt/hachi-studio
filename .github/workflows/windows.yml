@@ -1,0 +1,72 @@
+# Builds Hachi Studio for Windows x64 and attaches the zip to a GitHub release:
+# when a release is published, or by hand (Actions > Windows build > Run workflow, giving the tag).
+name: Windows build
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and attach to (e.g. v1.0.1)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Keep line endings as they are (the patches must apply exactly)
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Tracktion Engine and JUCE, with Hachi Studio's patches
+        shell: bash
+        run: |
+          git submodule update --init tracktion_engine
+          git -C tracktion_engine config submodule.modules/juce.url https://github.com/juce-framework/JUCE.git
+          git -C tracktion_engine submodule update --init modules/juce
+          git -C tracktion_engine apply ../patches/tracktion_engine.patch
+          git -C tracktion_engine/modules/juce apply ../../../patches/juce.patch
+
+      - name: LAME, for MP3 export
+        shell: bash
+        run: |
+          "$VCPKG_INSTALLATION_ROOT/vcpkg" install mp3lame:x64-windows-static-md
+          root="$VCPKG_INSTALLATION_ROOT/installed/x64-windows-static-md"
+          lib=$(ls "$root"/lib/*mp3lame*.lib | head -1)
+          echo "LAME_INCLUDE_DIR=$root/include" >> "$GITHUB_ENV"
+          echo "LAME_LIBRARY=$lib" >> "$GITHUB_ENV"
+          ls "$root/lib"
+
+      - name: Build
+        shell: bash
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 \
+                -DCMAKE_CXX_FLAGS="/DWIN32 /D_WINDOWS /EHsc /GR /bigobj /utf-8" \
+                -DCMAKE_C_FLAGS="/DWIN32 /D_WINDOWS /utf-8" \
+                -DLAME_INCLUDE_DIR="$LAME_INCLUDE_DIR" -DLAME_LIBRARY="$LAME_LIBRARY"
+          cmake --build build --config Release --target HachiStudio --parallel
+
+      - name: Zip
+        shell: bash
+        run: |
+          version="${TAG#v}"
+          mkdir -p "dist/Hachi Studio"
+          cp "build/HachiStudio_artefacts/Release/Hachi Studio.exe" "dist/Hachi Studio/"
+          cd dist
+          7z a "../Hachi-Studio-$version-Windows-x64.zip" "Hachi Studio" >/dev/null
+          echo "ZIP=Hachi-Studio-$version-Windows-x64.zip" >> "$GITHUB_ENV"
+
+      - name: Attach to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$ZIP" --clobber
