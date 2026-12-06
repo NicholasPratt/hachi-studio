@@ -2,15 +2,11 @@
 #include "Busy.h"
 #include "PluginWindows.h"
 #include "../Audio/Effects.h"
+#include "../Audio/EqDeEsser.h"
 
 namespace
 {
     juce::String dbText(double db) { return db <= -59.9 ? juce::String("-inf") : juce::String(db, 1); }
-
-    juce::String freqText(double hz)
-    {
-        return hz >= 1000.0 ? juce::String(hz / 1000.0, hz >= 10000.0 ? 1 : 2) + " kHz" : juce::String(juce::roundToInt(hz)) + " Hz";
-    }
 
     void setupFader(juce::Slider& fader, juce::Label& value)
     {
@@ -406,40 +402,25 @@ void InsertSlots::showPluginMenu(te::Plugin& plugin)
 
 //==============================================================================
 ChannelStrip::ChannelStrip(AudioEngine& e, Project& p, int trackIndex)
-    : engine(e), project(p), params(e.getTrack(trackIndex)), index(trackIndex), inserts(e, p, trackIndex)
+    : engine(e), project(p), params(e.getTrack(trackIndex)), index(trackIndex), eq(e, p, trackIndex, false), inserts(e, p, trackIndex)
 {
-    lowCut.slider.setRange(20.0, 500.0, 1.0);
-    lowCut.slider.setSkewFactorFromMidPoint(100.0);
-    lowCut.slider.setDoubleClickReturnValue(true, 20.0);
-    lowCut.slider.textFromValueFunction = [](double v) { return v < 20.5 ? juce::String("Off") : freqText(v); };
-    bind(lowCut.slider, project, [this](float v) { params.lowCut = v; });
+    eq.onOpen = [this] { openEq(); };
+    addAndMakeVisible(eq);
 
-    highCut.slider.setRange(1000.0, 20000.0, 10.0);
-    highCut.slider.setSkewFactorFromMidPoint(5000.0);
-    highCut.slider.setDoubleClickReturnValue(true, 20000.0);
-    highCut.slider.textFromValueFunction = [](double v) { return v > 19990.0 ? juce::String("Off") : freqText(v); };
-    bind(highCut.slider, project, [this](float v) { params.highCut = v; });
-
-    midFreq.slider.setRange(200.0, 8000.0, 10.0);
-    midFreq.slider.setSkewFactorFromMidPoint(1000.0);
-    midFreq.slider.setDoubleClickReturnValue(true, 1000.0);
-    midFreq.slider.textFromValueFunction = freqText;
-    bind(midFreq.slider, project, [this](float v) { params.midFreq = v; });
-
-    midGain.slider.setRange(-12.0, 12.0, 0.5);
-    midGain.slider.setDoubleClickReturnValue(true, 0.0);
-    midGain.slider.textFromValueFunction = [](double v) { return juce::String(v, 1) + " dB"; };
-    bind(midGain.slider, project, [this](float v) { params.midGainDb = v; });
-
+    // A send is off at zero; turning it up sends the track to that bus as well.
     const std::array sends { &send1, &send2 };
     for (size_t bus = 0; bus < sends.size(); ++bus)
     {
         auto& slider = sends[bus]->slider;
         slider.setRange(0.0, 1.0, 0.01);
-        slider.setDoubleClickReturnValue(true, 1.0);
-        slider.setTooltip("Post-fader send level to Bus " + juce::String(static_cast<int>(bus) + 1));
-        slider.textFromValueFunction = [](double v) { return juce::String(juce::roundToInt(v * 100.0)) + "%"; };
+        slider.setDoubleClickReturnValue(true, 0.0);
+        slider.setTooltip("Post-fader send to Bus " + juce::String(static_cast<int>(bus) + 1) + " (off at zero)");
+        slider.textFromValueFunction = [](double v)
+        {
+            return v < 0.005 ? juce::String("Off") : juce::String(juce::Decibels::gainToDecibels(v), 1) + " dB";
+        };
         bind(slider, project, [this, bus](float v) { params.sendLevels[bus] = v; });
+        addAndMakeVisible(sends[bus]);
     }
 
     pan.slider.setRange(-1.0, 1.0, 0.01);
@@ -449,25 +430,17 @@ ChannelStrip::ChannelStrip(AudioEngine& e, Project& p, int trackIndex)
         return std::abs(v) < 0.005 ? juce::String("C") : juce::String(juce::roundToInt(std::abs(v) * 100.0)) + (v < 0 ? " L" : " R");
     };
     bind(pan.slider, project, [this](float v) { params.pan = v; });
-
-    for (auto* k : { &lowCut, &highCut, &midFreq, &midGain, &send1, &send2, &pan })
-        addAndMakeVisible(k);
+    addAndMakeVisible(pan);
     addAndMakeVisible(inserts);
 
-    const auto addRoute = [this](juce::TextButton& button, AudioEngine::Route route, juce::Colour colour, const char* tooltip)
+    styleRoute(mainRoute, Theme::accent);
+    mainRoute.setTooltip("Send directly to Main");
+    mainRoute.onClick = [this]
     {
-        styleRoute(button, colour);
-        button.setTooltip(tooltip);
-        button.onClick = [this, route]
-        {
-            engine.setTrackRoute(index, route, !engine.hasTrackRoute(index, route));
-            refresh();
-        };
-        addAndMakeVisible(button);
+        engine.setTrackRoute(index, AudioEngine::Route::Main, !engine.hasTrackRoute(index, AudioEngine::Route::Main));
+        refresh();
     };
-    addRoute(mainRoute, AudioEngine::Route::Main, Theme::accent, "Send directly to Main");
-    addRoute(bus1Route, AudioEngine::Route::Bus1, Theme::monitor, "Send to Bus 1");
-    addRoute(bus2Route, AudioEngine::Route::Bus2, Theme::solo, "Send to Bus 2");
+    addAndMakeVisible(mainRoute);
 
     styleToggle(mute, Theme::mute, params.mute, project);
     styleToggle(solo, Theme::solo, params.solo, project);
@@ -482,22 +455,45 @@ ChannelStrip::ChannelStrip(AudioEngine& e, Project& p, int trackIndex)
     refresh();
 }
 
+ChannelStrip::~ChannelStrip()
+{
+    if (eqPopup != nullptr)
+        if (auto* box = eqPopup->findParentComponentOfClass<juce::CallOutBox>())
+            box->dismiss();
+}
+
+void ChannelStrip::openEq()
+{
+    if (eqPopup != nullptr)
+        return;
+    auto content = std::make_unique<StripEq>(engine, project, index, true);
+    content->setSize(460, 220);
+    eqPopup = content.get();
+    juce::CallOutBox::launchAsynchronously(std::move(content), eq.getScreenBounds(), nullptr);
+}
+
+void ChannelStrip::tickSpectrum()
+{
+    const bool small = eq.isShowing(), popup = eqPopup != nullptr;
+    if (auto* tap = engine.getTrackSpectrum(index))
+        tap->active = small || popup;
+    if (small)
+        eq.tick();
+    if (popup)
+        eqPopup->tick();
+}
+
 void ChannelStrip::refresh()
 {
     const juce::Colour ink(params.colour);
     if (meter.signalColour != ink || !fader.isColourSpecified(juce::Slider::trackColourId))
     {
         meter.signalColour = ink;
-        for (auto* knob : { &lowCut, &highCut, &midFreq, &midGain, &send1, &send2, &pan })
-            knob->slider.setColour(juce::Slider::rotarySliderFillColourId, ink);
+        pan.slider.setColour(juce::Slider::rotarySliderFillColourId, ink);
         for (auto* button : { &mute, &solo })
             button->setColour(juce::TextButton::buttonOnColourId, ink);
         fader.setColour(juce::Slider::trackColourId, ink);
     }
-    sync(lowCut.slider, params.lowCut.load());
-    sync(highCut.slider, params.highCut.load());
-    sync(midFreq.slider, params.midFreq.load());
-    sync(midGain.slider, params.midGainDb.load());
     sync(send1.slider, params.sendLevels[0].load());
     sync(send2.slider, params.sendLevels[1].load());
     sync(pan.slider, params.pan.load());
@@ -506,11 +502,11 @@ void ChannelStrip::refresh()
     mute.setToggleState(params.mute.load(), juce::dontSendNotification);
     solo.setToggleState(params.solo.load(), juce::dontSendNotification);
     mainRoute.setToggleState(engine.hasTrackRoute(index, AudioEngine::Route::Main), juce::dontSendNotification);
-    bus1Route.setToggleState(engine.hasTrackRoute(index, AudioEngine::Route::Bus1), juce::dontSendNotification);
-    bus2Route.setToggleState(engine.hasTrackRoute(index, AudioEngine::Route::Bus2), juce::dontSendNotification);
+    // While recording the routing can't change: a send that's off stays off.
     const bool routingAvailable = engine.getState() != AudioEngine::State::Recording;
-    for (auto* button : { &mainRoute, &bus1Route, &bus2Route })
-        button->setEnabled(routingAvailable);
+    mainRoute.setEnabled(routingAvailable);
+    send1.setEnabled(routingAvailable || params.sendLevels[0].load() > 0.0f);
+    send2.setEnabled(routingAvailable || params.sendLevels[1].load() > 0.0f);
 
     const auto text = dbText(fader.getValue());
     if (faderValue.getText() != text)
@@ -535,24 +531,13 @@ void ChannelStrip::resized()
 {
     auto r = getLocalBounds().reduced(5, 0).withTrimmedTop(24).withTrimmedBottom(6);
 
-    auto knobRow = [&r](Knob& a, Knob& b)
-    {
-        auto row = r.removeFromTop(knobRowHeight).withTrimmedBottom(2);
-        a.setBounds(row.removeFromLeft(row.getWidth() / 2));
-        b.setBounds(row);
-    };
     const bool showKnobs = hasRoomForKnobs(*this);
-    for (auto* knob : { &lowCut, &highCut, &midFreq, &midGain, &pan, &send1, &send2 })
-        knob->setVisible(showKnobs);
+    eq.setVisible(showKnobs);
+    pan.setVisible(showKnobs);
     if (showKnobs)
     {
-        knobRow(lowCut, highCut);
-        knobRow(midFreq, midGain);
-        auto sends = r.removeFromTop(knobRowHeight).withTrimmedBottom(2);
-        const int columnWidth = sends.getWidth() / 3;
-        pan.setBounds(sends.removeFromLeft(columnWidth));
-        send1.setBounds(sends.removeFromLeft(columnWidth));
-        send2.setBounds(sends);
+        eq.setBounds(r.removeFromTop(2 * knobRowHeight).withTrimmedBottom(4));
+        pan.setBounds(r.removeFromTop(knobRowHeight).withTrimmedBottom(2).withSizeKeepingCentre(knobRowHeight, knobRowHeight - 2));
     }
     r.removeFromTop(4);
     inserts.setBounds(r.removeFromTop(InsertSlots::preferredHeight()).reduced(2, 0));
@@ -564,7 +549,16 @@ void ChannelStrip::resized()
     r.removeFromTop(6);
 
     const auto valueRow = r.removeFromBottom(14);
-    layoutRouteButtons(r.removeFromLeft(32).withTrimmedTop(2), { &mainRoute, &bus1Route, &bus2Route });
+    {
+        // Main, then the bus sends under it
+        auto bank = r.removeFromLeft(32).withTrimmedTop(2);
+        mainRoute.setBounds(bank.removeFromTop(20));
+        bank.removeFromTop(4);
+        const int knobHeight = juce::jlimit(24, 42, (bank.getHeight() - 4) / 2);
+        send1.setBounds(bank.removeFromTop(knobHeight));
+        bank.removeFromTop(4);
+        send2.setBounds(bank.removeFromTop(knobHeight));
+    }
     r.removeFromLeft(4);
     meter.setBounds(r.removeFromRight(10));
     r.removeFromRight(4);

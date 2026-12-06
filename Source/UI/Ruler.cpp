@@ -277,7 +277,7 @@ void Ruler::mouseDrag(const juce::MouseEvent& e)
             engine.punchIn = juce::jmin(dragAnchor, s);
             engine.punchOut = juce::jmax(dragAnchor, s);
             if (engine.getRangeMode() == AudioEngine::RangeMode::Off && engine.getState() != AudioEngine::State::Recording)
-                engine.setRangeMode(AudioEngine::RangeMode::Punch);
+                engine.setRangeMode(AudioEngine::RangeMode::Loop);
             break;
         case Drag::PunchIn:
             engine.punchIn = juce::jmin(s, engine.punchOut.load() - 1);

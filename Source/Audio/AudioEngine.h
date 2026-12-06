@@ -15,6 +15,8 @@
 
 namespace te = tracktion;
 class MainOutputGate;
+class StripAnalyser;
+class SpectrumTap;
 
 /**
     The audio side of Hachi Studio, built on Tracktion Engine.
@@ -96,6 +98,8 @@ public:
 
     // Mixer
     TrackParams& getTrack(int index) { return tracks[(size_t) index]; }
+    /** What a track plays after its channel EQ, for the mixer's analyser; nullptr without a song. */
+    SpectrumTap* getTrackSpectrum(int index) const;
     OutputParams& getMaster() { return master; }
     /** Loudness and stereo analysis of the Main output, brought up to date by the engine's timer. */
     MasterAnalysis& getMasterAnalysis() { return *masterAnalysis; }
@@ -281,7 +285,7 @@ public:
     void setRangeMode(RangeMode);
     bool hasRange() const { return punchOut.load() > punchIn.load(); }
     /** Off -> Punch -> Loop -> Off: what the Punch/Loop button steps through. */
-    static RangeMode nextRangeMode(RangeMode m) { return m == RangeMode::Off ? RangeMode::Punch : m == RangeMode::Punch ? RangeMode::Loop : RangeMode::Off; }
+    static RangeMode nextRangeMode(RangeMode m) { return m == RangeMode::Off ? RangeMode::Loop : m == RangeMode::Loop ? RangeMode::Punch : RangeMode::Off; }
 
     /** Recording in loop mode works like a looper. Started from stop, recording begins at the
         start of the loop; started while playing, at the start of the next pass. Each pass
@@ -330,6 +334,7 @@ private:
         te::LowPassPlugin* lowCut = nullptr;
         te::EqualiserPlugin* eq = nullptr;
         te::LowPassPlugin* highCut = nullptr;
+        StripAnalyser* analyser = nullptr;
         te::VolumeAndPanPlugin* volume = nullptr;
         std::array<te::AuxSendPlugin*, kStereoBusCount> sends {};
         MainOutputGate* mainGate = nullptr;
@@ -340,8 +345,8 @@ private:
     /** Last values exchanged with the Edit, to tell which side changed. */
     struct Synced
     {
-        float volumeDb = 0, pan = 0, lowCut = 20, highCut = 20000, midFreq = 1000, midGainDb = 0;
-        std::array<float, kStereoBusCount> sendLevels { 1.0f, 1.0f };
+        float volumeDb = 0, pan = 0, lowCut = 20, highCut = 20000, midFreq = 1000, midGainDb = 0, midQ = 0.5f;
+        std::array<float, kStereoBusCount> sendLevels { 0.0f, 0.0f };
         bool mute = false, solo = false, midi = false;
         juce::String name;
         juce::uint32 colour = 0;

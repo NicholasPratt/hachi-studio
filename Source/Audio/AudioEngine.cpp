@@ -6,6 +6,7 @@
 #include "DrumSampler.h"
 #include "LinuxAudioDevices.h"
 #include "../UI/Appliance.h"
+#include "EqDeEsser.h"
 
 // The direct output sits after both sends. Fading this path leaves the sends and meters intact.
 class MainOutputGate final : public te::Plugin
@@ -75,6 +76,38 @@ private:
     juce::SmoothedValue<float> gain;
 };
 
+// Listens to a track just after its channel EQ, for the mixer's analyser. Passes the audio on untouched.
+class StripAnalyser final : public te::Plugin
+{
+public:
+    static constexpr auto xmlTypeName = "hachiStripAnalyser";
+    static const char* getPluginName() { return "Analyser"; }
+
+    explicit StripAnalyser(te::PluginCreationInfo info) : Plugin(info) {}
+
+    juce::String getName() const override { return getPluginName(); }
+    juce::String getPluginType() override { return xmlTypeName; }
+    juce::String getSelectableDescription() override { return getPluginName(); }
+    bool canBeDisabled() override { return false; }
+    bool takesMidiInput() override { return true; }
+    BusLayout getBusses() const override { return BusLayout::singlePassThrough(); }
+    int getNumOutputChannelsGivenInputs(int channels) override { return channels; }
+    void initialise(const te::PluginInitialisationInfo&) override {}
+    void deinitialise() override {}
+
+    void applyToBuffer(const te::PluginRenderContext& context) override
+    {
+        auto* buffer = context.destBuffer;
+        if (buffer == nullptr || buffer->getNumChannels() == 0 || !tap.active.load(std::memory_order_relaxed))
+            return;
+        const auto* left = buffer->getReadPointer(0, context.bufferStartSample);
+        const auto* right = buffer->getNumChannels() > 1 ? buffer->getReadPointer(1, context.bufferStartSample) : left;
+        tap.push(left, right, context.bufferNumSamples);
+    }
+
+    SpectrumTap tap;
+};
+
 namespace
 {
     constexpr auto& kPalette = kTrackPalette;
@@ -95,6 +128,8 @@ namespace
 
     float toUiDb(float db) { return db <= kMinDb ? kMinDb : db; }
     float toEngineDb(float db) { return db <= kMinDb ? kOffDb : db; }
+    constexpr float kSendOff = 0.001f;   // a send level at or below this is off
+    float sendLevelOf(te::AuxSendPlugin& send) { return send.isEnabled() ? dbToGain(send.getGainDb()) : 0.0f; }
     float levelToGain(const te::DbTimePair& p) { return p.dB <= -99.0f ? 0.0f : juce::Decibels::decibelsToGain(p.dB); }
 
     bool differs(float a, float b) { return std::abs(a - b) > 1.0e-3f * juce::jmax(1.0f, std::abs(b)); }
@@ -184,6 +219,7 @@ AudioEngine::AudioEngine(std::unique_ptr<te::UIBehaviour> ui)
     }
     engine.getPluginManager().createBuiltInType<MidiOutPlugin>();   // before any Edit is loaded
     engine.getPluginManager().createBuiltInType<MainOutputGate>();
+    engine.getPluginManager().createBuiltInType<StripAnalyser>();
     EffectPlugin::registerTypes(engine.getPluginManager());
     setUpInputLayout();
     ensureTrackMidiInputs();
@@ -360,6 +396,7 @@ void AudioEngine::attachEdit(te::Edit* newEdit, bool freshEdit)
         s.track = nullptr;
         s.lowCut = s.highCut = nullptr;
         s.eq = nullptr;
+        s.analyser = nullptr;
         s.volume = nullptr;
         s.sends.fill(nullptr);
         s.mainGate = nullptr;
@@ -445,6 +482,8 @@ void AudioEngine::buildStrips()
             }
             else if (auto* gate = dynamic_cast<MainOutputGate*>(p))
                 s.mainGate = gate;
+            else if (auto* analyser = dynamic_cast<StripAnalyser*>(p))
+                s.analyser = analyser;
         }
         s.volume = s.track->getVolumePlugin();
 
@@ -471,6 +510,8 @@ void AudioEngine::buildStrips()
             s.highCut->frequency->setParameter(20000.0f, juce::sendNotification);
             s.highCut->setEnabled(false);
         }
+        if (s.analyser == nullptr)
+            s.analyser = insertPlugin<StripAnalyser>(*edit, list, list.indexOf(s.highCut) + 1);
         for (int bus = 0; bus < kStereoBusCount; ++bus)
         {
             auto*& send = s.sends[(size_t) bus];
@@ -595,8 +636,9 @@ void AudioEngine::pullAll()
         p.highCut = last.highCut = s.highCut->isEnabled() ? s.highCut->frequency->getCurrentValue() : 20000.0f;
         p.midFreq = last.midFreq = s.eq->midFreq1->getCurrentValue();
         p.midGainDb = last.midGainDb = s.eq->midGain1->getCurrentValue();
+        p.midQ = last.midQ = s.eq->midQ1->getCurrentValue();
         for (size_t bus = 0; bus < s.sends.size(); ++bus)
-            p.sendLevels[bus] = last.sendLevels[bus] = dbToGain(s.sends[bus]->getGainDb());
+            p.sendLevels[bus] = last.sendLevels[bus] = sendLevelOf(*s.sends[bus]);
         p.armed = false;
 
         // The input this track records from, if the Edit already has one assigned.
@@ -709,12 +751,40 @@ void AudioEngine::syncTrack(int t)
     });
     twoWay(p.midFreq, last.midFreq, s.eq->midFreq1->getCurrentValue(), [&](float v) { s.eq->setMidFreq1(v); });
     twoWay(p.midGainDb, last.midGainDb, s.eq->midGain1->getCurrentValue(), [&](float v) { s.eq->setMidGain1(v); });
+    twoWay(p.midQ, last.midQ, s.eq->midQ1->getCurrentValue(), [&](float v) { s.eq->setMidQ1(v); });
 
+    // A send is on while its level is above zero. Switching one on or off changes the routing,
+    // which can't happen while recording: then the knob goes back.
     for (size_t bus = 0; bus < s.sends.size(); ++bus)
-        twoWay(p.sendLevels[bus], last.sendLevels[bus], dbToGain(s.sends[bus]->getGainDb()), [send = s.sends[bus]](float v)
+    {
+        auto& send = *s.sends[bus];
+        if (send.gain->hasAutomationPoints() && !send.isEnabled())
+            send.setEnabled(true);
+        const float engineLevel = sendLevelOf(send);
+        const float uiLevel = p.sendLevels[bus].load();
+        auto& lastLevel = last.sendLevels[bus];
+        if (differs(uiLevel, lastLevel))
         {
-            send->setGainDb(v <= 0.001f ? kOffDb : juce::Decibels::gainToDecibels(v));
-        });
+            const bool on = uiLevel > kSendOff;
+            if (on != send.isEnabled() && getState() == State::Recording)
+            {
+                p.sendLevels[bus] = lastLevel = engineLevel;
+                continue;
+            }
+            if (on)
+                send.setGainDb(juce::Decibels::gainToDecibels(uiLevel));
+            if (on != send.isEnabled())
+            {
+                send.setEnabled(on);
+                KeyedEffect::removeLoopingKeys(*edit);
+            }
+            lastLevel = uiLevel;
+        }
+        else if (differs(engineLevel, lastLevel))
+        {
+            p.sendLevels[bus] = lastLevel = engineLevel;
+        }
+    }
 
     // Name and colour are plain members, only ever changed by the UI.
     if (p.name != last.name)
@@ -869,6 +939,7 @@ void AudioEngine::flattenTrack(int track)
     s.highCut->setEnabled(false);
     set(*s.highCut->frequency, 20000.0f);
     set(*s.eq->midGain1, 0.0f);
+    set(*s.eq->midQ1, 0.5f);
     set(*s.volume->volParam, te::decibelsToVolumeFaderPosition(0.0f));
     set(*s.volume->panParam, 0.0f);
     for (auto* send : s.sends)
@@ -1102,7 +1173,7 @@ std::vector<te::Plugin*> AudioEngine::getInserts(int track) const
 
     auto* instrument = getInstrument(track);
     for (auto* p : s.track->pluginList.getPlugins())
-        if (p != s.lowCut && p != s.eq && p != s.highCut && p != s.volume && p != s.mainGate && p != instrument
+        if (p != s.lowCut && p != s.eq && p != s.highCut && p != s.analyser && p != s.volume && p != s.mainGate && p != instrument
             && std::find(s.sends.begin(), s.sends.end(), p) == s.sends.end()
             && dynamic_cast<te::LevelMeterPlugin*>(p) == nullptr && dynamic_cast<MidiOutPlugin*>(p) == nullptr)
             inserts.push_back(p);
@@ -1125,6 +1196,13 @@ te::Plugin::Ptr AudioEngine::loadPlugin(const juce::PluginDescription& descripti
         return {};
     }
     return plugin;
+}
+
+SpectrumTap* AudioEngine::getTrackSpectrum(int index) const
+{
+    if (edit == nullptr || !juce::isPositiveAndBelow(index, kNumTracks) || strips[(size_t) index].analyser == nullptr)
+        return nullptr;
+    return &strips[(size_t) index].analyser->tap;
 }
 
 te::Plugin* AudioEngine::getInstrument(int track) const
@@ -1225,6 +1303,7 @@ std::vector<AudioEngine::AutomationTarget> AudioEngine::getAutomationTargets(int
     add(s.highCut->frequency.get(), "High Cut", "Mixer");
     add(s.eq->midFreq1.get(), "EQ Freq", "Mixer");
     add(s.eq->midGain1.get(), "EQ Gain", "Mixer");
+    add(s.eq->midQ1.get(), "EQ Q", "Mixer");
 
     std::vector<te::Plugin*> plugins;
     if (auto* instrument = getInstrument(track))

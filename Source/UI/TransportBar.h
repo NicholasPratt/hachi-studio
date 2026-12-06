@@ -68,7 +68,7 @@ private:
                countIn { "Recording count-in", IconButton::Icon::CountIn },
                tuner { "Tuner", IconButton::Icon::Tuner };
     std::unique_ptr<juce::DocumentWindow> tunerWindow;
-    ToggleChip punch   { "Punch", Theme::record, "Off / Punch / Loop (P). Punch records only inside the range; Loop repeats it, "
+    ToggleChip punch   { "Loop", Theme::monitor, "Off / Loop / Punch (P). Punch records only inside the range; Loop repeats it, "
                                                  "and recording in a loop works like a looper. Drag on the lower strip of the ruler to set the range." },
                snap    { "Snap", Theme::accent, "Snap edits to the grid (hold Cmd while dragging to bypass)" },
                mixer   { "Mixer", Theme::accent, "Show the mixer (X)" };

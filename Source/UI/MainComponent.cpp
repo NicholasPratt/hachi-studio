@@ -284,6 +284,7 @@ void MainComponent::timerCallback()
         mixer->tickLoudness();
         mixer->refresh();
     }
+    mixer->tickSpectra();   // also switches the analysers off while the mixer is hidden
 
     transport->tick(project.canRecall(arrange->getSelectedTrack()));
     transport->setDrumPatternsAvailable(selectedDrumSampler() != nullptr);
@@ -861,7 +862,7 @@ juce::PopupMenu MainComponent::getMenuForIndex(int index, const juce::String&)
             m.addItem(item(cmdRecall, "Keep what I just played", project.canRecall(arrange->getSelectedTrack())));
             m.addItem(item(cmdToStart, "Go to Start"));
             m.addSeparator();
-            m.addItem(item(cmdPunch, "Range: Off / Punch / Loop"));
+            m.addItem(item(cmdPunch, "Range: Off / Loop / Punch"));
             m.addItem(item(cmdPunchMode, "Punch In/Out", true, engine.getRangeMode() == AudioEngine::RangeMode::Punch));
             m.addItem(item(cmdLoop, "Loop", true, engine.getRangeMode() == AudioEngine::RangeMode::Loop));
             m.addItem(item(cmdPunchIn, "Set Range Start at Playhead"));

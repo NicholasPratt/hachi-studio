@@ -187,6 +187,7 @@ target_sources(HachiStudioTests PRIVATE
     Source/UI/Ruler.cpp
     Source/UI/SamplerEditors.cpp
     Source/UI/ShortcutHelp.cpp
+    Source/UI/StripEq.cpp
     Source/UI/TrackLanes.cpp
     Source/UI/ZoomScrollBar.cpp)
 

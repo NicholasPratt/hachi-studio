@@ -45,7 +45,7 @@ namespace Shortcuts
         { Context::Global, cmdRecord, "Record / stop recording", 'R' },
         { Context::Global, cmdToStart, "Go to start", juce::KeyPress::homeKey },
         { Context::Global, cmdToStart, "Go to start outside the songwriting lanes", juce::KeyPress::returnKey },
-        { Context::Global, cmdPunch, "Cycle off / punch / loop", 'P' },
+        { Context::Global, cmdPunch, "Cycle off / loop / punch", 'P' },
         { Context::Global, cmdLoop, "Toggle loop", 'L' },
         { Context::Global, cmdPunchIn, "Set range start at playhead", 'I' },
         { Context::Global, cmdPunchOut, "Set range end at playhead", 'O' },

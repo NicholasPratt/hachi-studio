@@ -8,8 +8,8 @@
     Timeline ruler.
       Top part:    bar numbers. Click or drag to move the playhead.
       Bottom strip: the punch / loop range. Drag on empty space to draw a new range (this
-                    turns punch on if the range was off). Drag an edge to adjust it, drag
-                    inside to move it, and double-click to step through off, punch and loop.
+                    turns loop on if the range was off). Drag an edge to adjust it, drag
+                    inside to move it, and double-click to step through off, loop and punch.
 */
 class Ruler : public juce::Component, public juce::SettableTooltipClient, public juce::DragAndDropTarget
 {

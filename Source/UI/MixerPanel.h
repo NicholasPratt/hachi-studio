@@ -2,6 +2,7 @@
 
 #include "Widgets.h"
 #include "LoudnessPanel.h"
+#include "StripEq.h"
 #include "../Project/Project.h"
 
 /** A small labelled rotary knob. */
@@ -53,22 +54,27 @@ class ChannelStrip : public juce::Component
 {
 public:
     ChannelStrip(AudioEngine&, Project&, int trackIndex);
+    ~ChannelStrip() override;
     void refresh();
     void setMeter(float l, float r) { meter.setPeaks(l, r); }
+    /** Feeds the EQ's analyser, and switches the track's tap off while nothing shows it. */
+    void tickSpectrum();
     void paint(juce::Graphics&) override;
     void resized() override;
 
 private:
+    void openEq();
+
     AudioEngine& engine;
     Project& project;
     TrackParams& params;
     const int index;
 
-    Knob lowCut { "LO CUT", Theme::mute }, highCut { "HI CUT", Theme::mute },
-         midFreq { "FREQ", Theme::mute }, midGain { "GAIN", Theme::mute },
-         send1 { "B1 LVL", Theme::monitor }, send2 { "B2 LVL", Theme::solo }, pan { "PAN", Theme::accent };
+    StripEq eq;
+    juce::Component::SafePointer<StripEq> eqPopup;
+    Knob send1 { "B1", Theme::monitor }, send2 { "B2", Theme::solo }, pan { "PAN", Theme::accent };
     InsertSlots inserts;
-    juce::TextButton mainRoute { "Main" }, bus1Route { "B1" }, bus2Route { "B2" };
+    juce::TextButton mainRoute { "Main" };
     juce::TextButton mute { "M" }, solo { "S" };
     juce::Slider fader;
     juce::Label faderValue;
@@ -110,6 +116,7 @@ public:
     void setMasterMeter(float l, float r) { master.setMeter(l, r); }
     void setBusMeter(int bus, float l, float r) { (bus == 0 ? bus1 : bus2).setMeter(l, r); }
     void tickLoudness() { loudness.tick(); }
+    void tickSpectra() { for (auto& s : strips) s->tickSpectrum(); }
     void paint(juce::Graphics&) override;
     void resized() override;
 

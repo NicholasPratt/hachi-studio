@@ -60,7 +60,7 @@ TransportBar::TransportBar(AudioEngine& e, Project& p, TimelineView& v) : engine
     };
     click.onClick   = [this] { engine.metronomeOn = click.getToggleState(); project.markDirty(); };
     countIn.onClick = [this] { engine.countInOn = countIn.getToggleState(); project.markDirty(); };
-    punch.setClickingTogglesState(false);   // it steps through off, punch and loop
+    punch.setClickingTogglesState(false);   // it steps through off, loop and punch
     punch.onClick   = [this] { if (onRangeMode) onRangeMode(); };
     snap.onClick    = [this] { view.snapOn = snap.getToggleState(); };
     mixer.onClick   = [this] { if (onToggleMixer) onToggleMixer(); };
@@ -128,10 +128,10 @@ void TransportBar::showTempoPopup()
 void TransportBar::showRangeMode()
 {
     const auto mode = engine.getRangeMode();
-    const auto text = mode == AudioEngine::RangeMode::Loop ? "Loop" : "Punch";
+    const auto text = mode == AudioEngine::RangeMode::Punch ? "Punch" : "Loop";
     if (punch.getButtonText() != text)
         punch.setButtonText(text);
-    punch.setColour(juce::TextButton::buttonOnColourId, mode == AudioEngine::RangeMode::Loop ? Theme::monitor : Theme::record);
+    punch.setColour(juce::TextButton::buttonOnColourId, mode == AudioEngine::RangeMode::Punch ? Theme::record : Theme::monitor);
     punch.setToggleState(mode != AudioEngine::RangeMode::Off, juce::dontSendNotification);
 }
 

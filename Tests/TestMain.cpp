@@ -13,6 +13,7 @@
 #include "../Source/UI/SamplerEditors.h"
 #include "../Source/UI/TrackLanes.h"
 #include "../Source/UI/ShortcutHelp.h"
+#include "../Source/UI/StripEq.h"
 #include <juce_core/juce_core.h>
 #include "../Source/Audio/RecordingThumbnail.h"
 #include "../Source/Model/Arrangement.h"
@@ -540,8 +541,9 @@ public:
             if (plugin != nullptr)
             {
                 expect(list.indexOf(plugin) < list.indexOf(engine.getAudioTrack(1)->getVolumePlugin()), "pre-fader");
-                expect(dynamic_cast<te::EqualiserPlugin*>(list[list.indexOf(plugin) - 2]) != nullptr
-                       || dynamic_cast<te::LowPassPlugin*>(list[list.indexOf(plugin) - 1]) != nullptr, "after the filters");
+                // The strip's filters, then the analyser that listens to them
+                expect(dynamic_cast<te::LowPassPlugin*>(list[list.indexOf(plugin) - 2]) != nullptr
+                       && list[list.indexOf(plugin) - 1]->getPluginType() == "hachiStripAnalyser", "after the filters");
             }
             expectEquals((int) engine.getInserts(0).size(), 0, "other tracks untouched");
 
@@ -1313,9 +1315,9 @@ public:
 
             beginTest("The range steps through off, punch and loop, never both");
             using Mode = AudioEngine::RangeMode;
-            expect(AudioEngine::nextRangeMode(Mode::Off) == Mode::Punch);
-            expect(AudioEngine::nextRangeMode(Mode::Punch) == Mode::Loop);
-            expect(AudioEngine::nextRangeMode(Mode::Loop) == Mode::Off);
+            expect(AudioEngine::nextRangeMode(Mode::Off) == Mode::Loop);
+            expect(AudioEngine::nextRangeMode(Mode::Loop) == Mode::Punch);
+            expect(AudioEngine::nextRangeMode(Mode::Punch) == Mode::Off);
             engine.punchIn = 0;
             engine.punchOut = (juce::int64) (sr * 3);
             engine.setRangeMode(Mode::Loop);
@@ -6171,6 +6173,83 @@ public:
 };
 
 static LegacyNamesTests legacyNamesTests;
+
+class StripEqTests : public juce::UnitTest
+{
+public:
+    StripEqTests() : juce::UnitTest("Channel strip: drawn EQ and sends", "hachi") {}
+
+    void runTest() override
+    {
+        beginTest("The drawn curve matches the strip's filters");
+        {
+            TrackParams p;
+            constexpr double rate = 48000.0;
+            expectWithinAbsoluteError(StripEq::responseDb(p, 1000.0, rate), 0.0, 0.001);
+            p.lowCut = 100.0f;
+            expectWithinAbsoluteError(StripEq::responseDb(p, 100.0, rate), -3.0, 0.2);
+            expectWithinAbsoluteError(StripEq::responseDb(p, 25.0, rate), -24.0, 1.5);   // 12 dB an octave
+            expectWithinAbsoluteError(StripEq::responseDb(p, 5000.0, rate), 0.0, 0.05);
+            p.lowCut = StripEq::kLowCutOff;
+            p.midFreq = 1000.0f;
+            p.midGainDb = 6.0f;
+            expectWithinAbsoluteError(StripEq::responseDb(p, 1000.0, rate), 6.0, 0.05);
+            const double wide = StripEq::responseDb(p, 2000.0, rate);
+            p.midQ = 4.0f;
+            expect(StripEq::responseDb(p, 2000.0, rate) < wide - 2.0, "A narrow bell leaves the octave above alone");
+            p.midGainDb = 0.0f;
+            p.highCut = 5000.0f;
+            expectWithinAbsoluteError(StripEq::responseDb(p, 5000.0, rate), -3.0, 0.3);
+            expectWithinAbsoluteError(StripEq::responseDb(p, 100.0, rate), 0.0, 0.05);
+        }
+
+        AudioEngine engine;
+        Project project(engine);
+        using Route = AudioEngine::Route;
+        auto& track = engine.getTrack(0);
+
+        beginTest("Sends start at zero, and a send is on while its level is above zero");
+        expectEquals(track.sendLevels[0].load(), 0.0f);
+        expectEquals(track.sendLevels[1].load(), 0.0f);
+        expect(!engine.hasTrackRoute(0, Route::Bus1) && !engine.hasTrackRoute(0, Route::Bus2));
+        track.sendLevels[0] = 0.5f;
+        engine.syncNow();
+        expect(engine.hasTrackRoute(0, Route::Bus1));
+        expect(!engine.hasTrackRoute(0, Route::Bus2));
+        track.sendLevels[0] = 0.0f;
+        engine.syncNow();
+        expect(!engine.hasTrackRoute(0, Route::Bus1));
+        engine.setTrackRoute(0, Route::Bus2, true);   // a song from before the knobs: on at full level
+        engine.syncNow();
+        expectWithinAbsoluteError(track.sendLevels[1].load(), 1.0f, 0.001f);
+
+        beginTest("The bell's width reaches the Edit");
+        auto* audioTrack = engine.getAudioTrack(0);
+        auto eqs = audioTrack->pluginList.getPluginsOfType<te::EqualiserPlugin>();
+        expectEquals(eqs.size(), 1);
+        expectWithinAbsoluteError(track.midQ.load(), 0.5f, 0.001f);
+        track.midQ = 2.0f;
+        engine.syncNow();
+        if (!eqs.isEmpty())
+            expectWithinAbsoluteError(eqs[0]->midQ1->getCurrentValue(), 2.0f, 0.001f);
+
+        beginTest("The analyser listens after the strip's EQ and isn't an insert");
+        expect(engine.getTrackSpectrum(0) != nullptr);
+        expect(engine.getInserts(0).empty());
+        auto& list = audioTrack->pluginList;
+        int highCut = -1, analyser = -1;
+        for (int i = 0; i < list.size(); ++i)
+        {
+            if (auto* lp = dynamic_cast<te::LowPassPlugin*>(list[i]); lp != nullptr && lp->isLowPass())
+                highCut = i;
+            if (list[i]->getPluginType() == "hachiStripAnalyser")
+                analyser = analyser < 0 ? i : -2;   // only one
+        }
+        expect(highCut >= 0 && analyser == highCut + 1);
+    }
+};
+
+static StripEqTests stripEqTests;
 
 
 int main()
