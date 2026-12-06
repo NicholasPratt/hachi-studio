@@ -72,7 +72,8 @@ private:
 
     StripEq eq;
     juce::Component::SafePointer<StripEq> eqPopup;
-    Knob send1 { "B1", Theme::monitor }, send2 { "B2", Theme::solo }, pan { "PAN", Theme::accent };
+    Knob send1 { "B1", Theme::monitor }, send2 { "B2", Theme::solo };
+    juce::Slider pan { juce::Slider::LinearHorizontal, juce::Slider::NoTextBox };
     InsertSlots inserts;
     juce::TextButton mainRoute { "Main" };
     juce::TextButton mute { "M" }, solo { "S" };
@@ -97,7 +98,7 @@ private:
     const bool isBus, bus1;
     const juce::String name;
     const juce::Colour colour;
-    Knob room { "ROOM", Theme::monitor }, damping { "DAMP", Theme::monitor }, wet { "WET", Theme::monitor };
+    Knob room { "DECAY", Theme::monitor }, damping { "DAMP", Theme::monitor }, wet { "WET", Theme::monitor };
     juce::TextButton reverb { "Reverb" }, toMain { "Main" }, toBus2 { "Bus 2" };
     InsertSlots inserts;
     juce::TextButton mute { "M" }, solo { "S" };   // the buses

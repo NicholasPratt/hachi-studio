@@ -30,6 +30,7 @@
 #include "../Source/Audio/DrumSampler.h"
 #include "../Source/Audio/KeySampler.h"
 #include "../Source/Audio/PitchCorrect.h"
+#include "../Source/Audio/SpringReverb.h"
 #include "../Source/Project/Project.h"
 #include "../Source/Project/SongLibrary.h"
 #include "../Source/UI/ZoomScrollBar.h"
@@ -666,9 +667,10 @@ public:
         expect(!engine.bus1FeedsBus2());
         auto* firstBus = engine.getAudioTrack(AudioEngine::kFirstStereoBus);
         auto* secondBus = engine.getAudioTrack(AudioEngine::kFirstStereoBus + 1);
-        expectEquals(firstBus->pluginList.getPluginsOfType<te::ReverbPlugin>().size(), 1);
-        expect(secondBus->pluginList.getPluginsOfType<te::ReverbPlugin>().isEmpty());
-        expect(project.getEdit().getMasterPluginList().getPluginsOfType<te::ReverbPlugin>().isEmpty());
+        expectEquals(firstBus->pluginList.getPluginsOfType<SpringReverb>().size(), 1);
+        expect(firstBus->pluginList.getPluginsOfType<te::ReverbPlugin>().isEmpty());
+        expect(secondBus->pluginList.getPluginsOfType<SpringReverb>().isEmpty());
+        expect(project.getEdit().getMasterPluginList().getPluginsOfType<SpringReverb>().isEmpty());
 
         auto directory = juce::File::createTempFile("hachi-buses");
         expect(directory.createDirectory().wasOk());
@@ -3673,6 +3675,43 @@ public:
                 render(*eq.plugin, buffer);
                 expectWithinAbsoluteError(buffer.getMagnitude(0, 16000, 2048), 0.5f, 0.005f);
             }
+            beginTest("The mastering EQ presets cut only when their range gets loud");
+            {
+                Standalone<EqEffect> eq(fresh);
+                int dynamicPresets = 0;
+                for (auto& info : Presets::list(*eq.effect))
+                {
+                    if (!info.name.startsWith("Master: "))
+                        continue;
+                    juce::String err;
+                    expect(Presets::apply(*eq.effect, info, err), err);
+                    // Each one has a dynamic bell; find the first.
+                    const EqEffect::Band* dynamic = nullptr;
+                    for (auto& b : eq->bands)
+                        if (b.isOn() && b.getType() == EqEffect::Bell && b.maxCut->getCurrentValue() > 0.0f)
+                            dynamic = dynamic != nullptr ? dynamic : &b;
+                    expect(dynamic != nullptr, info.name + " has a dynamic band");
+                    if (dynamic == nullptr)
+                        continue;
+                    ++dynamicPresets;
+                    const double hz = dynamic->freq->getCurrentValue();
+                    eq.plugin->reset();   // no cut left over from the last preset
+                    const double staticDb = eq->responseDb(hz);
+                    const auto gainAt = [&](float level)
+                    {
+                        eq.plugin->reset();
+                        auto buffer = sine(hz, 0.5, level);
+                        render(*eq.plugin, buffer);
+                        return juce::Decibels::gainToDecibels(buffer.getMagnitude(0, 16000, 4096) / level);
+                    };
+                    const float quiet = gainAt(0.003f), loud = gainAt(0.7f);
+                    expectWithinAbsoluteError((double) quiet, staticDb, 0.75, info.name + ": a quiet mix is just EQ'd");
+                    expect(loud < quiet - 0.5f * dynamic->maxCut->getCurrentValue(),
+                           info.name + ": a loud " + juce::String(juce::roundToInt(hz)) + " Hz is turned down (" + juce::String(quiet, 1)
+                               + " dB quiet, " + juce::String(loud, 1) + " dB loud)");
+                }
+                expectEquals(dynamicPresets, 6);
+            }
             beginTest("Stereo Utility swaps channels, sums mono and inverts polarity");
             {
                 Standalone<StereoUtility> u(fresh);
@@ -6282,3 +6321,154 @@ int main()
     std::cout << (failures == 0 ? "ALL TESTS PASSED" : "TESTS FAILED: " + std::to_string(failures)) << std::endl;
     return failures == 0 ? 0 : 1;
 }
+
+class SpringReverbTests : public juce::UnitTest
+{
+public:
+    SpringReverbTests() : juce::UnitTest("Spring Reverb", "hachi") {}
+
+    static float rms(const std::vector<float>& v, int from, int to)
+    {
+        double sum = 0;
+        for (int i = from; i < to; ++i)
+            sum += (double) v[(size_t) i] * v[(size_t) i];
+        return (float) std::sqrt(sum / juce::jmax(1, to - from));
+    }
+
+    void runTest() override
+    {
+        constexpr double rate = 48000.0;
+
+        beginTest("An impulse rings for about the decay time, then dies away");
+        {
+            auto tank = SpringReverb::makeTank(rate);
+            const int length = (int) (rate * 8.0);
+            std::vector<float> l((size_t) length, 0.0f), r((size_t) length, 0.0f);
+            l[0] = r[0] = 0.5f;
+            SpringReverb::process(*tank, l.data(), r.data(), length, 0.5f, 0.5f, 0.33f, 0.0f);
+            expect(std::all_of(l.begin(), l.end(), [](float v) { return std::isfinite(v); }));
+            const int window = (int) (rate * 0.1);
+            float loudest = 0.0f;
+            for (int w = 0; w + window <= length; w += window)
+                loudest = juce::jmax(loudest, rms(l, w, w + window));
+            int quiet = length;
+            for (int w = 0; w + window <= length; w += window)
+                if (rms(l, w, w + window) < loudest * 0.001f) { quiet = w; break; }
+            const double seconds = quiet / rate, expected = SpringReverb::decaySeconds(0.5f);
+            logMessage("Decay 0.5 rings to -60 dB in " + juce::String(seconds, 2) + " s (set to " + juce::String(expected, 2) + " s)");
+            expect(seconds > expected * 0.6 && seconds < expected * 1.5);
+            expect(rms(l, (int) rate, (int) rate + window) > 0.0f && rms(r, (int) rate, (int) rate + window) > 0.0f, "still ringing at 1 s");
+            expect(std::abs(rms(l, 0, (int) rate) - rms(r, 0, (int) rate)) > 0.0f, "two different tanks, for width");
+        }
+
+        beginTest("Each echo chirps: the bass arrives after the treble");
+        {
+            auto tank = SpringReverb::makeTank(rate);
+            const int length = (int) (rate * 0.07);
+            std::vector<float> l((size_t) length, 0.0f), r((size_t) length, 0.0f);
+            l[0] = r[0] = 0.5f;
+            SpringReverb::process(*tank, l.data(), r.data(), length, 0.5f, 1.0f, 0.33f, 0.0f);
+            const auto peakTime = [&](double hz)
+            {
+                juce::IIRFilter band;
+                band.setCoefficients(juce::IIRCoefficients::makeBandPass(rate, hz, 3.0));
+                auto copy = l;
+                band.processSamples(copy.data(), length);
+                int at = 0;
+                for (int i = 0; i < length; ++i)
+                    if (std::abs(copy[(size_t) i]) > std::abs(copy[(size_t) at]))
+                        at = i;
+                return at / rate * 1000.0;
+            };
+            const double low = peakTime(300.0), high = peakTime(3000.0);
+            logMessage("First echo: 3 kHz at " + juce::String(high, 1) + " ms, 300 Hz at " + juce::String(low, 1) + " ms");
+            expect(low > high + 10.0);
+        }
+
+        beginTest("It holds together at full decay with a loud input, and is quiet afterwards");
+        {
+            auto tank = SpringReverb::makeTank(rate);
+            juce::Random random(7);
+            const int length = (int) (rate * 3.0);
+            std::vector<float> l((size_t) length), r((size_t) length);
+            for (int i = 0; i < length; ++i)
+                l[(size_t) i] = r[(size_t) i] = random.nextFloat() * 2.0f - 1.0f;
+            SpringReverb::process(*tank, l.data(), r.data(), length, 1.0f, 1.0f, 0.33f, 0.0f);
+            float peak = 0.0f;
+            for (auto v : l) peak = juce::jmax(peak, std::abs(v));
+            expect(std::isfinite(peak) && peak < 8.0f, "peak " + juce::String(peak));
+            std::vector<float> sl((size_t) (rate * 15.0), 0.0f), sr(sl.size(), 0.0f);
+            SpringReverb::process(*tank, sl.data(), sr.data(), (int) sl.size(), 1.0f, 1.0f, 0.33f, 0.0f);
+            expect(rms(sl, (int) sl.size() - (int) rate, (int) sl.size()) < 0.001f, "dies away");
+        }
+
+        beginTest("At the bus's usual setting the wet level is about the input's");
+        {
+            auto tank = SpringReverb::makeTank(rate);
+            juce::Random random(3);
+            const int length = (int) (rate * 4.0);
+            std::vector<float> l((size_t) length), r((size_t) length), input((size_t) length);
+            for (int i = 0; i < length; ++i)
+                input[(size_t) i] = l[(size_t) i] = r[(size_t) i] = 0.2f * (random.nextFloat() * 2.0f - 1.0f);
+            SpringReverb::process(*tank, l.data(), r.data(), length, 0.5f, 0.5f, 0.33f, 0.0f);
+            const float ratio = rms(l, length - (int) rate, length) / rms(input, length - (int) rate, length);
+            logMessage("Wet / input on noise: " + juce::String(juce::Decibels::gainToDecibels(ratio), 1) + " dB");
+            expect(ratio > 0.4f && ratio < 2.5f);
+        }
+
+        beginTest("It's light enough for a bus");
+        {
+            auto tank = SpringReverb::makeTank(rate);
+            const int block = 512, blocks = (int) (rate * 10.0) / block;
+            std::vector<float> l((size_t) block, 0.1f), r((size_t) block, 0.1f);
+            const auto start = juce::Time::getMillisecondCounterHiRes();
+            for (int b = 0; b < blocks; ++b)
+                SpringReverb::process(*tank, l.data(), r.data(), block, 0.5f, 0.5f, 0.33f, 0.0f);
+            const double ms = juce::Time::getMillisecondCounterHiRes() - start;
+            logMessage("10 s of stereo in " + juce::String(ms, 1) + " ms (" + juce::String(ms / 100.0, 2) + "% of one core)");
+            expect(ms < 500.0);
+        }
+
+        beginTest("Songs with the old bus reverb get the spring, with its settings");
+        {
+            AudioEngine engine;
+            Project project(engine);
+            auto& edit = project.getEdit();
+            auto* bus = engine.getAudioTrack(AudioEngine::kFirstStereoBus);
+            auto& list = bus->pluginList;
+            const int at = list.indexOf(list.getPluginsOfType<SpringReverb>().getFirst());
+            list.getPluginsOfType<SpringReverb>().getFirst()->deleteFromParent();
+            auto old = edit.getPluginCache().createNewPlugin(te::ReverbPlugin::xmlTypeName, {});
+            list.insertPlugin(old, at, nullptr);
+            if (auto* room = dynamic_cast<te::ReverbPlugin*>(old.get()))
+            {
+                room->setRoomSize(0.8f);
+                room->setDamp(0.2f);
+                room->setWet(0.5f);
+                room->setDry(0.0f);
+                room->setEnabled(false);
+            }
+            old = nullptr;   // the Edit owns it, and goes when the song is reopened
+            auto folder = juce::File::createTempFile("hachi-spring");
+            juce::String error;
+            expect(project.saveAs(folder, error), error);
+            expect(project.load(folder, error), error);
+            auto& reloaded = engine.getAudioTrack(AudioEngine::kFirstStereoBus)->pluginList;
+            expect(reloaded.getPluginsOfType<te::ReverbPlugin>().isEmpty());
+            expectEquals(reloaded.getPluginsOfType<SpringReverb>().size(), 1);
+            if (auto* spring = reloaded.getPluginsOfType<SpringReverb>().getFirst())
+            {
+                expectWithinAbsoluteError(spring->decay->getCurrentValue(), 0.8f, 0.01f);
+                expectWithinAbsoluteError(spring->tone->getCurrentValue(), 0.8f, 0.01f);
+                expectWithinAbsoluteError(spring->wet->getCurrentValue(), 0.5f, 0.01f);
+                expectWithinAbsoluteError(spring->dry->getCurrentValue(), 0.0f, 0.001f);
+            }
+            expect(!engine.isBusReverbEnabled());
+            expectWithinAbsoluteError(engine.getBusReverb().room.load(), 0.8f, 0.01f);
+            expectWithinAbsoluteError(engine.getBusReverb().damping.load(), 0.2f, 0.01f);
+            folder.deleteRecursively();
+        }
+    }
+};
+
+static SpringReverbTests springReverbTests;

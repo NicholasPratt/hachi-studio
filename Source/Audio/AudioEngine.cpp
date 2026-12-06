@@ -7,6 +7,7 @@
 #include "LinuxAudioDevices.h"
 #include "../UI/Appliance.h"
 #include "EqDeEsser.h"
+#include "SpringReverb.h"
 
 // The direct output sits after both sends. Fading this path leaves the sends and meters intact.
 class MainOutputGate final : public te::Plugin
@@ -538,13 +539,18 @@ void AudioEngine::buildStrips()
         edit->setAuxBusName(i, name);
         bus.track->setSoloIsolate(true);
         auto& list = bus.track->pluginList;
+        te::ReverbPlugin* oldReverb = nullptr;
         for (auto* plugin : list.getPlugins())
         {
             if (auto* input = dynamic_cast<te::AuxReturnPlugin*>(plugin))
                 bus.input = input;
             if (i == 0)
-                if (auto* room = dynamic_cast<te::ReverbPlugin*>(plugin))
-                    reverb = room;
+            {
+                if (auto* spring = dynamic_cast<SpringReverb*>(plugin))
+                    reverb = spring;
+                else if (auto* room = dynamic_cast<te::ReverbPlugin*>(plugin))
+                    oldReverb = room;
+            }
         }
         if (bus.input == nullptr)
         {
@@ -553,9 +559,19 @@ void AudioEngine::buildStrips()
         }
         if (i == 0 && reverb == nullptr)
         {
-            reverb = insertPlugin<te::ReverbPlugin>(*edit, list, list.indexOf(bus.input) + 1);
-            reverb->setDry(0.0f);
-            reverb->setWet(0.33f);
+            // Bus 1's reverb is a spring tank, all wet. Songs from before it had Tracktion's
+            // reverb there: the spring takes its place and its settings.
+            const int at = oldReverb != nullptr ? list.indexOf(oldReverb) : list.indexOf(bus.input) + 1;
+            reverb = insertPlugin<SpringReverb>(*edit, list, at);
+            reverb->dry->setParameter(0.0f, juce::sendNotification);
+            if (oldReverb != nullptr)
+            {
+                reverb->decay->setParameter(oldReverb->roomSizeValue.get(), juce::sendNotification);
+                reverb->tone->setParameter(1.0f - oldReverb->dampValue.get(), juce::sendNotification);
+                reverb->wet->setParameter(oldReverb->wetValue.get(), juce::sendNotification);
+                reverb->setEnabled(oldReverb->isEnabled());
+                oldReverb->deleteFromParent();
+            }
         }
     }
 }
@@ -658,9 +674,9 @@ void AudioEngine::pullAll()
         bus.params.mute = bus.syncedMute = (bool) bus.track->state[kBusMute];
         bus.params.solo = bus.syncedSolo = (bool) bus.track->state[kBusSolo];
     }
-    busReverb.room = syncedReverb.room = reverb->roomSizeValue.get();
-    busReverb.damping = syncedReverb.damping = reverb->dampValue.get();
-    busReverb.wet = syncedReverb.wet = reverb->wetValue.get();
+    busReverb.room = syncedReverb.room = reverb->decay->getCurrentValue();
+    busReverb.damping = syncedReverb.damping = 1.0f - reverb->tone->getCurrentValue();
+    busReverb.wet = syncedReverb.wet = reverb->wet->getCurrentValue();
 
     bpm = syncedBpm = edit->tempoSequence.getTempo(0)->getBpm();
     beatsPerBar = syncedBeatsPerBar = edit->tempoSequence.getTimeSig(0)->numerator.get();
@@ -811,9 +827,13 @@ void AudioEngine::syncMaster()
         twoWay(bus.params.solo, bus.syncedSolo, (bool) state[kBusSolo], [&](bool v) { state.setProperty(kBusSolo, v, nullptr); });
     }
     applyBusMuteSolo();
-    twoWay(busReverb.room, syncedReverb.room, reverb->roomSizeValue.get(), [&](float v) { reverb->setRoomSize(v); });
-    twoWay(busReverb.damping, syncedReverb.damping, reverb->dampValue.get(), [&](float v) { reverb->setDamp(v); });
-    twoWay(busReverb.wet, syncedReverb.wet, reverb->wetValue.get(), [&](float v) { reverb->setWet(v); });
+    // The bus's knobs: Decay, Damp (the spring's tone, the other way up) and Wet.
+    twoWay(busReverb.room, syncedReverb.room, reverb->decay->getCurrentValue(),
+           [&](float v) { reverb->decay->setParameter(v, juce::sendNotification); });
+    twoWay(busReverb.damping, syncedReverb.damping, 1.0f - reverb->tone->getCurrentValue(),
+           [&](float v) { reverb->tone->setParameter(1.0f - v, juce::sendNotification); });
+    twoWay(busReverb.wet, syncedReverb.wet, reverb->wet->getCurrentValue(),
+           [&](float v) { reverb->wet->setParameter(v, juce::sendNotification); });
 }
 
 void AudioEngine::applyBusMuteSolo()

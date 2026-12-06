@@ -3,6 +3,7 @@
 #include "PluginWindows.h"
 #include "../Audio/Effects.h"
 #include "../Audio/EqDeEsser.h"
+#include "../Audio/SpringReverb.h"
 
 namespace
 {
@@ -423,13 +424,17 @@ ChannelStrip::ChannelStrip(AudioEngine& e, Project& p, int trackIndex)
         addAndMakeVisible(sends[bus]);
     }
 
-    pan.slider.setRange(-1.0, 1.0, 0.01);
-    pan.slider.setDoubleClickReturnValue(true, 0.0);
-    pan.slider.textFromValueFunction = [](double v)
+    pan.setRange(-1.0, 1.0, 0.01);
+    pan.setDoubleClickReturnValue(true, 0.0);
+    pan.setPopupDisplayEnabled(true, true, nullptr);
+    pan.setScrollWheelEnabled(false);
+    pan.setTooltip("Pan (double-click to centre)");
+    pan.getProperties().set("bipolar", true);
+    pan.textFromValueFunction = [](double v)
     {
         return std::abs(v) < 0.005 ? juce::String("C") : juce::String(juce::roundToInt(std::abs(v) * 100.0)) + (v < 0 ? " L" : " R");
     };
-    bind(pan.slider, project, [this](float v) { params.pan = v; });
+    bind(pan, project, [this](float v) { params.pan = v; });
     addAndMakeVisible(pan);
     addAndMakeVisible(inserts);
 
@@ -489,14 +494,14 @@ void ChannelStrip::refresh()
     if (meter.signalColour != ink || !fader.isColourSpecified(juce::Slider::trackColourId))
     {
         meter.signalColour = ink;
-        pan.slider.setColour(juce::Slider::rotarySliderFillColourId, ink);
+        pan.setColour(juce::Slider::trackColourId, ink);
         for (auto* button : { &mute, &solo })
             button->setColour(juce::TextButton::buttonOnColourId, ink);
         fader.setColour(juce::Slider::trackColourId, ink);
     }
     sync(send1.slider, params.sendLevels[0].load());
     sync(send2.slider, params.sendLevels[1].load());
-    sync(pan.slider, params.pan.load());
+    sync(pan, params.pan.load());
     sync(fader, params.volumeDb.load());
     inserts.refresh();
     mute.setToggleState(params.mute.load(), juce::dontSendNotification);
@@ -536,8 +541,9 @@ void ChannelStrip::resized()
     pan.setVisible(showKnobs);
     if (showKnobs)
     {
-        eq.setBounds(r.removeFromTop(2 * knobRowHeight).withTrimmedBottom(4));
-        pan.setBounds(r.removeFromTop(knobRowHeight).withTrimmedBottom(2).withSizeKeepingCentre(knobRowHeight, knobRowHeight - 2));
+        auto top = r.removeFromTop(3 * knobRowHeight);
+        pan.setBounds(top.removeFromBottom(20).reduced(2, 0));
+        eq.setBounds(top.withTrimmedBottom(4));
     }
     r.removeFromTop(4);
     inserts.setBounds(r.removeFromTop(InsertSlots::preferredHeight()).reduced(2, 0));
@@ -584,6 +590,7 @@ OutputStrip::OutputStrip(AudioEngine& e, Project& p, int mixerIndex)
             knob->slider.textFromValueFunction = [](double v) { return juce::String(juce::roundToInt(v * 100.0)) + "%"; };
             addAndMakeVisible(knob);
         }
+        room.slider.textFromValueFunction = [](double v) { return juce::String(SpringReverb::decaySeconds((float) v), 1) + " s"; };
         room.slider.setDoubleClickReturnValue(true, 0.5);
         damping.slider.setDoubleClickReturnValue(true, 0.5);
         wet.slider.setDoubleClickReturnValue(true, 0.33);
@@ -594,7 +601,7 @@ OutputStrip::OutputStrip(AudioEngine& e, Project& p, int mixerIndex)
         styleRoute(reverb, Theme::monitor);
         styleRoute(toMain, Theme::accent);
         styleRoute(toBus2, Theme::solo);
-        reverb.setTooltip("Enable or bypass the Bus 1 reverb");
+        reverb.setTooltip("Enable or bypass the Bus 1 spring reverb");
         toMain.setTooltip("Send Bus 1 directly to Main");
         toBus2.setTooltip("Send Bus 1 through Bus 2");
         reverb.onClick = [this] { engine.setBusReverbEnabled(!engine.isBusReverbEnabled()); refresh(); };

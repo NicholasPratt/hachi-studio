@@ -141,7 +141,18 @@ void DawLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int w, in
         g.setColour(slider.findColour(juce::Slider::backgroundColourId));
         g.fillRoundedRectangle(track, 2.0f);
         g.setColour(fill.withAlpha(0.8f));
-        g.fillRoundedRectangle(track.withRight(pos), 2.0f);
+        if (slider.getProperties()["bipolar"])
+        {
+            // Fills from the centre out, like a pan control, with a mark at the centre.
+            const float centre = bounds.getX() + (float) slider.valueToProportionOfLength(0.0) * bounds.getWidth();
+            g.fillRoundedRectangle(track.withLeft(juce::jmin(centre, pos)).withRight(juce::jmax(centre, pos)), 2.0f);
+            g.setColour(Theme::textDim);
+            g.drawVerticalLine(juce::roundToInt(centre), track.getY() - 3.0f, track.getBottom() + 3.0f);
+        }
+        else
+        {
+            g.fillRoundedRectangle(track.withRight(pos), 2.0f);
+        }
         auto cap = juce::Rectangle<float>(9.0f, juce::jmin(14.0f, bounds.getHeight())).withCentre({pos, bounds.getCentreY()});
         g.setColour(Theme::control);
         g.fillRoundedRectangle(cap, 2.0f);

@@ -6,6 +6,7 @@
 #include "ChorusEffect.h"
 #include "DoublerEffect.h"
 #include "ReverbEffect.h"
+#include "SpringReverb.h"
 #include "Arpeggiator.h"
 #include "AnalogSynth.h"
 #include "DrumSampler.h"
@@ -38,6 +39,7 @@ std::vector<EffectPlugin::Type> EffectPlugin::getTypes()
         type<ChorusEffect>("CE-2, Juno and Dimension-style bucket-brigade chorus"),
         type<DoublerEffect>("Double-tracks a voice: late, detuned, drifting copies, spread wide"),
         type<ReverbEffect>("Rooms, halls, plates and cathedrals, with shimmer"),
+        type<SpringReverb>("A vintage spring tank: the boing, drip and dub of an amp's reverb"),
         type<AutoPanEffect>("Moves the sound between left and right"),
         type<FilterEffect>("Low, high, band pass or notch, with an LFO"),
         type<PitchEffect>("Shifts pitch and formants"),
@@ -63,6 +65,7 @@ void EffectPlugin::registerTypes(te::PluginManager& pm)
     pm.createBuiltInType<ChorusEffect>();
     pm.createBuiltInType<DoublerEffect>();
     pm.createBuiltInType<ReverbEffect>();
+    pm.createBuiltInType<SpringReverb>();
     pm.createBuiltInType<AutoPanEffect>();
     pm.createBuiltInType<FilterEffect>();
     pm.createBuiltInType<PitchEffect>();

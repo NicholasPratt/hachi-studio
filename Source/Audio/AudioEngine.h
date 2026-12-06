@@ -16,6 +16,7 @@
 namespace te = tracktion;
 class MainOutputGate;
 class StripAnalyser;
+class SpringReverb;
 class SpectrumTap;
 
 /**
@@ -434,7 +435,7 @@ private:
     std::array<StereoBus, kStereoBusCount> buses;
     OutputParams master;
     ReverbParams busReverb;
-    te::ReverbPlugin* reverb = nullptr;
+    SpringReverb* reverb = nullptr;   // Bus 1's
     te::LevelMeasurer::Client masterMeter;
     te::LevelMeasurer* masterMeasurer = nullptr;
     te::EditPlaybackContext* meteredContext = nullptr;

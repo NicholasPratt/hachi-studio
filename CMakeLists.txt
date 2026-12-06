@@ -161,6 +161,7 @@ target_sources(HachiStudioTests PRIVATE
     Source/Audio/ChorusEffect.cpp
     Source/Audio/DoublerEffect.cpp
     Source/Audio/ReverbEffect.cpp
+    Source/Audio/SpringReverb.cpp
     Source/Audio/Arpeggiator.cpp
     Source/Audio/AnalogSynth.cpp
     Source/Audio/Samples.cpp
