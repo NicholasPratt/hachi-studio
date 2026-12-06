@@ -117,6 +117,14 @@ MainComponent::MainComponent()
     divider.onReset = [this] { setPanelHeight(MixerPanel::kHeight); savePanelHeights(); };
     addChildComponent(divider);
     arrange->getLanes().onEditMidiClip = [this](juce::int64 id) { openClipEditor(id); };
+    arrange->getLanes().onDetectChords = [this]
+    {
+        juce::String error;
+        if (project.detectChords(arrange->getLanes().getSelection(), error) > 0)
+            arrange->showSongwriting(true);   // to show what it found
+        else if (error.isNotEmpty())
+            showError("Detect Chords", error);
+    };
     arrange->getLanes().onCut = [this] { perform(cmdCut, Context::Arrangement); };
     arrange->getLanes().onCopy = [this] { perform(cmdCopy, Context::Arrangement); };
     arrange->getLanes().onDuplicate = [this] { askToDuplicate(); };

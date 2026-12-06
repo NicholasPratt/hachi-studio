@@ -31,6 +31,8 @@
 #include "../Source/Audio/KeySampler.h"
 #include "../Source/Audio/PitchCorrect.h"
 #include "../Source/Audio/SpringReverb.h"
+#include "../Source/Audio/ChordDetect.h"
+#include "../Source/Audio/ChordPreview.h"
 #include "../Source/Project/Project.h"
 #include "../Source/Project/SongLibrary.h"
 #include "../Source/UI/ZoomScrollBar.h"
@@ -6472,3 +6474,142 @@ public:
 };
 
 static SpringReverbTests springReverbTests;
+
+class ChordDetectTests : public juce::UnitTest
+{
+public:
+    ChordDetectTests() : juce::UnitTest("Chord detection", "hachi") {}
+
+    static ChordDetect::Beat midiBeat(std::initializer_list<int> notes)
+    {
+        ChordDetect::Beat beat;
+        int lowest = 128;
+        for (int n : notes)
+        {
+            ChordDetect::addNote(beat, n, 1.0f);
+            lowest = juce::jmin(lowest, n);
+        }
+        if (lowest < 128)
+            ChordDetect::setBass(beat, lowest, 1.0f);
+        return beat;
+    }
+
+    static juce::String named(const ChordDetect::Beat& beat) { return ChordDetect::symbolFor(ChordDetect::bestChord(beat)); }
+
+    /** A chord as a piano-ish sound: each note with decaying harmonics. */
+    static std::vector<float> play(const std::vector<int>& notes, double seconds, double rate)
+    {
+        std::vector<float> out((size_t) (seconds * rate), 0.0f);
+        for (int n : notes)
+        {
+            const double hz = 440.0 * std::pow(2.0, (n - 69) / 12.0);
+            for (int h = 1; h <= 6; ++h)
+                for (size_t i = 0; i < out.size(); ++i)
+                    out[i] += 0.05f / (float) h * (float) std::sin(juce::MathConstants<double>::twoPi * hz * h * (double) i / rate)
+                            * (float) std::exp(-1.5 * (double) i / rate);
+        }
+        return out;
+    }
+
+    void runTest() override
+    {
+        using ChordDetect::Beat;
+
+        beginTest("Each kind of chord is named, and the lane can play every name");
+        {
+            const std::vector<std::pair<std::vector<int>, juce::String>> cases {
+                { { 60, 64, 67 }, "C" }, { { 57, 60, 64 }, "Am" }, { { 62, 65, 68 }, "Ddim" }, { { 60, 64, 68 }, "Caug" },
+                { { 62, 67, 69 }, "Dsus4" }, { { 55, 59, 62, 65 }, "G7" }, { { 53, 57, 60, 64 }, "Fmaj7" }, { { 50, 53, 57, 60 }, "Dm7" },
+                { { 58, 62, 65 }, "Bb" }, { { 54, 57, 61 }, "F#m" }, { { 56, 60, 63 }, "Ab" }, { { 51, 55, 58 }, "Eb" },
+            };
+            for (auto& [notes, symbol] : cases)
+            {
+                Beat beat;
+                for (int n : notes)
+                    ChordDetect::addNote(beat, n, 1.0f);
+                ChordDetect::setBass(beat, notes.front(), 1.0f);
+                expectEquals(named(beat), symbol);
+                auto played = ChordPreview::notesFor(symbol);
+                std::set<int> want, got;
+                for (int n : notes) want.insert(n % 12);
+                for (int n : played) got.insert(n % 12);
+                expect(want == got, symbol + " plays its own notes in the lane");
+            }
+            expectEquals(named(Beat {}), juce::String("N.C."), "silence");
+            expect(ChordDetect::bestChord(midiBeat({ 60 })).isNone(), "one note alone isn't a chord");
+            expectEquals(named(midiBeat({ 60, 64, 67, 69 })), juce::String("C"), "an added sixth is still C, or Am");
+        }
+
+        beginTest("Chords change on beats, last at least half a bar, and silence carries on");
+        {
+            std::vector<Beat> beats;
+            const auto add = [&](int count, Beat beat) { for (int i = 0; i < count; ++i) beats.push_back(beat); };
+            add(4, midiBeat({ 48, 64, 67, 72 }));
+            add(1, midiBeat({ 50, 65, 69 }));     // one passing beat: too short to be a chord
+            add(3, midiBeat({ 48, 64, 67, 72 }));
+            add(4, midiBeat({ 45, 60, 64, 69 }));
+            add(2, Beat {});                      // a gap: still Am
+            add(2, midiBeat({ 41, 60, 65, 69 }));
+            add(2, midiBeat({ 43, 59, 62, 65, 67 }));
+            const auto segments = ChordDetect::segment(beats, 2);
+            juce::StringArray got;
+            for (auto& s : segments)
+                got.add(juce::String(s.firstBeat) + ":" + ChordDetect::symbolFor(s.chord));
+            expectEquals(got.joinIntoString(" "), juce::String("0:C 8:Am 14:F 16:G7"));
+        }
+
+        beginTest("Chords are heard in audio, one bar each at 120 bpm");
+        {
+            constexpr double rate = 48000.0, beat = 0.5;
+            const std::vector<std::pair<std::vector<int>, juce::String>> progression {
+                { { 48, 60, 64, 67 }, "C" }, { { 45, 57, 60, 64 }, "Am" }, { { 41, 57, 60, 65 }, "F" }, { { 43, 55, 59, 62, 65 }, "G7" },
+            };
+            std::vector<Beat> beats;
+            for (auto& [notes, symbol] : progression)
+            {
+                const auto bar = play(notes, beat * 4, rate);
+                const int perBeat = (int) (beat * rate);
+                for (int b = 0; b < 4; ++b)
+                    beats.push_back(ChordDetect::analyseAudio(bar.data() + b * perBeat, perBeat, rate));
+            }
+            juce::StringArray got;
+            for (auto& s : ChordDetect::segment(beats, 2))
+                got.add(juce::String(s.firstBeat) + ":" + ChordDetect::symbolFor(s.chord));
+            expectEquals(got.joinIntoString(" "), juce::String("0:C 4:Am 8:F 12:G7"));
+        }
+
+        beginTest("Detect Chords writes the selected clips' chords to the lane, replacing those under them, undoably");
+        {
+            AudioEngine engine;
+            Project project(engine);
+            auto& tempo = project.getEdit().tempoSequence;
+            const auto at = [&](double b) { return tempo.toTime(te::BeatPosition::fromBeats(b)); };
+            std::set<juce::int64> ids;
+            for (auto [first, symbol] : std::vector<std::pair<double, const char*>> { { 0.0, "Dm7" }, { 4.0, "G7" }, { 8.0, "Cmaj7" } })
+                if (auto* clip = project.placeChord(0, { at(first), at(first + 4.0) }, symbol, true))
+                    ids.insert((juce::int64) clip->itemID.getRawID());
+            expectEquals((int) ids.size(), 3);
+            project.setSongNote(Project::SongEntry::Chord, te::BeatPosition::fromBeats(2.0), "E");    // under the clips: replaced
+            project.setSongNote(Project::SongEntry::Chord, te::BeatPosition::fromBeats(16.0), "A");   // after them: kept
+
+            juce::String error;
+            expectEquals(project.detectChords(ids, error), 3, error);
+            juce::StringArray lane;
+            for (auto& note : project.songNotes(Project::SongEntry::Chord))
+                lane.add(juce::String(note.beat.inBeats()) + ":" + note.text);
+            expectEquals(lane.joinIntoString(" "), juce::String("0:Dm7 4:G7 8:Cmaj7 16:A"));
+
+            expect(project.undo());
+            lane.clear();
+            for (auto& note : project.songNotes(Project::SongEntry::Chord))
+                lane.add(juce::String(note.beat.inBeats()) + ":" + note.text);
+            expectEquals(lane.joinIntoString(" "), juce::String("2:E 16:A"), "one undo step brings back what was there");
+
+            error.clear();
+            expectEquals(project.detectChords({}, error), 0);
+            expect(error.isNotEmpty(), "nothing to listen to says so");
+        }
+    }
+};
+
+static ChordDetectTests chordDetectTests;

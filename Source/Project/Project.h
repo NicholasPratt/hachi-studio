@@ -82,6 +82,11 @@ public:
     /** Sets each audio clip's gain so its loudest sample peaks at 0 dBFS (up to +40 dB).
         The audio file isn't changed. */
     bool normaliseClips(const std::set<juce::int64>& ids);
+    /** Works out the chords the clips play together, a beat at a time, and writes them to the
+        Chords lane, replacing the chords already under the clips, as one undo step. Audio
+        is analysed by its spectrum, MIDI by its notes; drum tracks are left out. Returns
+        how many chords it wrote. */
+    int detectChords(const std::set<juce::int64>& ids, juce::String& error);
     /** Moves every note in these MIDI clips by this many semitones (kept within 0..127). */
     bool transposeClips(const std::set<juce::int64>& ids, int semitones);
 

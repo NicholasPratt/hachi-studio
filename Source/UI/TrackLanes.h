@@ -72,6 +72,7 @@ public:
     std::function<void()> onViewChanged;    // scrolled or zoomed
     std::function<void(int)> onTrackClicked;
     std::function<void(juce::int64)> onEditMidiClip;   // open the note editor for this clip
+    std::function<void()> onDetectChords;               // write the selected clips' chords to the Chords lane
 
     // The clipboard lives with the Edit menu; the right-click menus use it through these.
     std::function<void()> onCut, onCopy, onDuplicate;

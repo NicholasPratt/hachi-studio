@@ -4,6 +4,7 @@
 #include "../Audio/DrumSampler.h"
 #include "../Audio/Effects.h"
 #include "../Audio/Mp3Encoder.h"
+#include "../Audio/ChordDetect.h"
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -860,6 +861,151 @@ bool Project::normaliseClips(const std::set<juce::int64>& ids)
             any = a.setGain(id, gain) || any;
         return any;
     });
+}
+
+int Project::detectChords(const std::set<juce::int64>& ids, juce::String& error)
+{
+    if (edit == nullptr)
+        return 0;
+    std::vector<Clip> audio, midi;
+    for (auto& [track, clips] : clipsByTrack(arrangement, ids))
+        for (auto& c : clips)
+        {
+            if (!c.midi)
+                audio.push_back(c);
+            else if (dynamic_cast<DrumSampler*>(engine.getInstrument(track)) == nullptr)
+                midi.push_back(c);
+        }
+    if (audio.empty() && midi.empty())
+    {
+        error = "Choose audio or MIDI clips with harmony in them: drum clips have no chords.";
+        return 0;
+    }
+
+    // Whole beats, from the one the first clip starts in to the one the last ends in.
+    auto& tempo = edit->tempoSequence;
+    juce::int64 from = std::numeric_limits<juce::int64>::max(), to = 0;
+    for (auto* list : { &audio, &midi })
+        for (auto& c : *list)
+        {
+            from = std::min(from, c.start);
+            to = std::max(to, c.end());
+        }
+    const double firstBeat = std::floor(tempo.toBeats(engine.toTime(from)).inBeats());
+    const double endBeat = std::ceil(tempo.toBeats(engine.toTime(to)).inBeats() - 1.0e-6);
+    const int count = (int) (endBeat - firstBeat);
+    if (count <= 0)
+        return 0;
+    std::vector<juce::int64> edges((size_t) count + 1);
+    for (int b = 0; b <= count; ++b)
+        edges[(size_t) b] = engine.toSamples(tempo.toTime(te::BeatPosition::fromBeats(firstBeat + b)));
+
+    std::vector<ChordDetect::Beat> beats((size_t) count);
+
+    // MIDI: how long each note sounds in each beat, and the lowest note of each beat.
+    for (auto& c : midi)
+    {
+        auto* clip = getMidiClip(c.id);
+        if (clip == nullptr)
+            continue;
+        std::vector<ChordDetect::Beat> own((size_t) count);
+        std::vector<int> lowest((size_t) count, 128);
+        const auto clipRange = clip->getEditTimeRange();
+        for (auto* note : clip->getSequence().getNotes())
+        {
+            const auto range = note->getEditTimeRange(*clip).getIntersectionWith(clipRange);
+            if (range.isEmpty())
+                continue;
+            const double start = tempo.toBeats(range.getStart()).inBeats() - firstBeat;
+            const double end = tempo.toBeats(range.getEnd()).inBeats() - firstBeat;
+            const float loudness = std::sqrt((float) note->getVelocity() / 127.0f);
+            for (int b = juce::jmax(0, (int) std::floor(start)); b < juce::jmin(count, (int) std::ceil(end)); ++b)
+            {
+                const double share = juce::jmin(end, (double) b + 1.0) - juce::jmax(start, (double) b);
+                if (share <= 0.0)
+                    continue;
+                ChordDetect::addNote(own[(size_t) b], note->getNoteNumber(), (float) share * loudness);
+                if (share >= 0.25)
+                    lowest[(size_t) b] = juce::jmin(lowest[(size_t) b], note->getNoteNumber());
+            }
+        }
+        for (int b = 0; b < count; ++b)
+        {
+            if (lowest[(size_t) b] < 128)
+                ChordDetect::setBass(own[(size_t) b], lowest[(size_t) b], 1.0f);
+            beats[(size_t) b].add(own[(size_t) b]);
+        }
+    }
+
+    // Audio: the spectrum of each beat, read from the clip's file.
+    if (!audio.empty())
+    {
+        const double rate = engine.getSampleRate();
+        auto& formats = engine.getTracktion().getAudioFileFormatManager().readFormatManager;
+        background(audio.size() > 1 ? "Listening for chords in " + juce::String((int) audio.size()) + " clips..." : "Listening for chords...", [&]
+        {
+            for (auto& c : audio)
+            {
+                std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(c.file));
+                if (reader == nullptr || reader->numChannels == 0)
+                    continue;
+                const double ratio = reader->sampleRate / rate;
+                juce::AudioBuffer<float> buffer;
+                for (int b = 0; b < count; ++b)
+                {
+                    const auto start = std::max(edges[(size_t) b], c.start), end = std::min(edges[(size_t) b + 1], c.end());
+                    if (end <= start)
+                        continue;
+                    const auto fileStart = (juce::int64) std::llround((double) (c.sourceOffset + start - c.start) * ratio);
+                    const int length = (int) std::llround((double) (end - start) * ratio);
+                    buffer.setSize((int) reader->numChannels, length, false, false, true);
+                    reader->read(&buffer, 0, length, fileStart, true, true);
+                    for (int ch = 1; ch < buffer.getNumChannels(); ++ch)
+                        buffer.addFrom(0, 0, buffer, ch, 0, length);
+                    buffer.applyGain(0, 0, length, 1.0f / (float) buffer.getNumChannels());
+                    beats[(size_t) b].add(ChordDetect::analyseAudio(buffer.getReadPointer(0), length, reader->sampleRate));
+                }
+            }
+        });
+    }
+
+    const int beatsPerBar = juce::jmax(1, tempo.getTimeSigAt(te::BeatPosition::fromBeats(firstBeat)).numerator.get());
+    const auto segments = ChordDetect::segment(beats, (beatsPerBar + 1) / 2);   // at least half a bar
+    std::vector<std::pair<double, juce::String>> found;
+    for (auto& s : segments)
+        if (!s.chord.isNone() || !found.empty())   // no "N.C." before the first chord
+            found.push_back({ firstBeat + s.firstBeat, ChordDetect::symbolFor(s.chord) });
+    while (!found.empty() && found.back().second == "N.C.")
+        found.pop_back();
+    if (found.empty())
+    {
+        error = "No clear chords were found in the selected clips.";
+        return 0;
+    }
+
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Detect chords");
+    auto root = edit->state.getOrCreateChildWithName(songwritingID, &undo);
+    const auto chordType = songEntryID(SongEntry::Chord);
+    for (int i = root.getNumChildren(); --i >= 0;)
+    {
+        auto entry = root.getChild(i);
+        const double beat = songBeat(entry).inBeats();
+        if (entry.hasType(chordType) && beat >= firstBeat - 1.0e-6 && beat < endBeat - 1.0e-6)
+            root.removeChild(i, &undo);
+    }
+    for (auto& [beat, symbol] : found)
+    {
+        juce::ValueTree entry(chordType);
+        entry.setProperty(songBeatID, beat, nullptr);
+        entry.setProperty(songTextID, symbol, nullptr);
+        root.appendChild(entry, &undo);
+    }
+    undo.beginNewTransaction();
+    dirty = true;
+    if (onChanged)
+        onChanged();
+    return (int) found.size();
 }
 
 bool Project::transposeClips(const std::set<juce::int64>& ids, int semitones)

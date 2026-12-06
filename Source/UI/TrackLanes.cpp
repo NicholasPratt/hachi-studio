@@ -734,7 +734,7 @@ void TrackLanes::updateMarquee(const juce::MouseEvent& e)
 
 namespace
 {
-    enum SelectionAction { kJoin = 20, kNormalise, kTransposeUp, kTransposeDown, kOctaveUp, kOctaveDown };
+    enum SelectionAction { kJoin = 20, kNormalise, kTransposeUp, kTransposeDown, kOctaveUp, kOctaveDown, kDetectChords };
 }
 
 std::set<juce::int64> TrackLanes::joinTargets() const
@@ -788,6 +788,7 @@ void TrackLanes::addSelectionActions(juce::PopupMenu& menu) const
     transpose.addItem(kOctaveUp, "+1 Octave", anyMidi);
     transpose.addItem(kOctaveDown, "-1 Octave", anyMidi);
     menu.addSubMenu("Transpose", transpose, anyMidi);
+    menu.addItem(kDetectChords, "Detect Chords", (anyAudio || anyMidi) && onDetectChords != nullptr);
 }
 
 bool TrackLanes::performSelectionAction(int result)
@@ -800,6 +801,7 @@ bool TrackLanes::performSelectionAction(int result)
         case kTransposeDown: project.transposeClips(selection, -1); break;
         case kOctaveUp:      project.transposeClips(selection, 12); break;
         case kOctaveDown:    project.transposeClips(selection, -12); break;
+        case kDetectChords:  if (onDetectChords) onDetectChords(); return true;
         default: return false;
     }
     pruneSelection();

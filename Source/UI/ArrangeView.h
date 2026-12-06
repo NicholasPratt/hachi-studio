@@ -39,6 +39,8 @@ public:
     int getSelectedTrack() const { return selectedTrack; }
     TrackLanes& getLanes() { return lanes; }
     Ruler& getRuler() { return ruler; }
+    /** Shows or hides the Chords and Lyrics rows. */
+    void showSongwriting(bool);
     TimelineView& getView() { return view; }
 
     static constexpr int kHeaderWidth = 236;

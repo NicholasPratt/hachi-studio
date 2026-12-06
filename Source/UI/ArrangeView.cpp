@@ -7,15 +7,7 @@ ArrangeView::ArrangeView(AudioEngine& e, Project& p)
     addAndMakeVisible(ruler);
     addAndMakeVisible(songwriting);
     songwriting.setTooltip("Show or hide chords and lyrics");
-    songwriting.onClick = [this]
-    {
-        ruler.setSongwritingExpanded(!ruler.isSongwritingExpanded());
-        songwriting.setToggleState(ruler.isSongwritingExpanded(), juce::dontSendNotification);
-        songwriting.setButtonText(ruler.isSongwritingExpanded() ? "Hide songwriting" : "Show songwriting");
-        chordPreview.setVisible(ruler.isSongwritingExpanded());
-        lyricEditor.setVisible(ruler.isSongwritingExpanded());
-        viewChanged();
-    };
+    songwriting.onClick = [this] { showSongwriting(!ruler.isSongwritingExpanded()); };
     addChildComponent(chordPreview);
     chordPreview.setTooltip("Play a short chord when you click its symbol");
     chordPreview.setClickingTogglesState(true);
@@ -281,5 +273,15 @@ void ArrangeView::mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheel
 {
     // Wheel over the track headers scrolls the tracks vertically.
     lanes.scrollY -= (int) std::round(wheel.deltaY * 300.0);
+    viewChanged();
+}
+
+void ArrangeView::showSongwriting(bool show)
+{
+    ruler.setSongwritingExpanded(show);
+    songwriting.setToggleState(show, juce::dontSendNotification);
+    songwriting.setButtonText(show ? "Hide songwriting" : "Show songwriting");
+    chordPreview.setVisible(show);
+    lyricEditor.setVisible(show);
     viewChanged();
 }
