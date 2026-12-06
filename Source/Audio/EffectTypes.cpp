@@ -10,6 +10,7 @@
 #include "AnalogSynth.h"
 #include "DrumSampler.h"
 #include "KeySampler.h"
+#include "PitchCorrect.h"
 
 namespace
 {
@@ -40,6 +41,7 @@ std::vector<EffectPlugin::Type> EffectPlugin::getTypes()
         type<AutoPanEffect>("Moves the sound between left and right"),
         type<FilterEffect>("Low, high, band pass or notch, with an LFO"),
         type<PitchEffect>("Shifts pitch and formants"),
+        type<PitchCorrectEffect>("Tunes a voice to the notes of a key and scale, gently or hard"),
         type<AnalogSynth>("Juno-style poly and SH-101-style mono synth", Kind::Instrument),
         type<DrumSampler>("Sixteen pads of samples, Sitala-style", Kind::Instrument),
         type<KeySampler>("Plays one sound up the keyboard: load it or record it", Kind::Instrument),
@@ -64,6 +66,7 @@ void EffectPlugin::registerTypes(te::PluginManager& pm)
     pm.createBuiltInType<AutoPanEffect>();
     pm.createBuiltInType<FilterEffect>();
     pm.createBuiltInType<PitchEffect>();
+    pm.createBuiltInType<PitchCorrectEffect>();
     pm.createBuiltInType<ArpeggiatorEffect>();
     pm.createBuiltInType<AnalogSynth>();
     pm.createBuiltInType<DrumSampler>();

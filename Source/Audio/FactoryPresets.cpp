@@ -95,6 +95,10 @@ namespace
             { "hachiPitch", "Wide Detune", { { "pitch", 0.0 }, { "fine", 12.0 }, { "mix", 0.4 } } },
             { "hachiPitch", "Chipmunk", { { "pitch", 7.0 }, { "keepFormants", "Off" }, { "formant", 6.0 } } },
             { "hachiPitch", "Deep Voice", { { "pitch", -5.0 }, { "keepFormants", "On" }, { "formant", -4.0 } } },
+            // Pitch Correct
+            { "hachiPitchCorrect", "Natural", { { "speed", 80.0 }, { "amount", 0.8 } } },
+            { "hachiPitchCorrect", "Tight Pop", { { "speed", 20.0 }, { "amount", 1.0 } } },
+            { "hachiPitchCorrect", "Hard Tune", { { "speed", 0.0 }, { "amount", 1.0 } } },
 
             // Doubler
             { "hachiDoubler", "Tight Double", { { "voices", "1 (Centre)" }, { "delay", 15.0 }, { "detune", 5.0 }, { "mix", 0.4 } } },

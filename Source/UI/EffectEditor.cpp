@@ -529,15 +529,15 @@ void EffectEditor::paintDisplay(juce::Graphics& g, juce::Rectangle<int> box, con
     if (display.bipolar)
     {
         g.setFont(Theme::font(9.0f));
-        g.drawText("L", bar.toNearestInt().translated(0, 10).withHeight(10), juce::Justification::left, false);
-        g.drawText("R", bar.toNearestInt().translated(0, 10).withHeight(10), juce::Justification::right, false);
+        g.drawText(display.low, bar.toNearestInt().translated(0, 10).withHeight(10), juce::Justification::left, false);
+        g.drawText(display.high, bar.toNearestInt().translated(0, 10).withHeight(10), juce::Justification::right, false);
     }
 }
 
 void EffectEditor::timerCallback()
 {
     const auto now = effect.getDisplay();
-    if (std::abs(now.value - display.value) > 0.002f)
+    if (std::abs(now.value - display.value) > 0.002f || now.name != display.name)
     {
         display = now;
         repaint(displayBounds());

@@ -46,7 +46,11 @@ public:
     virtual bool isControlActive(const te::AutomatableParameter&) const { return true; }
 
     /** A live reading for the effect's window: the gate's gain, the pan position... */
-    struct Display { juce::String name; float value = 0; bool bipolar = false; };
+    struct Display
+    {
+        juce::String name; float value = 0; bool bipolar = false;
+        juce::String low = "L", high = "R";   // under the ends of a bipolar bar
+    };
     virtual Display getDisplay() const { return {}; }
 
     /** The song tempo. The AudioEngine keeps it up to date; any thread may read it. */

@@ -28,6 +28,7 @@
 #include "../Source/Audio/AnalogSynth.h"
 #include "../Source/Audio/DrumSampler.h"
 #include "../Source/Audio/KeySampler.h"
+#include "../Source/Audio/PitchCorrect.h"
 #include "../Source/Project/Project.h"
 #include "../Source/Project/SongLibrary.h"
 #include "../Source/UI/ZoomScrollBar.h"
@@ -3858,6 +3859,118 @@ public:
                 expect(worst < 1.0e-6f, "dry is the input, delayed by the reported latency");
             }
 
+            beginTest("Pitch Correct: finds a voice's pitch, picks the scale's nearest note, and tunes to it");
+            {
+                // A voice-like tone: a fundamental with a few harmonics.
+                const auto voice = [](double hz, double seconds)
+                {
+                    juce::AudioBuffer<float> b(2, (int) (seconds * kRate));
+                    for (int i = 0; i < b.getNumSamples(); ++i)
+                    {
+                        const double ph = juce::MathConstants<double>::twoPi * hz * i / kRate;
+                        const auto v = (float) (0.3 * std::sin(ph) + 0.15 * std::sin(2 * ph) + 0.08 * std::sin(3 * ph) + 0.04 * std::sin(4 * ph));
+                        b.setSample(0, i, v);
+                        b.setSample(1, i, v);
+                    }
+                    return b;
+                };
+
+                for (double hz : { 82.0, 147.0, 330.0, 440.0, 990.0 })
+                {
+                    const auto b = voice(hz, 0.1);
+                    std::vector<float> decimated;
+                    for (int i = 0; i + 4 <= b.getNumSamples(); i += 4)
+                        decimated.push_back(b.getSample(0, i));
+                    const double found = PitchCorrectEffect::detectPitch(decimated.data(), 512, kRate / 4, 65.0, 1050.0);
+                    expectNear(found, hz, 0.004, "detects " + juce::String(hz) + " Hz");
+                }
+                std::vector<float> noise(512);
+                juce::Random random(3);
+                for (auto& v : noise)
+                    v = random.nextFloat() - 0.5f;
+                expectEquals(PitchCorrectEffect::detectPitch(noise.data(), 512, kRate / 4, 65.0, 1050.0), 0.0, "noise has no pitch");
+
+                const auto cMajor = PitchCorrectEffect::scaleNotes(0, 1);
+                expectEquals(PitchCorrectEffect::nearestNote(61.2, cMajor), 62, "C# is not in C major: D is nearer");
+                expectEquals(PitchCorrectEffect::nearestNote(60.8, cMajor), 60);
+                const auto aMinorPentatonic = PitchCorrectEffect::scaleNotes(9, 5);   // A C D E G
+                expectEquals(PitchCorrectEffect::nearestNote(70.0, aMinorPentatonic), 69, "B flat goes to A");
+                const auto chromatic = PitchCorrectEffect::scaleNotes(0, 0);
+                expectEquals(PitchCorrectEffect::nearestNote(60.6, chromatic, 60), 60, "a note sung between two stays on the one it was on");
+                expectEquals(PitchCorrectEffect::nearestNote(60.7, chromatic, 60), 61, "until it's clearly past halfway");
+
+                Standalone<PitchCorrectEffect> p(fresh);
+                const double latency = p.plugin->getLatencySeconds();
+                expect(latency > 0.01 && latency < 0.09, "latency " + juce::String(latency));
+
+                // A4 sung 40 cents sharp, corrected at once.
+                set(p->speed, 0.0f);
+                auto b = voice(440.0 * std::pow(2.0, 0.4 / 12.0), 2.0);
+                render(*p.plugin, b);
+                const double tuned = frequency(b, 0.5, 1.9, 440.0);
+                logMessage("tuned " + juce::String(tuned, 2));
+                expectNear(tuned, 440.0, 0.004, "to A4");
+                expect(p->getDisplay().name == "A4", p->getDisplay().name);
+
+                // Across a singer's range, each note sung 35 cents sharp.
+                for (int note : { 43, 50, 57, 64, 76 })   // G2 D3 A3 E4 E5
+                {
+                    const double in = 440.0 * std::pow(2.0, (note - 69 + 0.35) / 12.0);
+                    const double want = 440.0 * std::pow(2.0, (note - 69) / 12.0);
+                    p.plugin->reset();
+                    b = voice(in, 2.0);
+                    render(*p.plugin, b);
+                    const double got = frequency(b, 0.5, 1.9, want);
+                    logMessage("note " + juce::String(note) + ": " + juce::String(got, 2) + " / " + juce::String(want, 2));
+                    expectNear(got, want, 0.004, "MIDI note " + juce::String(note));
+                }
+
+                // C major: C#4 sung 30 cents sharp goes to D4; with Amount at zero it stays where it is.
+                set(p->scale, 1.0f);
+                p.plugin->reset();
+                b = voice(277.18 * std::pow(2.0, 0.3 / 12.0), 2.0);
+                render(*p.plugin, b);
+                const double toD = frequency(b, 0.5, 1.9, 293.66);
+                logMessage("to D " + juce::String(toD, 2));
+                expectNear(toD, 293.66, 0.004, "a sharp C# in C major goes to D");
+
+                set(p->amount, 0.0f);
+                p.plugin->reset();
+                b = voice(450.0, 2.0);
+                render(*p.plugin, b);
+                expectNear(frequency(b, 0.5, 1.9, 450.0), 450.0, 0.004, "Amount 0 leaves it alone");
+
+                // The jumps back along the delay line land in phase: no clicks on a pure tone.
+                set(p->amount, 1.0f);
+                set(p->scale, 0.0f);
+                p.plugin->reset();
+                const auto pure = sine(220.0 * std::pow(2.0, 0.45 / 12.0), 2.0, 0.5f);
+                b = pure;
+                render(*p.plugin, b);
+                float steepestIn = 0.0f, steepestOut = 0.0f;
+                for (int i = 1; i < b.getNumSamples(); ++i)
+                {
+                    steepestIn = juce::jmax(steepestIn, std::abs(pure.getSample(0, i) - pure.getSample(0, i - 1)));
+                    if (i > (int) (0.2 * kRate))
+                        steepestOut = juce::jmax(steepestOut, std::abs(b.getSample(0, i) - b.getSample(0, i - 1)));
+                }
+                expect(steepestOut < steepestIn * 1.2f, "smooth: " + juce::String(steepestOut) + " vs " + juce::String(steepestIn));
+                expectNear(frequency(b, 0.5, 1.9, 220.0), 220.0, 0.004, "and in tune");
+
+                // A slow Speed glides there.
+                set(p->amount, 1.0f);
+                set(p->scale, 0.0f);
+                set(p->speed, 300.0f);
+                p.plugin->reset();
+                b = voice(440.0 * std::pow(2.0, 0.4 / 12.0), 2.0);
+                render(*p.plugin, b);
+                const double early = frequency(b, latency + 0.05, latency + 0.12, 445.0);
+                const double late = frequency(b, 1.2, 1.9, 440.0);
+                logMessage("early " + juce::String(early, 2) + " late " + juce::String(late, 2));
+                expect(early > 443.0, "not there yet at first: " + juce::String(early));
+                expectNear(late, 440.0, 0.004, "but there in the end");
+            }
+
             beginTest("Compressor: turns down what goes over the threshold by the ratio");
             {
                 Standalone<CompressorEffect> c(fresh);
@@ -6017,7 +6130,17 @@ int main()
     juce::ScopedJuceInitialiser_GUI juceInit;   // Tracktion needs the message manager and GUI basics
     juce::UnitTestRunner runner;
     runner.setAssertOnFailure(false);
-    runner.runTestsInCategory(std::getenv("HACHI_BENCH") != nullptr ? "hachi-bench" : "hachi");
+    if (const char* only = std::getenv("HACHI_ONLY"))
+    {
+        // HACHI_ONLY=Effects runs just the test classes whose names contain it.
+        juce::Array<juce::UnitTest*> chosen;
+        for (auto* test : juce::UnitTest::getTestsInCategory("hachi"))
+            if (test->getName().containsIgnoreCase(only))
+                chosen.add(test);
+        runner.runTests(chosen);
+    }
+    else
+        runner.runTestsInCategory(std::getenv("HACHI_BENCH") != nullptr ? "hachi-bench" : "hachi");
 
     int failures = 0;
     for (int i = 0; i < runner.getNumResults(); ++i)
