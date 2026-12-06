@@ -44,6 +44,9 @@ jobs:
           lib=$(ls "$root"/lib/*mp3lame*.lib | head -1)
           echo "LAME_INCLUDE_DIR=$root/include" >> "$GITHUB_ENV"
           echo "LAME_LIBRARY=$lib" >> "$GITHUB_ENV"
+          # vcpkg keeps LAME's decoder (mpglib) in a library of its own.
+          decoder=$(ls "$root"/lib/*mpghip*.lib | head -1)
+          echo "LAME_DECODER_LIBRARY=$decoder" >> "$GITHUB_ENV"
           ls "$root/lib"
 
       - name: Build
@@ -54,7 +57,8 @@ jobs:
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 \
                 -DCMAKE_CXX_FLAGS="/DWIN32 /D_WINDOWS /EHsc /GR /bigobj /utf-8" \
                 -DCMAKE_C_FLAGS="/DWIN32 /D_WINDOWS /utf-8" \
-                -DLAME_INCLUDE_DIR="$LAME_INCLUDE_DIR" -DLAME_LIBRARY="$LAME_LIBRARY"
+                -DLAME_INCLUDE_DIR="$LAME_INCLUDE_DIR" -DLAME_LIBRARY="$LAME_LIBRARY" \
+                -DLAME_MPG123_LIBRARY="$LAME_DECODER_LIBRARY"
           cmake --build build --config Release --target HachiStudio --parallel
 
       - name: Zip
