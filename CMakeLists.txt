@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(HachiStudio VERSION 0.10.0)
+project(HachiStudio VERSION 1.0.1)
 
 # Audio code needs the optimiser: a Debug build runs the DSP many times slower. Builds made
 # without saying which kind are Release; use -DCMAKE_BUILD_TYPE=Debug to debug.
