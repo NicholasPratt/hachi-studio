@@ -43,6 +43,11 @@ ArpeggiatorEffect::ArpeggiatorEffect(te::PluginCreationInfo info) : EffectPlugin
     strumTime = addKnob("strumTime", "Strum time", { 2.f, 120.f, 1.f }, 35.f,
                         [](float v) { return juce::String(juce::roundToInt(v)) + " ms"; }, "Pattern");
     latch    = addToggle("latch", "Latch", false, "Feel");
+    for (int i = 0; i < (int) ties.size(); ++i)
+    {
+        ties[(size_t) i] = addToggle("tie" + juce::String(i + 1), "Tie " + juce::String(i + 1), false, "Ties");
+        setLabel(ties[(size_t) i], juce::String(i + 1));
+    }
 }
 
 ArpeggiatorEffect::~ArpeggiatorEffect() { notifyListenersOfDeletion(); }
@@ -272,6 +277,17 @@ void ArpeggiatorEffect::applyToBuffer(const te::PluginRenderContext& fc)
         return (double) k * stepBeats + ((k & 1) ? swingAmount * stepBeats * 0.5 : 0.0);
     };
 
+    auto isTied = [&](long long step) { return isOn(*ties[(size_t) (step & 7)]); };
+    // A note started (or held) at `step` lasts through the tied steps after it, and the gate
+    // applies to the last of them. Eight steps at most: a ninth extends it again when it comes.
+    auto endOfNote = [&](long long step)
+    {
+        long long last = step;
+        while (last - step < 7 && isTied(last + 1))
+            ++last;
+        return stepStart(last) + (stepStart(last + 1) - stepStart(last)) * gate->getCurrentValue();
+    };
+
     long long k = (long long) std::floor(startBeat / stepBeats) - 1;
     for (; ; ++k)
     {
@@ -281,6 +297,13 @@ void ArpeggiatorEffect::applyToBuffer(const te::PluginRenderContext& fc)
         if (at < startBeat - 1.0e-9 || k <= lastStep)
             continue;
         emitUntil(at);
+        if (isTied(k) && (numSounding > 0 || nextStroke < strokeSize))
+        {
+            // Hold on: the note (or the rest of a strum) carries through this step.
+            lastStep = k;
+            offBeat = endOfNote(k);
+            continue;
+        }
         nextStroke = strokeSize = 0;
         lastStep = k;
         if (numSounding > 0)
@@ -302,7 +325,7 @@ void ArpeggiatorEffect::applyToBuffer(const te::PluginRenderContext& fc)
         const double t = toSeconds(at);
         soundingChannel = channel;
         const double length = (stepStart(k + 1) - at) * gate->getCurrentValue();
-        offBeat = at + juce::jmax(length, 0.01);
+        offBeat = juce::jmax(endOfNote(k), at + 0.01);
         if (m == Chord)
         {
             const int direction = choiceOf(*strum);

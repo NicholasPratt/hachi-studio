@@ -6,7 +6,8 @@
 /**
     Plays the notes you hold one at a time, in time with the song: up, down, up and down,
     random, in the order played, or as repeated chords, over one to four octaves, with gate
-    length, swing and latch. It sits in front of a MIDI track's instrument. With the transport
+    length, swing and latch. Rhythm picks which of each eight steps play, and ties hold a note
+    on over the steps after it. It sits in front of a MIDI track's instrument. With the transport
     stopped it keeps its own clock at the song's tempo, starting the moment you play.
 */
 class ArpeggiatorEffect : public EffectPlugin
@@ -47,6 +48,9 @@ public:
     }
 
     te::AutomatableParameter *mode, *rate, *octaves, *gate, *swing, *latch, *velocity, *rhythm, *vamp, *strum, *strumTime;
+    /** One for each step of the 8-step cycle (as in Rhythm): a tied step holds on the note
+        before it instead of playing a new one. */
+    std::array<te::AutomatableParameter*, 8> ties {};
 
 private:
     struct Held { int note; int velocity; };

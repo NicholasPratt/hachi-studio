@@ -4725,6 +4725,60 @@ public:
                     expectWithinAbsoluteError(ons[2].time, 0.040, 1.0e-6);
                     expectWithinAbsoluteError(ons[5].time, 0.165, 1.0e-6);
                 }
+
+                // Ties: a tied step holds on the note before it, and the gate applies at the end.
+                arp.plugin->reset();
+                set(arp->strum, 0);
+                set(arp->mode, ArpeggiatorEffect::Up);
+                set(arp->ties[1], 1.0f);
+                set(arp->ties[5], 1.0f);
+                set(arp->ties[6], 1.0f);
+                events = run(1.0, true, [&](double t, auto& midi) { if (t == 0.0) press(midi, { 67, 60, 64 }); });
+                ons = onsOf(events);
+                expectEquals((int) ons.size(), 5, "steps 2, 6 and 7 are tied");
+                if (ons.size() == 5)
+                {
+                    const int notes[] = { 60, 64, 67, 60, 64 };
+                    const double times[] = { 0.0, 0.25, 0.375, 0.5, 0.875 };
+                    for (size_t i = 0; i < 5; ++i)
+                    {
+                        expectEquals(ons[i].note, notes[i], "the cycle carries on after a tie");
+                        expectWithinAbsoluteError(ons[i].time, times[i], 1.0e-6);
+                    }
+                }
+                const auto offOf = [&](int note, double after)
+                {
+                    for (auto& e : events)
+                        if (!e.on && e.note == note && e.time > after + 1.0e-9)
+                            return e.time;
+                    return -1.0;
+                };
+                expectWithinAbsoluteError(offOf(60, 0.0), 0.1875, 1.0e-6, "held over one tied step, then half a step");
+                expectWithinAbsoluteError(offOf(60, 0.5), 0.8125, 1.0e-6, "held over two");
+                int balance = 0;
+                for (auto& e : events)
+                    balance += e.on ? 1 : -1;
+                expect(balance <= 1, "no notes left hanging");
+
+                // A tie holds a whole chord, even over a rest of the rhythm; with nothing to hold
+                // it changes nothing.
+                arp.plugin->reset();
+                for (auto* tie : arp->ties)
+                    set(tie, 0.0f);
+                set(arp->ties[0], 1.0f);   // after step 7... but at the start there's nothing to hold
+                set(arp->ties[2], 1.0f);   // a rest of the rhythm, holding step 1's chord
+                set(arp->mode, ArpeggiatorEffect::Chord);
+                set(arp->rhythm, 1.0f);   // Offbeat: steps 1, 3, 5, 7
+                events = run(0.5, true, [&](double t, auto& midi) { if (t == 0.0) press(midi, { 60, 64, 67 }); });
+                ons = onsOf(events);
+                expectEquals((int) ons.size(), 6, "chords on steps 1 and 3 only");
+                for (size_t i = 0; i < ons.size(); ++i)
+                    expectWithinAbsoluteError(ons[i].time, i < 3 ? 0.125 : 0.375, 1.0e-6);
+                for (int note : { 60, 64, 67 })
+                    expectWithinAbsoluteError(offOf(note, 0.0), 0.3125, 1.0e-6, "the chord holds over step 2");
+                set(arp->rhythm, 0.0f);
+                for (auto* tie : arp->ties)
+                    set(tie, 0.0f);
             }
 
             beginTest("Arpeggiator: only on MIDI tracks, ahead of the instrument");
