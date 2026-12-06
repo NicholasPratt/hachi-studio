@@ -105,6 +105,8 @@ public:
     // An existing lyric is edited by identity, so other lines at the same beat stay intact.
     void setSongNote(SongEntry, te::BeatPosition, const juce::String&, juce::ValueTree entry = {});
     void moveLyric(juce::ValueTree lyric, te::BeatPosition);
+    /** Moves a chord to another beat, as one undo step. A chord already on that beat is replaced. */
+    void moveChord(juce::ValueTree chord, te::BeatPosition);
     juce::ValueTree adjacentLyric(juce::ValueTree lyric, int direction) const;
     void reorderLyric(juce::ValueTree lyric, int direction);
     void mergeLyric(juce::ValueTree lyric, int direction);

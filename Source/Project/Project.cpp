@@ -1294,6 +1294,23 @@ void Project::moveLyric(juce::ValueTree lyric, te::BeatPosition beat)
     undo.beginNewTransaction();
 }
 
+void Project::moveChord(juce::ValueTree chord, te::BeatPosition beat)
+{
+    auto root = edit->state.getChildWithName(songwritingID);
+    const auto chordType = songEntryID(SongEntry::Chord);
+    if (!chord.hasType(chordType) || !root.isValid() || chord.getParent() != root
+        || beat < te::BeatPosition() || songBeat(chord) == beat)
+        return;
+
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Move chord to beat");
+    for (int i = root.getNumChildren(); --i >= 0;)
+        if (auto other = root.getChild(i); other != chord && other.hasType(chordType) && songBeat(other) == beat)
+            root.removeChild(i, &undo);
+    chord.setProperty(songBeatID, beat.inBeats(), &undo);
+    undo.beginNewTransaction();
+}
+
 juce::ValueTree Project::adjacentLyric(juce::ValueTree lyric, int direction) const
 {
     auto root = edit->state.getChildWithName(songwritingID);

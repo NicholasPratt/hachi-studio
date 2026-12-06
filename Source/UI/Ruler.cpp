@@ -245,21 +245,35 @@ void Ruler::mouseDrag(const juce::MouseEvent& e)
         repaint();
         return;
     }
-    if (draggedChord && e.mouseWasDraggedSinceMouseDown())
+    if (draggedChord)
     {
-        auto chord = std::exchange(draggedChord, std::nullopt);
+        if (!e.mouseWasDraggedSinceMouseDown())
+            return;
+        const auto lane = songLane(Project::SongEntry::Chord);
+        const bool alongLane = e.position.y < lane.getBottom();
+        if (alongLane || !draggedChord->playable)
+        {
+            // Along the lane: to another beat. Below it, a chord that can't play is let go.
+            draggedChord->target = alongLane && e.position.x >= lane.getX() && e.position.x < lane.getRight()
+                ? std::optional(songBeatAt(e.position.x - draggedChord->grabOffset)) : std::nullopt;
+            repaint();
+            return;
+        }
+        // Down off the lane: onto a track, as a MIDI clip.
+        auto chord = std::exchange(draggedChord, std::nullopt)->note;
+        repaint();
         if (auto* container = juce::DragAndDropContainer::findParentDragContainerFor(this))
         {
             const auto font = Theme::font(13, true);
-            const auto width = juce::roundToInt(juce::GlyphArrangement::getStringWidth(font, chord->text)) + 18;
+            const auto width = juce::roundToInt(juce::GlyphArrangement::getStringWidth(font, chord.text)) + 18;
             juce::Image image(juce::Image::ARGB, width, 24, true);
             juce::Graphics graphics(image);
             graphics.setColour(Theme::panelLight);
             graphics.fillRoundedRectangle(image.getBounds().toFloat(), 4);
             graphics.setColour(Theme::text);
             graphics.setFont(font);
-            graphics.drawText(chord->text, image.getBounds(), juce::Justification::centred);
-            const juce::Array<juce::var> payload { chord->text, chord->beat.inBeats() };
+            graphics.drawText(chord.text, image.getBounds(), juce::Justification::centred);
+            const juce::Array<juce::var> payload { chord.text, chord.beat.inBeats() };
             container->startDragging(juce::var(payload), this, juce::ScaledImage(image), false, nullptr, &e.source);
         }
         return;
@@ -314,7 +328,17 @@ void Ruler::mouseUp(const juce::MouseEvent& e)
         return;
     }
     if (auto chord = std::exchange(draggedChord, std::nullopt))
-        engine.previewChord(chord->text);
+    {
+        if (!e.mouseWasDraggedSinceMouseDown())
+            engine.previewChord(chord->note.text);
+        else if (chord->target && *chord->target != chord->note.beat && engine.getState() != AudioEngine::State::Recording)
+        {
+            project.moveChord(chord->note.entry, *chord->target);
+            if (onViewChanged) onViewChanged();
+        }
+        repaint();
+        return;
+    }
     if (drag != Drag::None && drag != Drag::Locate
         && (engine.punchIn.load() != dragOrigIn || engine.punchOut.load() != dragOrigOut))
     {
@@ -499,11 +523,12 @@ void Ruler::paintSongNotes(juce::Graphics& g, Project::SongEntry kind)
         for (const auto& line : lyricLines)
             drawLine(lyricBounds(line), line.note.text);
 
-    const auto dropBeat = lyricDropBeat ? lyricDropBeat : draggedLyric ? draggedLyric->target : std::nullopt;
-    if (!chord && dropBeat)
+    const auto dropBeat = chord ? (draggedChord ? draggedChord->target : std::nullopt)
+                                : lyricDropBeat ? lyricDropBeat : draggedLyric ? draggedLyric->target : std::nullopt;
+    if (dropBeat)
     {
         const auto x = view.xFor(engine.toSamples(tempo.toTime(*dropBeat)));
-        g.setColour(Theme::accent);
+        g.setColour(chord ? Theme::monitor : Theme::accent);
         g.drawLine(x, lane.getY(), x, lane.getBottom(), 2);
     }
 
@@ -768,8 +793,9 @@ void Ruler::songNoteClick(const juce::MouseEvent& e, Project::SongEntry kind)
     }
     if (chord && note)
     {
-        if (engine.getState() != AudioEngine::State::Recording && !ChordPreview::notesFor(note->text).isEmpty())
-            draggedChord = note;
+        const float x = view.xFor(engine.toSamples(project.getEdit().tempoSequence.toTime(note->beat)));
+        if (engine.getState() != AudioEngine::State::Recording)
+            draggedChord = ChordDrag { *note, e.position.x - x, !ChordPreview::notesFor(note->text).isEmpty(), {} };
         else
             engine.previewChord(note->text);
     }

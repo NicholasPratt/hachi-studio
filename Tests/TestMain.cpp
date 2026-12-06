@@ -6608,6 +6608,30 @@ public:
             error.clear();
             expectEquals(project.detectChords({}, error), 0);
             expect(error.isNotEmpty(), "nothing to listen to says so");
+
+            beginTest("A chord moves to another beat, replacing one already there, undoably");
+            const auto chordLane = [&]
+            {
+                juce::StringArray l;
+                for (auto& note : project.songNotes(Project::SongEntry::Chord))
+                    l.add(juce::String(note.beat.inBeats()) + ":" + note.text);
+                return l.joinIntoString(" ");
+            };
+            const auto chordAt = [&](double beat)
+            {
+                for (auto& note : project.songNotes(Project::SongEntry::Chord))
+                    if (juce::exactlyEqual(note.beat.inBeats(), beat))
+                        return note.entry;
+                return juce::ValueTree();
+            };
+            project.moveChord(chordAt(2.0), te::BeatPosition::fromBeats(6.0));
+            expectEquals(chordLane(), juce::String("6:E 16:A"));
+            project.moveChord(chordAt(6.0), te::BeatPosition::fromBeats(16.0));
+            expectEquals(chordLane(), juce::String("16:E"), "onto a chord: it takes its place");
+            expect(project.undo());
+            expectEquals(chordLane(), juce::String("6:E 16:A"), "one undo brings the other back");
+            project.moveChord(chordAt(6.0), te::BeatPosition::fromBeats(-1.0));
+            expectEquals(chordLane(), juce::String("6:E 16:A"), "not before the start");
         }
     }
 };

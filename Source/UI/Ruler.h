@@ -90,7 +90,15 @@ private:
     std::optional<LyricDrag> draggedLyric;
     std::optional<te::BeatPosition> lyricDropBeat;
     bool songwritingExpanded = false;
-    std::optional<Project::SongNote> draggedChord;
+    /** A chord being dragged: along the lane to another beat, or off it onto a track. */
+    struct ChordDrag
+    {
+        Project::SongNote note;
+        float grabOffset;
+        bool playable;
+        std::optional<te::BeatPosition> target;
+    };
+    std::optional<ChordDrag> draggedChord;
 
     void sectionClick(const juce::MouseEvent&);
     void nameSection(te::TimeRange);
