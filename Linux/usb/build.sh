@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the Hachi Studio USB drive image, build-usb/hachi-studio-usb.img. Run from the
-# repository root on any machine with Docker (on a Mac: Colima or Docker Desktop, Intel or
-# Apple Silicon running x86-64 containers):
+# repository root on any machine with Docker (on a Mac: Colima or Docker Desktop; on Apple
+# Silicon with x86-64 emulation, e.g. `colima start --vz-rosetta`):
 #   Linux/usb/build.sh
 # Then write the image to a USB drive (8 GB or more) with balenaEtcher or Raspberry Pi
 # Imager ("Use custom"). Everything on the drive is replaced.
@@ -13,13 +13,14 @@ set -eu
 OUT=build-usb
 mkdir -p "$OUT"
 
-docker build -q -t hachi-linux Linux >/dev/null
+# The app is x86-64 like the drive; the image builder runs natively.
+docker build -q --platform linux/amd64 -t hachi-linux Linux >/dev/null
 docker build -q -t hachi-usb-builder Linux/usb >/dev/null
 
 # 1. Hachi Studio itself, built in the same Debian 13 the drive runs (build files are kept in a
 #    Docker volume, as Linux/build.sh does).
 if [ "${SKIP_APP:-0}" != 1 ]; then
-    docker run --rm -v "$PWD":/src -v hachi-build:/build -w /src \
+    docker run --rm --platform linux/amd64 -v "$PWD":/src -v hachi-build:/build -w /src \
         -e BUILD_DIR=/build/release -e RUN_TESTS=0 hachi-linux Linux/build.sh
 fi
 
