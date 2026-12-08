@@ -5,7 +5,8 @@
 
 /** The audio device chooser, plus which input channels are recorded as stereo pairs. */
 class AudioSettingsDialog : public juce::Component,
-                            private juce::ChangeListener
+                            private juce::ChangeListener,
+                            private juce::Timer
 {
 public:
     explicit AudioSettingsDialog(AudioEngine&);
@@ -17,10 +18,11 @@ public:
 private:
     void changeListenerCallback(juce::ChangeBroadcaster*) override;
     void rebuildPairs();
+    void timerCallback() override;
 
     AudioEngine& engine;
     std::unique_ptr<juce::AudioDeviceSelectorComponent> selector;
-    juce::Label pairsTitle;
+    juce::Label pairsTitle, performance;
     juce::OwnedArray<juce::ToggleButton> pairs;
     juce::TextButton closeButton { "Close" };
 

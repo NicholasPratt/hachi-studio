@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Effects.h"
+#include "EqDeEsser.h"
 #include <memory>
 
 /**
@@ -34,6 +35,12 @@ public:
     void applyToBuffer(const te::PluginRenderContext&) override;
     bool isControlActive(const te::AutomatableParameter&) const override;
 
+    float cutoffHz() const { return cutoffHz(cutoff->getCurrentValue()); }
+    float cutoffHz(float position) const;
+    std::array<float, 3> envelopeTimesMs() const;
+    SpectrumTap scope;
+    std::atomic<float> displayCutoff { 0.0f }, displayRate { 48000.0f }, displayLfo { 0.0f }, displayEnvelope { 0.0f };
+
     enum VoiceMode { Mono, PolyI, PolyII };
     static juce::StringArray voiceModeNames() { return { "Mono", "Poly I", "Poly II" }; }
 
@@ -44,7 +51,7 @@ public:
     // Envelope
     te::AutomatableParameter *attack, *decay, *sustain, *release, *vcaMode, *envModel;
     // LFO
-    te::AutomatableParameter *lfoRate, *lfoDelay, *lfoPitch;
+    te::AutomatableParameter *lfoRate, *lfoDelay, *lfoPitch, *lfoShape, *lfoWave;
     // Voice
     te::AutomatableParameter *voiceMode, *glide, *chorus, *analog, *volume;
 

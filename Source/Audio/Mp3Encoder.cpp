@@ -15,7 +15,7 @@ bool Mp3Encoder::isAvailable()
 }
 
 bool Mp3Encoder::encode([[maybe_unused]] const juce::File& wav, [[maybe_unused]] const juce::File& output,
-                        [[maybe_unused]] int bitrateKbps)
+                        [[maybe_unused]] int bitrateKbps, [[maybe_unused]] const std::function<bool()>& cancelled)
 {
    #if defined(HACHI_HAS_LAME)
     auto reader = std::unique_ptr<juce::AudioFormatReader>(
@@ -53,6 +53,8 @@ bool Mp3Encoder::encode([[maybe_unused]] const juce::File& wav, [[maybe_unused]]
 
     for (juce::int64 position = 0; position < reader->lengthInSamples; position += blockSize)
     {
+        if (cancelled && cancelled())
+            return false;
         const auto samples = (int) std::min<juce::int64>(blockSize, reader->lengthInSamples - position);
         if (!reader->read(&pcm, 0, samples, position, true, true)
             || !write(lame_encode_buffer_ieee_float(lame, pcm.getReadPointer(0), pcm.getReadPointer(1),
@@ -60,7 +62,7 @@ bool Mp3Encoder::encode([[maybe_unused]] const juce::File& wav, [[maybe_unused]]
             return false;
     }
 
-    if (!write(lame_encode_flush(lame, bytes.data(), capacity)))
+    if ((cancelled && cancelled()) || !write(lame_encode_flush(lame, bytes.data(), capacity)))
         return false;
 
     // Replace the placeholder frame with the final tag carrying encoder delay and padding.

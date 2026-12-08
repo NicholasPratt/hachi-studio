@@ -251,6 +251,29 @@ private:
 };
 
 //==============================================================================
+class BusCrossover final : public EffectPlugin
+{
+public:
+    explicit BusCrossover(te::PluginCreationInfo);
+    ~BusCrossover() override { notifyListenersOfDeletion(); }
+
+    static constexpr auto xmlTypeName = "hachiBusCrossover";
+    static const char* getPluginName() { return "Bus Crossover"; }
+    juce::String getName() const override { return getPluginName(); }
+    juce::String getPluginType() override { return xmlTypeName; }
+    juce::String getSelectableDescription() override { return getName(); }
+    BusLayout getBusses() const override { return BusLayout::singlePassThrough(); }
+    int getNumOutputChannelsGivenInputs(int channels) override { return channels; }
+    te::AutomatableParameter* getAuxSendCrossover() const override { return cutoff; }
+
+    void initialise(const te::PluginInitialisationInfo&) override {}
+    void deinitialise() override {}
+    void applyToBuffer(const te::PluginRenderContext&) override {}
+
+private:
+    te::AutomatableParameter* cutoff;
+};
+
 class GateEffect : public KeyedEffect
 {
 public:

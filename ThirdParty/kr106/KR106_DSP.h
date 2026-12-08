@@ -194,6 +194,7 @@ public:
     mLFOBuffer.reserve(4096);
     mLFORawBuffer.reserve(4096);
     mSyncBuffer.reserve(4096);
+    mUnisonStack.reserve(128);
     mModulations.resize(kNumModulations, nullptr);
 
     // Shared mix-bus decimator pair (same coefficients as the
@@ -470,7 +471,7 @@ public:
     }
   }
 
-  void ProcessBlock(T** inputs, T** outputs, int nOutputs, int nFrames)
+  void ProcessBlock(T** inputs, T** outputs, int nOutputs, int nFrames, bool generateScope = true)
   {
     (void)inputs;
     for (int c = 0; c < nOutputs; c++)
@@ -491,11 +492,18 @@ public:
       mMixBusOS.resize(nFramesOS, 0.f);
     std::memset(mMixBusOS.data(), 0, sizeof(float) * nFramesOS);
 
-    memset(mSyncBuffer.data(), 0, nFrames * sizeof(T));
     int scopeVoice = -1;
-    int64_t oldestAge = INT64_MAX;
-    for (int i = 0; i < mActiveVoices; i++)
-      if (mVoices[i]->GetBusy() && mVoiceAge[i] < oldestAge) { oldestAge = mVoiceAge[i]; scopeVoice = i; }
+    if (generateScope)
+    {
+      memset(mSyncBuffer.data(), 0, nFrames * sizeof(T));
+      int64_t oldestAge = INT64_MAX;
+      for (int i = 0; i < mActiveVoices; i++)
+        if (mVoices[i]->GetBusy() && mVoiceAge[i] < oldestAge)
+        {
+          oldestAge = mVoiceAge[i];
+          scopeVoice = i;
+        }
+    }
 
     bool anyBusy = false;
     for (int i = 0; i < mActiveVoices; i++) anyBusy |= mVoices[i]->GetBusy();
@@ -518,13 +526,13 @@ public:
           mLfoTickAccum -= 1.f;
           mLFO.Tick106();
         }
-        float tri = mLFO.mIntTri;
+        const float wave = mLFO.mMorphEnabled ? mLFO.mIntWave : mLFO.mIntTri;
         float amp = mLFO.mAmpInt;
-        mLFOBuffer[s] = static_cast<T>(tri * amp);
-        mLFORawBuffer[s] = static_cast<T>(tri);
+        mLFOBuffer[s] = static_cast<T>(wave * amp);
+        mLFORawBuffer[s] = static_cast<T>(wave);
         mNoiseBuffer[s] = static_cast<T>(mNoise.Process());
       }
-      mLFO.mLastTri = mLFO.mIntTri;
+      mLFO.mLastTri = mLFO.mMorphEnabled ? mLFO.mIntWave : mLFO.mIntTri;
       mLFO.mAmp = mLFO.mAmpInt;
     }
     else
@@ -735,6 +743,7 @@ public:
     ForEachVoice([this, sampleRate, blockSize](kr106::Voice<T>& v) {
       v.SetSampleRateAndBlockSize(sampleRate, blockSize);
       v.mOsc.SetTables(&mSawTables);
+      v.ForceFinish();
     });
     // Clear voice allocation so prepareToPlay re-trigger starts clean
     std::fill(std::begin(mVoiceNote), std::end(mVoiceNote), -1);

@@ -1,0 +1,22 @@
+Strings (section, sustained with vibrato)
+-----------------------------------------
+
+From VS Chamber Orchestra 2: Community Edition (VSCO 2 CE) by Versilian Studios.
+Recorded by Sam Gossner & Simon Dalzell; sample cutting by Elan Hickler/Soundemote.
+https://versilian-studios.com/vsco-community/
+https://github.com/sgossner/VSCO-2-CE (revision 440300901dfe9275fd84e0b7763af1f8443ae62e)
+
+Source files (VSCO names middle C as C3), soft and loud:
+  36, 43  Strings/Cello Section/susvib/susvib_{C1,G1}_{v1,v3}_1.wav
+  50, 55  Strings/Viola Section/susvib/ViolaEns_susvib_{D2,G2}_{v1,v2}_1.wav
+  62..83  Strings/Violin Section/susVib/VlnEns_susVib_{D3,A3,E4,B4}_{v1,v2}.wav
+
+Hachi Studio trimmed each note from its onset to just before the bow lets go (at
+most 6 seconds), faded the last 20 ms, normalized each note's two dynamics together so
+the soft one stays softer (loudest at -0.5 dBFS), and stored them as 16-bit FLAC
+at the original 44.1 kHz. strings_<layer>_<root>.flac is the note played at MIDI
+note <root>; layer 0 is the soft dynamic.
+
+
+Published under the terms of Creative Commons CC0 public domain dedication:
+https://creativecommons.org/publicdomain/zero/1.0/

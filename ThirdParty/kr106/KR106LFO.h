@@ -72,6 +72,18 @@ static inline float sliderFromLfoDivision(int d)
 
 struct LFO
 {
+  // Shape -1 is ramp down, 0 is square, and +1 is ramp up.
+  static float MorphWave(float phase, float shape)
+  {
+    const float square = phase < 0.5f ? 1.f : -1.f;
+    const float ramp = 2.f * phase - 1.f;
+    return square * (1.f - fabsf(shape)) + ramp * shape;
+  }
+
+  bool mMorphEnabled = false;
+  float mShape = 0.f;
+  float mIntWave = 0.f;
+
   float mPos        = 0.f; // phase [0, 1)
   float mFreq       = 0.f; // cycles per sample
   float mAmp        = 0.f; // current amplitude envelope [0, 1]
@@ -445,6 +457,14 @@ struct LFO
     // Polarity bit determines sign.
     float mag = static_cast<float>(mIntAccum) / 8191.f;
     mIntTri = mIntPolarity ? -mag : mag;
+    mIntWave = mIntTri;
+    if (mMorphEnabled)
+    {
+      // Recover a full cycle from the two accumulator directions and polarities.
+      const float half = mIntRising ? mag * 0.25f : 0.5f - mag * 0.25f;
+      const float phase = half + (mIntPolarity ? 0.5f : 0.f);
+      mIntWave = MorphWave(phase >= 1.f ? 0.f : phase, mShape);
+    }
 
     // Onset envelope: holdoff then ramp, also at tick rate.
     if (mInHoldoff)
@@ -520,7 +540,12 @@ struct LFO
     // Soft-clip peaks using cubic saturation (matches capacitor rounding)
     tri = tri * (1.5f - 0.5f * tri * tri);
 
-    mLastTri = tri; // raw waveform before envelope (for J106 integer VCF path)
+    if (mMorphEnabled)
+    {
+      const float phase = mPos + 0.75f;
+      tri = MorphWave(phase >= 1.f ? phase - 1.f : phase, mShape);
+    }
+    mLastTri = tri; // raw waveform before the onset envelope
     return tri * mAmp;
   }
 

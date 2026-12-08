@@ -1,5 +1,6 @@
 #include "MainComponent.h"
 #include "BounceDialog.h"
+#include "ExportReview.h"
 #include "SongDialog.h"
 #include "../Audio/AutomationLanes.h"
 #include "Busy.h"
@@ -128,6 +129,7 @@ MainComponent::MainComponent()
     arrange->getLanes().onCut = [this] { perform(cmdCut, Context::Arrangement); };
     arrange->getLanes().onCopy = [this] { perform(cmdCopy, Context::Arrangement); };
     arrange->getLanes().onDuplicate = [this] { askToDuplicate(); };
+    arrange->getLanes().onDuplicateOnce = [this] { perform(cmdDuplicate, Context::Arrangement); };
     arrange->onShowMidiSettings = [this] { perform(cmdMidiSettings); };
     arrange->getLanes().onPaste = [this](int track, juce::int64 position) { pasteClips(clipboard, track, position, false); };
     arrange->getLanes().canPaste = [this] { return !clipboard.empty(); };
@@ -1319,18 +1321,34 @@ void MainComponent::chooseStemsFolder(Project::ExportSettings settings)
         juce::String error;
         juce::StringArray skipped;
         juce::Array<juce::File> written;
-        if (!safe->project.exportStems(folder, settings, error, &skipped, &written))
+        Project::ExportMonitor monitor;
+        monitor.run = ExportReview::runRender;
+        const bool exported = safe->project.exportStems(folder, settings, error, &skipped, &written, &monitor);
+        if (!exported)
         {
-            safe->showError("Export failed", error);
             if (written.isEmpty())
                 folder.deleteRecursively();
+            if (safe != nullptr)
+            {
+                if (monitor.preview.isCancelled())
+                    safe->showExportReview(written, true);
+                else
+                    safe->showError("Export failed", error);
+            }
             return;
         }
-        if (!skipped.isEmpty())
-            safe->showError("Export Stems",
-                            "Left out (they play through MIDI hardware or have no instrument): " + skipped.joinIntoString(", ")
-                                + ". Record them onto audio tracks to include them.");
-        folder.revealToUser();
+        if (safe == nullptr)
+            return;
+        if (skipped.isEmpty())
+            safe->showExportReview(written, true);
+        else
+            juce::AlertWindow::showAsync(juce::MessageBoxOptions()
+                .withIconType(juce::MessageBoxIconType::WarningIcon)
+                .withTitle("Export Stems")
+                .withMessage("Left out (they play through MIDI hardware or have no instrument): "
+                             + skipped.joinIntoString(", ") + ". Record them onto audio tracks to include them.")
+                .withButton("OK", 1).withAssociatedComponent(safe.getComponent()),
+                [safe, written](int) { if (safe != nullptr) safe->showExportReview(written, true); });
     });
 }
 
@@ -1355,10 +1373,15 @@ void MainComponent::chooseExportFile(Project::ExportSettings settings)
             if (safe == nullptr)
                 return;
             juce::String error;
-            if (!safe->project.exportMix(file, settings, error))
+            Project::ExportMonitor monitor;
+            monitor.run = ExportReview::runRender;
+            const bool exported = safe->project.exportMix(file, settings, error, &monitor);
+            if (safe == nullptr || monitor.preview.isCancelled())
+                return;
+            if (!exported)
                 safe->showError("Export failed", error);
             else
-                file.revealToUser();
+                safe->showExportReview({ file }, false);
         };
 
         // The chooser only confirms overwriting the path it returns.
@@ -1374,6 +1397,34 @@ void MainComponent::chooseExportFile(Project::ExportSettings settings)
         else
             render();
     });
+}
+
+void MainComponent::showExportReview(const juce::Array<juce::File>& paths, bool stems)
+{
+    if (paths.isEmpty())
+        return;
+
+    const juce::Component::SafePointer<MainComponent> safe(this);
+    std::vector<ExportReview::File> files;
+    files.reserve((size_t) paths.size());
+    Busy::run("Checking exported levels...", [&]
+    {
+        for (const auto& path : paths)
+            files.push_back({ path, ExportAnalysis::read(path) });
+    });
+    if (safe == nullptr)
+        return;
+
+    juce::DialogWindow::LaunchOptions options;
+    options.content.setOwned(new ExportReview(std::move(files)));
+    options.componentToCentreAround = safe.getComponent();
+    options.dialogTitle = stems ? "Exported Stems" : "Exported Audio";
+    options.dialogBackgroundColour = Theme::panel;
+    options.escapeKeyTriggersCloseButton = true;
+    options.useNativeTitleBar = true;
+    options.resizable = true;
+    if (auto* window = options.launchAsync())
+        window->setResizeLimits(460, 320, 1400, 900);
 }
 
 void MainComponent::showMidiSettings()

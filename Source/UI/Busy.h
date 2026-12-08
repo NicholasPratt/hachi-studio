@@ -28,6 +28,9 @@ namespace Busy
     void run(const juce::String& message, const std::function<void()>& work,
              std::function<float()> progress = {});
 
+    /** Runs work behind a modal panel that can keep updating and accept input. */
+    void runWithPanel(juce::Component& panel, const std::function<void()>& work);
+
     /** Shows the panel, then runs work on the message thread. */
     void runHere(const juce::String& message, const std::function<void()>& work);
 }

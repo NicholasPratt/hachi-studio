@@ -3,6 +3,7 @@
 #include "../Source/Audio/AutomationLanes.h"
 #include "../Source/Audio/TunerCapture.h"
 #include "../Source/Audio/Mp3Encoder.h"
+#include "../Source/Audio/ExportAnalysis.h"
 #include "../Source/UI/LyricRows.h"
 #include "../Source/UI/LyricEditorWindow.h"
 #include "../Source/UI/Ruler.h"
@@ -14,6 +15,7 @@
 #include "../Source/UI/TrackLanes.h"
 #include "../Source/UI/ShortcutHelp.h"
 #include "../Source/UI/StripEq.h"
+#include "../Source/UI/EffectEditor.h"
 #include <juce_core/juce_core.h>
 #include "../Source/Audio/RecordingThumbnail.h"
 #include "../Source/Model/Arrangement.h"
@@ -321,6 +323,125 @@ public:
                 expectEquals(engine.getAudioTrack(0)->getClips().size(), 0, "undo removes the paste");
             }
 
+            beginTest("Command-drag copies the selected clips to the grid and undoes in one step");
+            {
+                TimelineView view;
+                view.samplesPerPixel = engine.getSamplesPerBeat() / 80.0;
+                TrackLanes lanes(engine, project, view);
+                lanes.setSize(1200, lanes.getContentHeight());
+                const auto originals = project.getArrangement().tracks[5];
+                const auto& anchor = originals.back();
+                const auto grid = Grid::make(engine, view);
+                const auto snappedStart = grid.snap(anchor.start + 3 * len);
+                const auto mouseDownSample = anchor.start + anchor.length / 2;
+                juce::Point<float> down { view.xFor(mouseDownSample), (float) lanes.trackTop(5) + 35.0f };
+                const juce::Point<float> drop { down.x + view.xFor(snappedStart - anchor.start) + 5.0f,
+                                                (float) lanes.trackTop(6) + 35.0f };
+                constexpr auto cmd = juce::ModifierKeys::commandModifier;
+                constexpr auto left = juce::ModifierKeys::leftButtonModifier;
+                const auto now = juce::Time::getCurrentTime();
+                const auto event = [&](juce::Point<float> p, int modifiers, bool dragged)
+                {
+                    return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), p,
+                                            juce::ModifierKeys(modifiers), 0, 0, 0, 0, 0,
+                                            &lanes, &lanes, now, down, now, 1, dragged);
+                };
+
+                lanes.setSelection({ originals.front().id, anchor.id });
+                lanes.mouseDown(event(down, left | cmd, false));
+                lanes.mouseDrag(event(drop, left | cmd, true));
+                expect(project.getArrangement().tracks[6].empty(), "the preview doesn't write to the project");
+                lanes.mouseUp(event(drop, 0, true)); // Releasing Command before dropping still copies.
+                const auto& copies = project.getArrangement().tracks[6];
+                expectEquals((int) copies.size(), (int) originals.size());
+                expectEquals((int) lanes.getSelection().size(), (int) originals.size());
+                for (size_t i = 0; i < copies.size() && i < originals.size(); ++i)
+                {
+                    expect(lanes.getSelection().count(copies[i].id) != 0 && copies[i].id != originals[i].id);
+                    expectEquals(copies[i].start, originals[i].start + snappedStart - anchor.start);
+                    expectEquals(copies[i].sourceOffset, originals[i].sourceOffset);
+                    expectWithinAbsoluteError(copies[i].gain, originals[i].gain, 0.001f);
+                    expect(project.getArrangement().findClip(originals[i].id) != nullptr);
+                }
+                expect(project.undo());
+                expect(project.getArrangement().tracks[6].empty());
+
+                view.snapOn = false;
+                lanes.setSelection({ anchor.id });
+                const auto overlap = down.translated(10.0f, 0.0f);
+                lanes.mouseDown(event(down, left | cmd, false));
+                lanes.mouseDrag(event(overlap, left | cmd, true));
+                lanes.mouseUp(event(overlap, cmd, true));
+                expectEquals((int) project.getArrangement().tracks[5].size(), (int) originals.size());
+                if (const auto* source = project.getArrangement().findClip(anchor.id))
+                    expectEquals(source->length, anchor.length, "a copy cannot trim its source");
+                else
+                    expect(false, "the source still exists");
+
+                beginTest("Pressing Command during an ordinary drag bypasses the grid without copying");
+                view.snapOn = true;
+                lanes.mouseDown(event(down, left, false));
+                lanes.mouseDrag(event(drop, left, true));
+                lanes.mouseDrag(event(drop, left | cmd, true));
+                lanes.mouseUp(event(drop, cmd, true));
+                const auto expectedStart = anchor.start + view.sampleAt(drop.x) - view.sampleAt(down.x);
+                expect(expectedStart != grid.snap(expectedStart));
+                int track = -1;
+                if (const auto* moved = project.getArrangement().findClip(anchor.id, &track))
+                {
+                    expectEquals(track, 6);
+                    expectEquals(moved->start, expectedStart);
+                }
+                else
+                    expect(false, "moving keeps the clip ID");
+                expect(project.undo());
+
+                beginTest("Command-drag copies MIDI notes as independent events");
+                constexpr int midiTrack = 7;
+                engine.setTrackMidi(midiTrack, true);
+                engine.syncNow();
+                if (auto* midi = project.createMidiClip(midiTrack, 0, len))
+                {
+                    midi->getSequence().addNote(60, te::BeatPosition(), te::BeatDuration::fromBeats(0.25), 82, 0, nullptr);
+                    const auto sourceId = (juce::int64) midi->itemID.getRawID();
+                    down = { view.xFor(len / 2), (float) lanes.trackTop(midiTrack) + 35.0f };
+                    const auto midiDrop = down.translated(view.xFor(3 * len), 0.0f);
+                    const auto audioDrop = midiDrop.withY((float) lanes.trackTop(6) + 35.0f);
+                    lanes.mouseDown(event(down, left | cmd, false));
+                    lanes.mouseDrag(event(audioDrop, left | cmd, true));
+                    lanes.mouseUp(event(audioDrop, cmd, true));
+                    expect(project.getArrangement().tracks[6].empty(), "a MIDI copy can't land on audio");
+
+                    lanes.mouseDown(event(down, left | cmd, false));
+                    lanes.mouseDrag(event(midiDrop, left | cmd, true));
+                    lanes.mouseUp(event(midiDrop, cmd, true));
+                    const auto& midiClips = project.getArrangement().tracks[(size_t) midiTrack];
+                    expectEquals((int) midiClips.size(), 2);
+                    auto* original = project.getMidiClip(sourceId);
+                    auto* copy = midiClips.size() == 2 ? project.getMidiClip(midiClips.back().id) : nullptr;
+                    expect(original != nullptr && copy != nullptr && original != copy);
+                    if (original != nullptr && copy != nullptr && original != copy)
+                    {
+                        const auto& originalNotes = original->getSequence().getNotes();
+                        const auto& copiedNotes = copy->getSequence().getNotes();
+                        expectEquals(copiedNotes.size(), 1);
+                        if (!copiedNotes.isEmpty() && !originalNotes.isEmpty())
+                        {
+                            expect(copiedNotes[0] != originalNotes[0]);
+                            expectEquals(copiedNotes[0]->getNoteNumber(), 60);
+                            expectEquals(copiedNotes[0]->getVelocity(), 82);
+                        }
+                    }
+                    if (midiClips.size() == 2)
+                        expect(project.undo());
+                    expect(project.undo());
+                }
+                else
+                    expect(false, "the source MIDI clip exists");
+                engine.setTrackMidi(midiTrack, false);
+                engine.syncNow();
+            }
+
             beginTest("Mixer settings reach Tracktion's plugins and come back after undo");
             engine.getTrack(5).volumeDb = -6.0f;
             engine.getTrack(5).lowCut = 120.0f;
@@ -409,6 +530,71 @@ public:
                 expect(false, "export produced a readable WAV");
             }
 
+            beginTest("Export review measures the saved WAV and keeps isolated stereo peaks");
+            {
+                const auto mix = ExportAnalysis::read(out);
+                expect(mix.has_value(), "the exported WAV can be reviewed");
+                if (mix)
+                {
+                    expectWithinAbsoluteError((double) mix->length / mix->sampleRate,
+                                              2.0 + len / (2.0 * sr) + 3.0, 0.03);
+                    expect(std::abs(mix->channels.front().peak) > 0.05f);
+                    const auto leading = mix->channels.front().waveform.front();
+                    expect(std::abs(leading.getStart()) < 0.001f && std::abs(leading.getEnd()) < 0.001f,
+                           "leading silence is represented in the waveform");
+                }
+
+                const auto fixture = dir.getChildFile("export-peaks.wav");
+                juce::AudioBuffer<float> signal(2, 32801);
+                signal.clear();
+                signal.setSample(0, 16383, -1.25f); // Just before a block boundary.
+                signal.setSample(0, 16384, 0.95f);  // The same waveform column in the next block.
+                signal.setSample(1, signal.getNumSamples() - 1, 0.75f);
+                std::unique_ptr<juce::OutputStream> stream = fixture.createOutputStream();
+                auto writer = juce::WavAudioFormat().createWriterFor(stream, juce::AudioFormatWriterOptions()
+                    .withSampleRate(sr).withNumChannels(2).withBitsPerSample(32));
+                expect(writer != nullptr && writer->writeFromAudioSampleBuffer(signal, 0, signal.getNumSamples()));
+                writer.reset();
+
+                const auto result = ExportAnalysis::read(fixture);
+                expect(result.has_value());
+                if (result && result->channels.size() == 2)
+                {
+                    const auto& left = result->channels[0];
+                    const auto& right = result->channels[1];
+                    expectEquals(left.peakSample, juce::int64(16383));
+                    expectEquals(left.peak, -1.25f);
+                    expectEquals(right.peakSample, juce::int64(signal.getNumSamples() - 1));
+                    expectEquals(right.peak, 0.75f);
+                    const auto leftBin = left.waveform[(size_t) (left.peakSample / result->samplesPerColumn)];
+                    expectEquals(leftBin.getStart(), -1.25f);
+                    expectEquals(leftBin.getEnd(), 0.95f);
+                    expectEquals(right.waveform.back().getEnd(), 0.75f);
+                    expectEquals(result->fullScale, 1.0f);
+                }
+                else
+                {
+                    expect(false, "both source channels are reviewed");
+                }
+            }
+
+            beginTest("A routed effect extends the export tail");
+            {
+                const auto routed = dir.getChildFile("routed.wav");
+                const auto route = AudioEngine::Route::Bus1;
+                engine.setTrackRoute(3, route, true);
+                engine.getTrack(3).sendLevels[0] = 0.75f;
+                engine.syncNow();
+                juce::String renderError;
+                expect(project.exportMix(routed, renderError), renderError);
+                const auto audio = ExportAnalysis::read(routed);
+                expect(audio.has_value());
+                if (audio)
+                    expect(audio->length / audio->sampleRate > 2.0 + len / (2.0 * sr) + 3.0);
+                engine.setTrackRoute(3, route, false);
+                engine.syncNow();
+            }
+
             beginTest("WAV export applies the selected bit depth");
             Project::ExportSettings settings;
             for (int depth : { 16, 32 })
@@ -423,6 +609,7 @@ public:
                     expectEquals((int) reader->bitsPerSample, depth);
                     expectEquals((int) reader->usesFloatingPointData, depth == 32 ? 1 : 0);
                 }
+                expect(ExportAnalysis::read(out).has_value(), "the selected bit depth supports review");
             }
 
             beginTest("An invalid export leaves the existing destination intact");
@@ -430,6 +617,60 @@ public:
             settings.wavBitDepth = 12;
             expect(!project.exportMix(out, settings, error));
             expectEquals(out.getSize(), savedSize);
+
+            beginTest("A monitored export previews rendered samples and cancellation preserves the destination");
+            {
+                juce::MemoryBlock before, after;
+                expect(out.loadFileAsData(before));
+                Project::ExportMonitor monitor;
+                monitor.run = [&](const juce::String& filename, ExportRenderPreview& preview, const std::function<void()>& render)
+                {
+                    expectEquals(filename, out.getFileName());
+                    expectEquals(preview.snapshot().samplesRead, juce::int64(0));
+                    render();
+                    const auto audio = preview.snapshot();
+                    expect(audio.length > 0 && audio.samplesRead == audio.length);
+                    expect(!audio.channels.empty() && std::abs(audio.channels.front().peak) > 0.05f,
+                           "the renderer supplies decoded audio before publication");
+                    preview.cancel();
+                };
+                settings.wavBitDepth = 16;
+                expect(!project.exportMix(out, settings, error, &monitor));
+                expect(monitor.preview.isCancelled() && error.isEmpty());
+                expect(out.loadFileAsData(after) && after == before, "the previous file survives cancellation");
+            }
+
+            beginTest("A render can be stopped while its waveform is still being drawn");
+            {
+                // Leave plenty of render time after the audible first clip so the test
+                // can stop on the first visible peaks without depending on export speed.
+                const auto lateStart = (juce::int64) (300 * sr);
+                expect(project.importAudio(wav, 0, lateStart, error), error);
+                const auto stoppedFile = dir.getChildFile("stopped.wav");
+                Project::ExportMonitor monitor;
+                monitor.run = [&](const juce::String&, ExportRenderPreview& preview, const std::function<void()>& render)
+                {
+                    std::atomic<bool> done { false };
+                    std::thread worker([&] { render(); done = true; });
+                    while (!done.load())
+                    {
+                        juce::MessageManager::getInstance()->runDispatchLoopUntil(5);
+                        const auto audio = preview.snapshot();
+                        if (!audio.channels.empty() && std::abs(audio.channels.front().peak) > 0.05f)
+                            preview.cancel();
+                    }
+                    worker.join();
+                };
+                expect(!project.exportMix(stoppedFile, settings, error, &monitor));
+                const auto audio = monitor.preview.snapshot();
+                expect(audio.samplesRead > 0 && audio.samplesRead < audio.length, "only part of the mix was rendered");
+                expect(error.isEmpty() && !stoppedFile.existsAsFile(), "no cancelled file is published");
+                expect(project.perform([&](Arrangement& a)
+                {
+                    a.clearRange(0, lateStart, a.getEnd());
+                    return true;
+                }));
+            }
 
             if (Mp3Encoder::isAvailable())
             {
@@ -443,6 +684,9 @@ public:
                     const auto seconds = 2.0 + len / (2.0 * sr) + 3.0;
                     const auto actualKbps = (double) mp3.getSize() * 8.0 / seconds / 1000.0;
                     expectWithinAbsoluteError(actualKbps, (double) bitrate, bitrate * 0.03);
+                    const auto analysis = ExportAnalysis::read(mp3);
+                    expect(analysis && analysis->channels.size() == 2 && std::abs(analysis->channels.front().peak) > 0.05f,
+                           "the encoded file can be reviewed");
                    #if JUCE_USE_MP3AUDIOFORMAT
                     auto reader = std::unique_ptr<juce::AudioFormatReader>(
                         juce::MP3AudioFormat().createReaderFor(mp3.createInputStream().release(), true));
@@ -732,6 +976,59 @@ public:
             expectWithinAbsoluteError(bus1[channel], direct[channel], 0.005f);
             expectWithinAbsoluteError(bus2[channel], direct[channel], 0.005f);
             expectWithinAbsoluteError(parallel[channel], direct[channel] * 2.0f, 0.005f);
+        }
+
+        beginTest("Bus Crossover splits the strip sends and preserves Main");
+        if (auto* crossover = engine.addEffect(0, BusCrossover::xmlTypeName, error))
+        {
+            auto* cutoff = crossover->getAuxSendCrossover();
+            expect(cutoff != nullptr);
+            engine.setTrackRoute(0, Route::Bus2, false);
+            const auto main = render();
+            for (size_t ch = 0; ch < main.size(); ++ch)
+                expectWithinAbsoluteError(main[ch], direct[ch], 0.005f);
+
+            engine.setTrackRoute(0, Route::Main, false);
+            engine.setTrackRoute(0, Route::Bus1, true);
+            const auto filteredHigh = render();
+            expect(filteredHigh[0] < 0.002f && filteredHigh[1] < 0.002f);
+            engine.setTrackRoute(0, Route::Bus1, false);
+            engine.setTrackRoute(0, Route::Bus2, true);
+            const auto filteredLow = render();
+            expectWithinAbsoluteError(filteredLow[0], direct[0], 0.005f);
+            engine.setTrackRoute(0, Route::Bus1, true);
+            const auto both = render();
+            expectWithinAbsoluteError(both[0], direct[0], 0.005f);
+            expectWithinAbsoluteError(both[1], direct[1], 0.005f);
+            engine.setTrackRoute(0, Route::Bus1, false);
+            engine.getTrack(0).sendLevels[1] = 0.5f;
+            engine.syncNow();
+            const auto half = render();
+            expectWithinAbsoluteError(half[0], filteredLow[0] * 0.5f, 0.005f);
+            engine.getTrack(0).sendLevels[1] = 1.0f;
+            engine.syncNow();
+
+            if (cutoff != nullptr)
+                cutoff->setParameter(50.0f, juce::sendNotification);
+            const auto rejectedLow = render();
+            expect(rejectedLow[0] < 0.002f && rejectedLow[1] < 0.002f);
+            engine.setTrackRoute(0, Route::Bus2, false);
+            engine.setTrackRoute(0, Route::Bus1, true);
+            const auto acceptedHigh = render();
+            expectWithinAbsoluteError(acceptedHigh[0], direct[0], 0.005f);
+
+            if (cutoff != nullptr)
+                cutoff->setParameter(1000.0f, juce::sendNotification);
+            crossover->setEnabled(false);
+            const auto bypassed = render();
+            expectWithinAbsoluteError(bypassed[0], direct[0], 0.005f);
+            engine.removeInsert(*crossover);
+            engine.setTrackRoute(0, Route::Bus2, true);
+            engine.setTrackRoute(0, Route::Main, true);
+        }
+        else
+        {
+            expect(false, error);
         }
 
         beginTest("Bus mute and solo");
@@ -1657,6 +1954,52 @@ public:
 
     void runTest() override
     {
+        beginTest("Sampler capture preserves frames while the message thread is busy");
+        {
+            AudioEngine engine;
+            auto& devices = engine.getTracktion().getDeviceManager();
+            auto& hosted = devices.getHostedAudioDeviceInterface();
+            te::HostedAudioDeviceInterface::Parameters settings;
+            settings.sampleRate = 48000;
+            settings.blockSize = 256;
+            hosted.initialise(settings);
+            hosted.prepareToPlay(settings.sampleRate, settings.blockSize);
+            devices.dispatchPendingUpdates();
+            juce::AudioBuffer<float> block(2, settings.blockSize);
+            juce::MidiBuffer midi;
+            block.clear();
+            hosted.processBlock(block, midi);
+
+            InputRecorder capture(devices);
+            capture.start(0, 2, 4.0);
+            const int frames = 560 * settings.blockSize;
+            for (int position = 0; position < frames; position += settings.blockSize)
+            {
+                for (int i = 0; i < settings.blockSize; ++i)
+                {
+                    const float value = 0.25f + (float) ((position + i) % 97) / 512.0f;
+                    block.setSample(0, i, value);
+                    block.setSample(1, i, -value);
+                }
+                hosted.processBlock(block, midi);
+            }
+            auto sample = capture.stop("Test take");
+            expect(sample != nullptr);
+            if (sample != nullptr)
+            {
+                expectEquals(sample->audio.getNumSamples(), frames);
+                expectEquals(sample->rate, settings.sampleRate);
+                bool continuous = true;
+                for (int i = 0; i < sample->audio.getNumSamples(); ++i)
+                {
+                    const float expected = 0.25f + (float) (i % 97) / 512.0f;
+                    continuous &= sample->audio.getSample(0, i) == expected
+                               && sample->audio.getSample(1, i) == -expected;
+                }
+                expect(continuous, "both channels retain every frame");
+            }
+        }
+
         beginTest("Eight interleaved stereo takes preserve every sample and their live peaks");
         AudioEngine engine;
         auto& teEngine = engine.getTracktion();
@@ -4138,6 +4481,23 @@ public:
                                           "below the ceiling: just the gain (after the release)");
             }
 
+            beginTest("Limiter catches a reconstructed quarter-rate sine peak");
+            {
+                Standalone<LimiterEffect> l(fresh);
+                set(l->ceiling, -1.0f);
+                juce::AudioBuffer<float> signal(2, 8192);
+                const float sample = std::sqrt(0.5f);
+                for (int i = 0; i < signal.getNumSamples(); ++i)
+                    for (int ch = 0; ch < 2; ++ch)
+                        signal.setSample(ch, i, i % 4 < 2 ? sample : -sample);
+                render(*l.plugin, signal);
+                // An ideal reconstruction of this steady quarter-rate sine has a
+                // peak sqrt(2) times its sample amplitude.
+                const float reconstructed = signal.getMagnitude(0, 4096, 2048) / sample;
+                expect(reconstructed <= juce::Decibels::decibelsToGain(-1.0f) + 0.002f,
+                       "reconstructed peak " + juce::String(reconstructed));
+            }
+
             beginTest("Drive: every model adds harmonics; the lopsided ones add even harmonics");
             {
                 Standalone<DriveEffect> d(fresh);
@@ -4183,6 +4543,77 @@ public:
                 render(*d.plugin, top);
                 const float rolloff = levelAt(top, 9000.0, 0.1, 0.5) - levelAt(mid, 1000.0, 0.1, 0.5);
                 expect(rolloff < -20.0f, "9 kHz vs 1 kHz: " + juce::String(rolloff, 1) + " dB");
+            }
+
+            beginTest("Drive: pedal voices produce harmonics and the Pi tone stack shifts from bass to treble");
+            {
+                Standalone<DriveEffect> d(fresh);
+                set(d->cab, (float) DriveEffect::NoCab);
+                set(d->tone, 0.65f);
+                set(d->drive, 32.0f);
+                const auto names = DriveEffect::modelNames();
+                for (int m = DriveEffect::GreenOverdrive; m < names.size(); ++m)
+                {
+                    set(d->model, (float) m);
+                    d.plugin->reset();
+                    auto b = sine(1000.0, 0.5, 0.2f);
+                    render(*d.plugin, b);
+                    const float fundamental = levelAt(b, 1000.0, 0.1, 0.5);
+                    const float third = levelAt(b, 3000.0, 0.1, 0.5);
+                    expect(fundamental > -40.0f && third - fundamental > -35.0f,
+                           names[m] + " produces an audible driven signal with a third harmonic");
+                }
+
+                set(d->model, (float) DriveEffect::PiFuzz);
+                set(d->drive, 0.0f);
+                auto balance = [&](float tone)
+                {
+                    set(d->tone, tone);
+                    d.plugin->reset();
+                    auto low = sine(200.0, 0.5, 0.01f);
+                    render(*d.plugin, low);
+                    d.plugin->reset();
+                    auto high = sine(2000.0, 0.5, 0.01f);
+                    render(*d.plugin, high);
+                    return levelAt(high, 2000.0, 0.1, 0.5) - levelAt(low, 200.0, 0.1, 0.5);
+                };
+                const float dark = balance(0.0f);
+                const float bright = balance(1.0f);
+                expect(bright - dark > 15.0f, "the tone stack shifts the spectral balance");
+            }
+
+            beginTest("Drive: Tight cuts bass before clipping and each EQ band boosts its range");
+            {
+                Standalone<DriveEffect> d(fresh);
+                set(d->model, (float) DriveEffect::Tube);
+                set(d->cab, (float) DriveEffect::NoCab);
+                set(d->drive, 0.0f);
+                set(d->tone, 1.0f);
+                auto measure = [&](double hz)
+                {
+                    d.plugin->reset();
+                    auto b = sine(hz, 0.5, 0.01f);
+                    render(*d.plugin, b);
+                    return levelAt(b, hz, 0.1, 0.5);
+                };
+
+                const float low = measure(80.0);
+                const float mid = measure(850.0);
+                set(d->tight, 300.0f);
+                expect(measure(80.0) < low - 20.0f, "Tight attenuates an 80 Hz input");
+                expectWithinAbsoluteError(measure(850.0), mid, 0.5f, "Tight passes upper frequencies");
+                set(d->tight, 0.0f);
+
+                const std::pair<te::AutomatableParameter*, double> bands[] {
+                    { d->bass, 80.0 }, { d->mids, 850.0 }, { d->treble, 8000.0 }
+                };
+                for (const auto& [control, hz] : bands)
+                {
+                    const float flat = measure(hz);
+                    set(control, 12.0f);
+                    expect(measure(hz) > flat + 9.0f, "the EQ band boosts its own range");
+                    set(control, 0.0f);
+                }
             }
 
             beginTest("Drive: bundled Nave cabinets render immediately and save by choice");
@@ -4890,6 +5321,116 @@ public:
                         onset = i;
                 expect(onset >= (int) (0.1 * kRate) && onset < (int) (0.1 * kRate) + 480, "the note starts on its sample: " + juce::String(onset));
 
+                beginTest("Analog Synth editor enables live analysis only during its lifetime");
+                {
+                    const auto previousFactory = EffectPlugin::editorFactory;
+                    EffectEditor::install(nullptr, nullptr);
+                    {
+                        const auto editor = syn.plugin->createEditor();
+                        expect(editor != nullptr);
+                        expect(syn->scope.active.load());
+                        set(syn->pulse, 0.02f);
+                        expect(!syn->isControlActive(*syn->pwm));
+                        set(syn->pulse, 0.10f);
+                        expect(syn->isControlActive(*syn->pwm));
+                        set(syn->pulse, 0.0f);
+                        play({ { 69, 0.0, 0.08 } }, 0.10);
+                        expect(syn->displayCutoff.load() > 0.0f);
+                        if (editor != nullptr)
+                        {
+                            auto image = editor->createComponentSnapshot(editor->getLocalBounds());
+                            expect(image.isValid());
+                        }
+                    }
+                    expect(!syn->scope.active.load());
+                    EffectPlugin::editorFactory = previousFactory;
+                }
+
+                beginTest("Analog Synth LFO morph reaches both ramps and square in both models");
+                {
+                    Standalone<AnalogSynth> lfo(fresh);
+                    lfo->scope.active = true;
+                    set(lfo->lfoRate, 0.80f);
+                    set(lfo->lfoPitch, 0.45f);
+                    juce::AudioBuffer<float> audio(2, 128);
+                    const auto trackShape = [&](float shape, bool morph)
+                    {
+                        set(lfo->lfoWave, morph ? 1.f : 0.f);
+                        set(lfo->lfoShape, shape);
+                        int ascending = 0, descending = 0, flatTops = 0, highs = 0, lows = 0;
+                        float previous = lfo->displayLfo.load();
+                        for (int block = 0; block < 640; ++block)
+                        {
+                            te::MidiMessageArray midi;
+                            if (block == 0)
+                                midi.addMidiMessage(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 100), 0.0, {});
+                            const te::TimeRange time(te::TimePosition::fromSeconds(block * 128 / kRate),
+                                                     te::TimeDuration::fromSeconds(128 / kRate));
+                            const te::PluginRenderContext fc(&audio, 0, 128, &midi, 0.0, time, true, false, false, false);
+                            lfo.plugin->applyToBuffer(fc);
+                            const float wave = lfo->displayLfo.load();
+                            if (block >= 16)
+                            {
+                                const auto delta = wave - previous;
+                                ascending += delta > 0.001f && delta < 0.8f;
+                                descending += delta < -0.001f && delta > -0.8f;
+                                flatTops += std::abs(wave) >= 0.999f;
+                                highs += wave > 0.85f;
+                                lows += wave < -0.85f;
+                            }
+                            previous = wave;
+                        }
+                        return std::array { ascending, descending, flatTops, highs, lows };
+                    };
+                    for (float model : { 0.f, 1.f })
+                    {
+                        set(lfo->envModel, model);
+                        const auto down = trackShape(-1.f, true);
+                        const auto square = trackShape(0.f, true);
+                        const auto up = trackShape(1.f, true);
+                        const auto triangle = trackShape(0.f, false);
+                        expect(down[1] > 10 * down[0] && down[1] > 30, "Ramp down falls between resets");
+                        expect(up[0] > 10 * up[1] && up[0] > 30, "Ramp up rises between resets");
+                        expect(square[2] == 624 && square[3] > 0 && square[4] > 0, "Square alternates between its rails");
+                        expect(triangle[0] > 15 && triangle[1] > 15 && triangle[2] < 400, "Classic remains triangular");
+                    }
+                }
+
+                beginTest("Analog Synth waveform faders blend both oscillators continuously");
+                const auto level = [&](float saw, float pulse)
+                {
+                    set(syn->saw, saw);
+                    set(syn->pulse, pulse);
+                    syn.plugin->reset();
+                    const auto signal = play({ { 69, 0.0, 0.65 } }, 0.95);
+                    return rms(signal, 0, 0.4, 0.6);
+                };
+                const auto sawFull = level(1.f, 0.f);
+                const auto sawHalf = level(0.5f, 0.f);
+                const auto pulseFull = level(0.f, 1.f);
+                const auto pulseHalf = level(0.f, 0.5f);
+                expect(sawHalf > 0.1f * sawFull && sawHalf < 0.85f * sawFull);
+                expect(pulseHalf > 0.1f * pulseFull && pulseHalf < 0.85f * pulseFull);
+                set(syn->saw, 1.f);
+                set(syn->pulse, 0.f);
+
+                beginTest("Analog Synth factory patches have unique names and categories");
+                {
+                    juce::StringArray names, categories;
+                    const auto patches = Presets::factoryPresets(*syn.effect);
+                    for (const auto& patch : patches)
+                    {
+                        const auto name = patch["name"].toString();
+                        expect(!names.contains(name), name);
+                        names.add(name);
+                        if (const auto category = patch["category"].toString(); category.isNotEmpty())
+                            categories.addIfNotAlreadyThere(category);
+                    }
+                    expectEquals(names.size(), 108);
+                    expectEquals(categories.size(), 10);
+                    expect(Presets::factoryPresetProblems(*syn.effect).isEmpty());
+                }
+
                 set(syn->range, 2.0f);
                 auto up = play({ { 69, 0.0, 0.5 } }, 0.5);
                 expectWithinAbsoluteError(frequency(up, 0.2, 0.45, 880.0), 880.0, 880.0 * 0.01, "4' is an octave up");
@@ -5040,10 +5581,22 @@ public:
                 expect(again->getPadSample(0) != nullptr && again->getPadSample(2) != nullptr, "the pads come back with the project");
             }
 
-            beginTest("Sampler factory pianos load their embedded waveforms offline");
+            beginTest("Sampler factory sounds load their embedded waveforms offline, in tune");
             {
                 Standalone<KeySampler> keys(fresh);
-                for (int bank : { 1, 2 })
+                const auto names = keys->getControls()[0].choices;
+                expect(names.size() == 6 && names[3] == "Harpsichord" && names[4] == "Strings" && names[5] == "Finger Bass", names.joinIntoString(", "));
+                for (int bank = 1; bank < names.size(); ++bank)
+                {
+                    set(keys->sound, (float) bank);
+                    // A note between two recordings, so one of them is played off its root.
+                    const int note = bank == 5 ? 41 : 65;
+                    const double hz = 440.0 * std::pow(2.0, (note - 69) / 12.0);
+                    auto b = playInto(*keys.plugin, { { note, 0.0, 1.0 } }, 1.0);
+                    expect(b.getMagnitude(0, 0, b.getNumSamples()) > 0.01f, names[bank] + " plays");
+                    expectWithinAbsoluteError(frequency(b, 0.2, 0.7, hz), hz, hz * 0.01, names[bank] + " in tune");
+                }
+                for (int bank = 1; bank < names.size(); ++bank)
                 {
                     set(keys->sound, (float) bank);
                     expect(keys->getSample() != nullptr);
@@ -5671,6 +6224,13 @@ public:
             const bool instrument = type.kind != EffectPlugin::Kind::Effect;
             measure(*plugin, instrument);   // warm up: caches, first-use setup
             const double base = measure(*plugin, instrument);
+            if (auto* synth = dynamic_cast<AnalogSynth*>(effect))
+            {
+                synth->scope.active = true;
+                const double scoped = measure(*plugin, instrument);
+                synth->scope.active = false;
+                std::printf("  Analog Synth with scope capture: %.2f%% of one core\n", scoped);
+            }
             double worst = base;
             juce::String worstName = "Default";
             for (auto& info : Presets::list(*effect))

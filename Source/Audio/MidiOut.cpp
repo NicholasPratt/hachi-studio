@@ -150,6 +150,12 @@ void MidiOutPlugin::deinitialise()
 
 void MidiOutPlugin::applyToBuffer(const te::PluginRenderContext& fc)
 {
+    if (fc.isRendering)
+    {
+        if (replace.load() && fc.bufferForMidiMessages != nullptr)
+            fc.bufferForMidiMessages->clear();
+        return;
+    }
     auto* s = sender.load();
     const int p = port.load();
     if (fc.bufferForMidiMessages == nullptr || s == nullptr || p < 0)

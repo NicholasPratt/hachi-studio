@@ -78,7 +78,11 @@ private:
     int pos = 0;
     long long sampleIndex = 0;
     float envelope = 1;
-    float history[2][3] {};                // the last samples, for inter-sample peaks
+    static constexpr int peakTaps = 24;
+    static constexpr int peakDelay = peakTaps / 2;
+    float peakKernel[3][peakTaps] {};
+    float history[2][2 * peakTaps] {};
+    int peakPosition = 0;
     std::atomic<float> reductionNow { 0.0f };
 };
 

@@ -260,7 +260,23 @@ void LimiterEffect::initialise(const te::PluginInitialisationInfo& info)
     delay.setSize(2, lookahead);
     wanted.assign((size_t) lookahead + 2, 1.0f);
     minQueue.assign((size_t) lookahead + 2, 0LL);
-    smoothing.assign((size_t) lookahead, 1.0f);
+    smoothing.assign((size_t) juce::jmax(1, lookahead - peakDelay), 1.0f);
+    constexpr double pi = juce::MathConstants<double>::pi;
+    for (int phase = 0; phase < 3; ++phase)
+    {
+        double sum = 0.0;
+        for (int tap = 0; tap < peakTaps; ++tap)
+        {
+            const double distance = tap - (peakTaps - 1 - peakDelay) - 0.25 * (phase + 1);
+            const double window = 0.42 + 0.5 * std::cos(pi * distance / peakDelay)
+                                       + 0.08 * std::cos(2.0 * pi * distance / peakDelay);
+            const double coefficient = window * std::sin(pi * distance) / (pi * distance);
+            peakKernel[phase][tap] = (float) coefficient;
+            sum += coefficient;
+        }
+        for (auto& coefficient : peakKernel[phase])
+            coefficient /= (float) sum;
+    }
     reset();
 }
 
@@ -268,7 +284,8 @@ void LimiterEffect::reset()
 {
     delay.clear();
     std::fill(smoothing.begin(), smoothing.end(), 1.0f);
-    smoothSum = lookahead;
+    smoothSum = (double) smoothing.size();
+    peakPosition = 0;
     queueHead = queueTail = 0;
     pos = 0;
     sampleIndex = 0;
@@ -292,6 +309,7 @@ void LimiterEffect::applyToBuffer(const te::PluginRenderContext& fc)
     const int capacity = (int) wanted.size();   // ring for the sliding minimum: lookahead + 2
     float lowest = 1.0f;
 
+    int smoothPosition = (int) (sampleIndex % smoothing.size());
     for (int i = 0; i < fc.bufferNumSamples; ++i)
     {
         float in[2];
@@ -301,18 +319,22 @@ void LimiterEffect::applyToBuffer(const te::PluginRenderContext& fc)
             const float x = b.getSample(ch, fc.bufferStartSample + i) * inputGain;
             in[ch] = x;
             peak = juce::jmax(peak, std::abs(x));
+            auto& h = history[ch];
+            h[peakPosition] = h[peakPosition + peakTaps] = x;
             if (interSample)
             {
-                // Peaks between the last two samples, by Hermite interpolation at 1/4, 1/2 and 3/4.
-                auto& h = history[ch];
-                const float y0 = h[0], y1 = h[1], y2 = h[2], y3 = x;
-                const float c1 = 0.5f * (y2 - y0), c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
-                const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-                for (float t : { 0.25f, 0.5f, 0.75f })
-                    peak = juce::jmax(peak, std::abs(((c3 * t + c2) * t + c1) * t + y1));
-                h[0] = y1; h[1] = y2; h[2] = y3;
+                const auto* window = h + peakPosition + 1;
+                for (const auto& kernel : peakKernel)
+                {
+                    float estimate = 0.0f;
+                    for (int tap = 0; tap < peakTaps; ++tap)
+                        estimate += window[tap] * kernel[tap];
+                    peak = juce::jmax(peak, std::abs(estimate));
+                }
             }
         }
+        if (++peakPosition == peakTaps)
+            peakPosition = 0;
         const float need = peak > limit ? limit / peak : 1.0f;
 
         // Sliding minimum of the needed gain over the lookahead (a monotonic queue in a ring).
@@ -329,9 +351,11 @@ void LimiterEffect::applyToBuffer(const te::PluginRenderContext& fc)
         // Down at once, back up at the release rate; then a box filter over the lookahead,
         // so the gain is fully down by the time the peak comes out of the delay.
         envelope = hold < envelope ? hold : hold + (envelope - hold) * releaseCoef;
-        smoothSum += envelope - smoothing[(size_t) pos];
-        smoothing[(size_t) pos] = envelope;
-        const float g = (float) (smoothSum / lookahead);
+        smoothSum += envelope - smoothing[(size_t) smoothPosition];
+        smoothing[(size_t) smoothPosition] = envelope;
+        if (++smoothPosition == (int) smoothing.size())
+            smoothPosition = 0;
+        const float g = (float) (smoothSum / (double) smoothing.size());
         lowest = juce::jmin(lowest, g);
 
         for (int ch = 0; ch < channels; ++ch)

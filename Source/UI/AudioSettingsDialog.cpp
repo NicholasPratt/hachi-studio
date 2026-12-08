@@ -16,6 +16,9 @@ AudioSettingsDialog::AudioSettingsDialog(AudioEngine& e) : engine(e)
     pairsTitle.setFont(Theme::font(13.0f, true));
     pairsTitle.setColour(juce::Label::textColourId, Theme::text);
     addAndMakeVisible(pairsTitle);
+    performance.setFont(Theme::font(12.0f));
+    performance.setColour(juce::Label::textColourId, Theme::text);
+    addAndMakeVisible(performance);
 
     closeButton.onClick = [this]
     {
@@ -26,6 +29,8 @@ AudioSettingsDialog::AudioSettingsDialog(AudioEngine& e) : engine(e)
 
     engine.addChangeListener(this);
     rebuildPairs();
+    timerCallback();
+    startTimerHz(2);
 }
 
 AudioSettingsDialog::~AudioSettingsDialog()
@@ -36,6 +41,24 @@ AudioSettingsDialog::~AudioSettingsDialog()
 void AudioSettingsDialog::changeListenerCallback(juce::ChangeBroadcaster*)
 {
     rebuildPairs();
+}
+
+void AudioSettingsDialog::timerCallback()
+{
+    auto* device = engine.getDeviceManager().getCurrentAudioDevice();
+    if (device == nullptr || device->getCurrentSampleRate() <= 0.0)
+    {
+        performance.setText({}, juce::dontSendNotification);
+        return;
+    }
+
+    const auto stats = engine.getTracktion().getDeviceManager().getCPUStatistics();
+    const auto deadline = 1000.0 * device->getCurrentBufferSizeSamples() / device->getCurrentSampleRate();
+    const int xruns = device->getXRunCount();
+    const auto text = "Callback max " + juce::String(1000.0 * stats.maximumSeconds, 2) + " ms / "
+                    + juce::String(deadline, 2) + " ms  ·  Driver xruns "
+                    + (xruns >= 0 ? juce::String(xruns) : juce::String("unavailable"));
+    performance.setText(text, juce::dontSendNotification);
 }
 
 void AudioSettingsDialog::rebuildPairs()
@@ -82,7 +105,9 @@ void AudioSettingsDialog::paint(juce::Graphics& g)
 void AudioSettingsDialog::resized()
 {
     auto r = getLocalBounds().reduced(10);
-    closeButton.setBounds(r.removeFromBottom(30).removeFromRight(80));
+    auto footer = r.removeFromBottom(30);
+    closeButton.setBounds(footer.removeFromRight(80));
+    performance.setBounds(footer);
     r.removeFromBottom(20);
 
     selector->setBounds(r.removeFromTop(kSelectorHeight));

@@ -6,6 +6,30 @@ namespace
     juce::String dbText(float v) { return juce::String(v, 1) + " dB"; }
     juce::String percentText(float v) { return juce::String(juce::roundToInt(v * 100.0f)) + "%"; }
 
+    struct DriveVoice
+    {
+        const char* name;
+        double inputHz;
+        float cleanLows;
+        double darkHz, brightHz; // Tilt stacks use these as the low-pass and high-pass corners.
+        double clippingLowPassHz = 0.0;
+        bool tiltStack = false;
+    };
+
+    constexpr DriveVoice voices[] {
+        { "Overdrive",    700, 0.50f, 1200, 12000 },
+        { "Distortion",   150, 0.00f, 1200, 12000 },
+        { "Fuzz",          20, 0.00f, 1200, 12000 },
+        { "Tube",          20, 0.00f, 1200, 12000 },
+        { "Green OD",     720, 0.35f,  500,  5500 },
+        { "Gold OD",       55, 0.00f, 1100, 11000 },
+        { "Rat Dist",     135, 0.00f,  450,  9500, 5500 },
+        { "Orange Dist",  230, 0.00f,  250,  1050, 4400, true },
+        { "Pi Fuzz",       75, 0.00f,  420,  1600, 1400, true },
+        { "Germanium Fuzz", 35, 0.00f, 800,  6500 },
+    };
+    static_assert(std::size(voices) == DriveEffect::NumModels);
+
     using Coefs = juce::dsp::IIR::Coefficients<float>;
 
     struct FactoryCab
@@ -55,6 +79,14 @@ namespace
 
 const char* DriveEffect::xmlTypeName = "hachiDrive";
 
+juce::StringArray DriveEffect::modelNames()
+{
+    juce::StringArray names;
+    for (const auto& voice : voices)
+        names.add(voice.name);
+    return names;
+}
+
 juce::StringArray DriveEffect::cabNames()
 {
     juce::StringArray names { "Off", "1x12 Open", "2x12", "4x12", "1x15 Bass", "IR File" };
@@ -65,10 +97,15 @@ juce::StringArray DriveEffect::cabNames()
 
 DriveEffect::DriveEffect(te::PluginCreationInfo info) : EffectPlugin(info)
 {
-    model = addChoice("model", "Model", modelNames(), Overdrive, "Drive");
+    model = addChoice("model", "Model", modelNames(), Overdrive, "Drive", 2);
     drive = addKnob("drive", "Drive", { 0.0f, 48.0f, 0.1f }, 18.0f, dbText, "Drive");
     bias  = addKnob("bias", "Bias", { -1.0f, 1.0f, 0.01f }, 0.2f, [](float v) { return juce::String(v, 2); }, "Drive");
     tone  = addKnob("tone", "Tone", { 0.0f, 1.0f, 0.01f }, 0.5f, percentText, "Drive");
+    tight = addKnob("tight", "Tight", { 0.0f, 800.0f, 1.0f, 0.5f }, 0.0f,
+                    [](float hz) { return hz == 0.0f ? juce::String("Off") : juce::String(juce::roundToInt(hz)) + " Hz"; }, "Drive");
+    bass   = addKnob("bass", "Bass", { -12.0f, 12.0f, 0.1f }, 0.0f, dbText, "EQ");
+    mids   = addKnob("mids", "Mid", { -12.0f, 12.0f, 0.1f }, 0.0f, dbText, "EQ");
+    treble = addKnob("treble", "Treble", { -12.0f, 12.0f, 0.1f }, 0.0f, dbText, "EQ");
     cab   = addChoice("cab", "Cabinet", cabNames(), ClosedStack, "Cabinet", 2);
     level = addKnob("level", "Level", { -36.0f, 12.0f, 0.1f }, -12.0f, dbText, "Output");
     mix   = addKnob("mix", "Mix", { 0.0f, 1.0f, 0.01f }, 1.0f, percentText, "Output");
@@ -79,9 +116,8 @@ DriveEffect::~DriveEffect() { notifyListenersOfDeletion(); }
 
 bool DriveEffect::isControlActive(const te::AutomatableParameter& p) const
 {
-    if (&p == bias)
-        return choiceOf(*model) == Fuzz || choiceOf(*model) == Tube;
-    return true;
+    const int m = choiceOf(*model);
+    return &p != bias || m == Fuzz || m == Tube || m == GermaniumFuzz;
 }
 
 float DriveEffect::shape(Model m, float x, float b)
@@ -108,6 +144,24 @@ float DriveEffect::shape(Model m, float x, float b)
             const float zero = b * 0.3f >= 0.0f ? std::tanh(b * 0.3f) : (std::exp(b * 0.3f) - 1.0f) * 0.9f;
             return y - zero;
         }
+        case GreenOverdrive:
+            return 0.78f * std::tanh(x / 0.78f) + 0.16f * x / (1.0f + std::abs(x));
+        case GoldOverdrive:
+            return 0.75f * std::atan(x * 1.6f);
+        case RatDistortion:
+            return juce::jlimit(-0.82f, 0.82f, x);
+        case OrangeDistortion:
+            return juce::jlimit(-0.68f, 0.68f, x * (1.0f + 0.2f * std::tanh(x)));
+        case PiFuzz:
+            return std::tanh(x);
+        case GermaniumFuzz:
+        {
+            const float rail = x < 0.0f ? 0.65f - 0.22f * b : 0.95f + 0.28f * b;
+            const float driven = x * (x < 0.0f ? 2.4f : 1.35f);
+            return juce::jlimit(-rail, rail, driven / (1.0f + 0.45f * std::abs(driven)));
+        }
+        case NumModels:
+            break;
     }
     return x;
 }
@@ -122,6 +176,17 @@ void DriveEffect::initialise(const te::PluginInitialisationInfo& info)
     work.setSize(2, maxBlock);
     lows.setSize(2, maxBlock);
     const juce::dsp::ProcessSpec spec { info.sampleRate, (juce::uint32) maxBlock, 2 };
+    toneBass.setType(juce::dsp::FirstOrderTPTFilterType::lowpass);
+    toneTreble.setType(juce::dsp::FirstOrderTPTFilterType::highpass);
+    toneBass.prepare(spec);
+    toneTreble.prepare(spec);
+    outputBass.setType(juce::dsp::FirstOrderTPTFilterType::lowpass);
+    outputTreble.setType(juce::dsp::FirstOrderTPTFilterType::highpass);
+    outputBass.prepare(spec);
+    outputTreble.prepare(spec);
+    outputBass.setCutoffFrequency((float) juce::jmin(180.0, info.sampleRate * 0.49));
+    outputTreble.setCutoffFrequency((float) juce::jmin(3200.0, info.sampleRate * 0.49));
+    submitPendingImpulse(info.sampleRate);
     convolution.prepare(spec);
     // Prepare every factory response up front so cabinet automation can switch immediately.
     factoryCabs.clear();
@@ -135,7 +200,32 @@ void DriveEffect::initialise(const te::PluginInitialisationInfo& info)
         engine->prepare(spec);
         factoryCabs.push_back(std::move(engine));
     }
-    preparedRate = info.sampleRate;
+    for (int type = OpenCombo; type <= BassCab; ++type)
+    {
+        const auto stages = cabStages(type);
+        for (int i = 0; i < kCabStages; ++i)
+        {
+            Coefs::Ptr c;
+            if (i < (int) stages.size())
+            {
+                const auto& st = stages[(size_t) i];
+                c = st.kind == CabStage::HighPass ? Coefs::makeHighPass(info.sampleRate, st.hz, st.q)
+                  : st.kind == CabStage::LowPass  ? Coefs::makeLowPass(info.sampleRate, st.hz, st.q)
+                                                  : Coefs::makePeakFilter(info.sampleRate, st.hz, st.q, juce::Decibels::decibelsToGain(st.db));
+            }
+            else
+            {
+                c = new Coefs(1.0f, 0.0f, 1.0f, 0.0f);   // a wire
+            }
+            cabinetCoefficients[type - 1][i] = std::move(c);
+        }
+    }
+    for (auto& channel : cabFilters)
+        for (auto& filter : channel)
+        {
+            filter.coefficients = cabinetCoefficients[0][0];
+            filter.prepare(spec);
+        }
     convolutionReady = true;
     cabNow = -1;
     reset();
@@ -149,12 +239,20 @@ void DriveEffect::reset()
     if (cabNow >= FirstFactoryCab)
         factoryCabs[(size_t) (cabNow - FirstFactoryCab)]->reset();
     dry.clear();
+    toneBass.reset();
+    toneTreble.reset();
+    outputBass.reset();
+    outputTreble.reset();
+    modelNow = NumModels;
     for (int ch = 0; ch < 2; ++ch)
     {
         preHigh[ch].reset();
         dcBlock[ch].reset();
         toneLow[ch][0].reset();
         toneLow[ch][1].reset();
+        inputCut[ch].reset();
+        clipLow[ch].reset();
+        outputMid[ch].reset();
         for (auto& f : cabFilters[ch])
             f.reset();
     }
@@ -173,27 +271,25 @@ void DriveEffect::updateCab(int cabType)
     if (cabType == NoCab || cabType == ImpulseResponse)
         return;
 
-    const auto stages = cabStages(cabType);
-    for (int i = 0; i < kCabStages; ++i)
-    {
-        Coefs::Ptr c;
-        if (i < (int) stages.size())
+    for (int ch = 0; ch < 2; ++ch)
+        for (int i = 0; i < kCabStages; ++i)
         {
-            const auto& st = stages[(size_t) i];
-            c = st.kind == CabStage::HighPass ? Coefs::makeHighPass(sampleRate, st.hz, st.q)
-              : st.kind == CabStage::LowPass  ? Coefs::makeLowPass(sampleRate, st.hz, st.q)
-                                              : Coefs::makePeakFilter(sampleRate, st.hz, st.q, juce::Decibels::decibelsToGain(st.db));
-        }
-        else
-        {
-            c = new Coefs(1.0f, 0.0f, 1.0f, 0.0f);   // a wire
-        }
-        for (int ch = 0; ch < 2; ++ch)
-        {
-            cabFilters[ch][i].coefficients = c;
+            cabFilters[ch][i].coefficients = cabinetCoefficients[cabType - 1][i];
             cabFilters[ch][i].reset();
         }
-    }
+}
+
+void DriveEffect::submitPendingImpulse(double rate)
+{
+    const juce::SpinLock::ScopedTryLockType lock(impulse->lock);
+    if (!lock.isLocked() || impulse->pending.getNumSamples() == 0)
+        return;
+
+    const bool stereoImpulse = impulse->pending.getNumChannels() > 1;
+    convolution.loadImpulseResponse(std::move(impulse->pending), impulse->wire ? rate : impulse->rate,
+        stereoImpulse ? juce::dsp::Convolution::Stereo::yes : juce::dsp::Convolution::Stereo::no,
+        impulse->wire ? juce::dsp::Convolution::Trim::no : juce::dsp::Convolution::Trim::yes,
+        impulse->wire ? juce::dsp::Convolution::Normalise::no : juce::dsp::Convolution::Normalise::yes);
 }
 
 void DriveEffect::applyToBuffer(const te::PluginRenderContext& fc)
@@ -204,28 +300,53 @@ void DriveEffect::applyToBuffer(const te::PluginRenderContext& fc)
     auto& b = *fc.destBuffer;
     const bool stereo = b.getNumChannels() > 1;
 
-    const auto m = (Model) choiceOf(*model);
-    const float gain = juce::Decibels::decibelsToGain(drive->getCurrentValue());
+    const auto m = static_cast<Model>(juce::jlimit(0, (int) NumModels - 1, choiceOf(*model)));
+    const auto& voice = voices[m];
+    const float driveDb = drive->getCurrentValue();
+    const float gain = juce::Decibels::decibelsToGain(driveDb);
     const float bi = bias->getCurrentValue();
     const float out = juce::Decibels::decibelsToGain(level->getCurrentValue());
     const float wet = mix->getCurrentValue(), dryGain = 1.0f - wet;
     const int cabType = juce::jlimit((int) NoCab, (int) ImpulseResponse + (int) factoryCabs.size(), choiceOf(*cab));
     updateCab(cabType);
+    if (cabType == ImpulseResponse)
+        submitPendingImpulse(sampleRate);
     juce::dsp::Convolution* ir = nullptr;
     if (cabType >= FirstFactoryCab)
         ir = factoryCabs[(size_t) (cabType - FirstFactoryCab)].get();
     else if (cabType == ImpulseResponse && convolutionReady && convolution.getCurrentIRSize() > 0)
         ir = &convolution;
-    // Tone: a 12 dB low pass from 1.2 kHz (dark) to 12 kHz (bright), after the clipping.
-    const double toneHz = 1200.0 * std::pow(10.0, (double) tone->getCurrentValue());
-    // Overdrive and distortion clip mostly the mids, as their pedals do; fuzz and tube take it all.
-    const double preHz = m == Overdrive ? 700.0 : m == Distortion ? 150.0 : 20.0;
+    if (m != modelNow)
+    {
+        modelNow = m;
+        toneBass.reset();
+        toneTreble.reset();
+        for (auto& filter : clipLow)
+            filter.reset();
+    }
+
+    const float tonePosition = tone->getCurrentValue();
+    const double toneHz = voice.darkHz * std::pow(voice.brightHz / voice.darkHz, (double) tonePosition);
+    if (voice.tiltStack)
+    {
+        toneBass.setCutoffFrequency((float) juce::jmin(voice.darkHz, sampleRate * 0.49));
+        toneTreble.setCutoffFrequency((float) juce::jmin(voice.brightHz, sampleRate * 0.49));
+    }
+    const float tightHz = tight->getCurrentValue();
+    const float bassGain = juce::Decibels::decibelsToGain(bass->getCurrentValue()) - 1.0f;
+    const float midGain = juce::Decibels::decibelsToGain(mids->getCurrentValue()) - 1.0f;
+    const float trebleGain = juce::Decibels::decibelsToGain(treble->getCurrentValue()) - 1.0f;
+    const float goldClean = juce::jmap(driveDb, 0.0f, 48.0f, 0.75f, 0.1f);
     for (int ch = 0; ch < 2; ++ch)
     {
-        preHigh[ch].set(sampleRate, preHz, 0.5);
+        inputCut[ch].set(sampleRate, tightHz, 0.707);
+        preHigh[ch].set(sampleRate, voice.inputHz, 0.5);
+        if (voice.clippingLowPassHz > 0.0)
+            clipLow[ch].set(sampleRate * (double) oversampling->getOversamplingFactor(), voice.clippingLowPassHz, 0.707);
         dcBlock[ch].set(sampleRate, 10.0, 0.5);
         toneLow[ch][0].set(sampleRate, toneHz, 0.707);
         toneLow[ch][1].set(sampleRate, toneHz, 0.707);
+        outputMid[ch].set(sampleRate, 850.0, 0.85);
     }
 
     const int dryLength = dry.getNumSamples();
@@ -238,13 +359,15 @@ void DriveEffect::applyToBuffer(const te::PluginRenderContext& fc)
         for (int ch = 0; ch < 2; ++ch)
             work.copyFrom(ch, 0, io[ch], n);
 
-        // The clean lows overdrive keeps, before the clipping takes the rest.
+        // Split off the clean lows for the overdrives that preserve them.
         for (int ch = 0; ch < 2; ++ch)
             for (int i = 0; i < n; ++i)
             {
-                const float x = work.getSample(ch, i);
+                const float input = work.getSample(ch, i);
+                const float cut = inputCut[ch].process(input, EffectSvf::HighPass);
+                const float x = tightHz > 0.0f ? cut : input;
                 const float high = preHigh[ch].process(x, EffectSvf::HighPass);
-                lows.setSample(ch, i, m == Overdrive ? (x - high) * 0.5f : 0.0f);
+                lows.setSample(ch, i, (x - high) * voice.cleanLows);
                 work.setSample(ch, i, high);
             }
 
@@ -254,7 +377,17 @@ void DriveEffect::applyToBuffer(const te::PluginRenderContext& fc)
         {
             float* d = up.getChannelPointer(ch);
             for (size_t i = 0; i < up.getNumSamples(); ++i)
-                d[i] = shape(m, d[i] * gain, bi);
+            {
+                const float input = d[i];
+                float driven = input * gain;
+                if (m == PiFuzz)
+                    driven = 2.4f * clipLow[ch].process(std::tanh(0.65f * driven), EffectSvf::LowPass);
+                else if (voice.clippingLowPassHz > 0.0)
+                    driven = clipLow[ch].process(driven, EffectSvf::LowPass);
+
+                const float clipped = shape(m, driven, bi);
+                d[i] = m == GoldOverdrive ? goldClean * input + (1.0f - goldClean) * clipped : clipped;
+            }
         }
         oversampling->processSamplesDown(block);
 
@@ -265,8 +398,23 @@ void DriveEffect::applyToBuffer(const te::PluginRenderContext& fc)
             {
                 float y = d[i] + lows.getSample(ch, i);
                 y = dcBlock[ch].process(y, EffectSvf::HighPass);
-                y = toneLow[ch][0].process(y, EffectSvf::LowPass);
-                d[i] = toneLow[ch][1].process(y, EffectSvf::LowPass);
+                if (voice.tiltStack)
+                {
+                    const float dark = toneBass.processSample(ch, y);
+                    const float bright = toneTreble.processSample(ch, y);
+                    y = (1.0f - tonePosition) * dark + tonePosition * bright;
+                }
+                else
+                {
+                    y = toneLow[ch][0].process(y, EffectSvf::LowPass);
+                    if (m <= Tube)
+                        y = toneLow[ch][1].process(y, EffectSvf::LowPass);
+                }
+
+                // Each band adds a filtered copy and passes through at 0 dB.
+                y += bassGain * outputBass.processSample(ch, y);
+                y += midGain * outputMid[ch].process(y, EffectSvf::BandPass);
+                d[i] = y + trebleGain * outputTreble.processSample(ch, y);
             }
         }
 
@@ -338,24 +486,48 @@ bool DriveEffect::loadImpulseResponse(const juce::File& file, juce::String& erro
 
 void DriveEffect::applyImpulseResponse()
 {
-    const auto file = getImpulseResponse();
-    if (file.existsAsFile())
+    const auto generation = ++impulse->generation;
+    auto decode = [request = impulse, file = getImpulseResponse(), generation]
     {
-        juce::AudioFormatManager formats;
-        formats.registerBasicFormats();
-        std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
-        const bool isStereo = reader != nullptr && reader->numChannels > 1;
-        convolution.loadImpulseResponse(file, isStereo ? juce::dsp::Convolution::Stereo::yes : juce::dsp::Convolution::Stereo::no,
-                                        juce::dsp::Convolution::Trim::yes, 0, juce::dsp::Convolution::Normalise::yes);
+        juce::AudioBuffer<float> audio(1, 1);
+        audio.setSample(0, 0, 1.0f);
+        double rate = 48000.0;
+        bool isWire = true;
+        if (file.existsAsFile())
+        {
+            juce::AudioFormatManager formats;
+            formats.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
+            if (reader != nullptr && reader->lengthInSamples > 0
+                && reader->lengthInSamples <= reader->sampleRate * 10.0)
+            {
+                juce::AudioBuffer<float> decoded(juce::jlimit(1, 2, (int) reader->numChannels),
+                                                 (int) reader->lengthInSamples);
+                if (reader->read(&decoded, 0, decoded.getNumSamples(), 0, true, decoded.getNumChannels() > 1))
+                {
+                    rate = reader->sampleRate;
+                    isWire = false;
+                    audio = std::move(decoded);
+                }
+            }
+        }
+        const juce::SpinLock::ScopedLockType lock(request->lock);
+        if (request->generation.load() == generation)
+        {
+            request->pending = std::move(audio);
+            request->rate = rate;
+            request->wire = isWire;
+        }
+    };
+
+    if (edit.getTransport().isPlaying())
+    {
+        static juce::ThreadPool decoder(1);
+        decoder.addJob(std::move(decode));
     }
     else
     {
-        // An empty IR: a one-sample impulse (a wire)
-        juce::AudioBuffer<float> wire(1, 1);
-        wire.setSample(0, 0, 1.0f);
-        convolution.loadImpulseResponse(std::move(wire), preparedRate > 0 ? preparedRate : 48000.0,
-                                        juce::dsp::Convolution::Stereo::no, juce::dsp::Convolution::Trim::no,
-                                        juce::dsp::Convolution::Normalise::no);
+        decode();
     }
 }
 

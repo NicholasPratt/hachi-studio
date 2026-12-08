@@ -128,6 +128,7 @@ private:
     void exportMix(bool stems = false);
     void chooseExportFile(Project::ExportSettings);
     void chooseStemsFolder(Project::ExportSettings);
+    void showExportReview(const juce::Array<juce::File>&, bool stems);
     void showAudioSettings();
     void showMidiSettings();
     void projectChanged();

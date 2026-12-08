@@ -1,9 +1,26 @@
-diff --git a/modules/juce b/modules/juce
---- a/modules/juce
-+++ b/modules/juce
-@@ -1 +1 @@
--Subproject commit 7ff644f65d7daa1428c34b9738ebb5c449dc9172
-+Subproject commit 7ff644f65d7daa1428c34b9738ebb5c449dc9172-dirty
+diff --git a/modules/tracktion_engine/audio_files/tracktion_AudioFifo.h b/modules/tracktion_engine/audio_files/tracktion_AudioFifo.h
+index db6dd236777..11520936f5b 100644
+--- a/modules/tracktion_engine/audio_files/tracktion_AudioFifo.h
++++ b/modules/tracktion_engine/audio_files/tracktion_AudioFifo.h
+@@ -141,7 +141,7 @@ public:
+         return read (dest, startSampleInDestBuffer, dest.getNumSamples());
+     }
+
+-    bool read (juce::AudioBuffer<float>& dest, int startSampleInDestBuffer, int numSamples)
++    bool read (juce::AudioBuffer<float>& dest, int startSampleInDestBuffer, int numSamples, bool consume = true)
+     {
+         int start1, size1, start2, size2;
+         fifo.prepareToRead (numSamples, start1, size1, start2, size2);
+@@ -156,7 +156,8 @@ public:
+         if (size2 != 0)
+             copyRegionTo (destView.getFrameRange (frameRange (size1, size2)), start2, size2);
+
+-        fifo.finishedRead (size1 + size2);
++        if (consume)
++            fifo.finishedRead (size1 + size2);
+         return true;
+     }
+
 diff --git a/modules/tracktion_engine/playback/devices/tracktion_InputDevice.h b/modules/tracktion_engine/playback/devices/tracktion_InputDevice.h
 index b10abc63619..6f8fded0d5f 100644
 --- a/modules/tracktion_engine/playback/devices/tracktion_InputDevice.h
@@ -15,7 +32,7 @@ index b10abc63619..6f8fded0d5f 100644
 -    virtual juce::Array<Clip*> applyRetrospectiveRecord (bool armedOnly) = 0;
 +    virtual bool hasRetrospectiveData() = 0;
 +    virtual juce::Array<Clip*> applyRetrospectiveRecord (bool armedOnly, EditItemID onlyTarget = {}) = 0;
- 
+
      //==============================================================================
      juce::ValueTree state;          /** The state of this instance. */
 diff --git a/modules/tracktion_engine/playback/devices/tracktion_MidiInputDevice.cpp b/modules/tracktion_engine/playback/devices/tracktion_MidiInputDevice.cpp
@@ -24,41 +41,41 @@ index 912a57e5417..fb840518546 100644
 +++ b/modules/tracktion_engine/playback/devices/tracktion_MidiInputDevice.cpp
 @@ -265,7 +265,10 @@ struct RetrospectiveMidiBuffer
              + adjust - lengthInSeconds;
- 
+
              if (m.getTimeStamp() > cutoffTime)
 +            {
                  sequence.add (m);
 +                availableUntilMs.store (juce::Time::getMillisecondCounterHiRes() + lengthInSeconds * 1000.0);
 +            }
- 
+
              // remove all events that are no longer in the time window
              int unused = 0;
 @@ -279,16 +282,19 @@ struct RetrospectiveMidiBuffer
          }
      }
- 
+
 -    juce::MidiMessageSequence takeMidiMessages()
 +    juce::MidiMessageSequence takeMidiMessages (double adjust)
      {
          juce::MidiMessageSequence result;
- 
+
          {
              lock.lock();
- 
+
 +            const auto cutoff = juce::Time::getMillisecondCounterHiRes() * 0.001 + adjust - lengthInSeconds;
              for (auto m : sequence)
 -                result.addEvent (m);
 +                if (m.getTimeStamp() >= cutoff)
 +                    result.addEvent (m);
- 
+
 +            availableUntilMs = 0;
              sequence.clear();
- 
+
              lock.unlock();
 @@ -323,6 +329,7 @@ struct RetrospectiveMidiBuffer
          return result;
      }
- 
+
 +    std::atomic<double> availableUntilMs { 0 };
      juce::Array<juce::MidiMessage> sequence;
      double lengthInSeconds = 0;
@@ -66,7 +83,7 @@ index 912a57e5417..fb840518546 100644
 @@ -1370,7 +1377,14 @@ public:
          return createdClips;
      }
- 
+
 -    juce::Array<Clip*> applyRetrospectiveRecord (bool armedOnly) override
 +    bool hasRetrospectiveData() override
 +    {
@@ -78,23 +95,23 @@ index 912a57e5417..fb840518546 100644
 +    juce::Array<Clip*> applyRetrospectiveRecord (bool armedOnly, EditItemID onlyTarget) override
      {
          CRASH_TRACER
- 
+
 @@ -1384,10 +1398,12 @@ public:
- 
+
          for (auto track : getTargetTracks (*this))
          {
 +            if (onlyTarget.isValid() && onlyTarget != track->itemID)
 +                continue;
              if (armedOnly && ! isRecordingActive (track->itemID))
                  continue;
- 
+
 -            auto sequence = retrospective->takeMidiMessages();
 +            auto sequence = retrospective->takeMidiMessages (mi.getAdjustSecs());
- 
+
              if (sequence.getNumEvents() == 0)
                  return {};
 @@ -1446,10 +1462,15 @@ public:
- 
+
              if (sequence.getNumEvents() > 0)
              {
 +                const TimeRange range (TimePosition::fromSeconds (start), TimePosition::fromSeconds (start + length));
@@ -109,9 +126,9 @@ index 912a57e5417..fb840518546 100644
 +                    continue;
                  clip->setOffset (TimeDuration::fromSeconds (offset));
                  clips.add (clip);
- 
+
 diff --git a/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp b/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp
-index 55cefedd947..ecbf61bf0be 100644
+index 55cefedd947..2492c13e9fd 100644
 --- a/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp
 +++ b/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp
 @@ -160,7 +160,7 @@ struct RetrospectiveRecordBuffer
@@ -120,7 +137,7 @@ index 55cefedd947..ecbf61bf0be 100644
          {
 -            lastStreamTime = streamTime;
 +            lastStreamEnd = streamTime + (double) numSamplesIn / sampleRate;
- 
+
              fifo.ensureFreeSpace (numSamplesIn);
              fifo.write (inputBuffer);
 @@ -175,7 +175,7 @@ struct RetrospectiveRecordBuffer
@@ -134,17 +151,17 @@ index 55cefedd947..ecbf61bf0be 100644
          {
 @@ -203,7 +203,7 @@ struct RetrospectiveRecordBuffer
      double lengthInSeconds = 30.0;
- 
+
      AudioFifo fifo { 1, 1 };
 -    double lastStreamTime = 0;
 +    double lastStreamEnd = 0;
- 
+
      int numChannels = 0;
      int numSamples = 0;
 @@ -1031,12 +1031,20 @@ public:
          return false;
      }
- 
+
 -    juce::Array<Clip*> applyRetrospectiveRecord (bool armedOnly) override
 +    bool hasRetrospectiveData() override
 +    {
@@ -155,57 +172,67 @@ index 55cefedd947..ecbf61bf0be 100644
 +    juce::Array<Clip*> applyRetrospectiveRecord (bool armedOnly, EditItemID onlyTarget) override
      {
          juce::Array<Clip*> clips;
- 
+
          for (auto dstTrack : getTargetTracks (*this))
          {
 +            if (onlyTarget.isValid() && onlyTarget != dstTrack->itemID)
 +                continue;
              if (armedOnly && ! isRecordingActive (dstTrack->itemID))
                  continue;
- 
+
 @@ -1044,8 +1052,8 @@ public:
- 
+
              auto recordBuffer = wi.getRetrospectiveRecordBuffer();
- 
+
 -            if (recordBuffer == nullptr)
 -                return nullptr;
 +            if (recordBuffer == nullptr || recordBuffer->fifo.getNumReady() == 0)
 +                continue;
- 
+
              auto format = getFormatToUse();
              const auto res = getDestinationRecordingFile (edit, dstTrack->itemID, *format, getWaveInput().getFilenameMask());
-@@ -1062,58 +1070,43 @@ public:
+@@ -1056,64 +1064,52 @@ public:
+             const auto recordedFile = res.value();
+             juce::StringPairArray metadata;
+
++            const int capturedFrames = recordBuffer->fifo.getNumReady();
++            juce::AudioBuffer<float> captured (recordBuffer->numChannels, capturedFrames);
++            if (! recordBuffer->fifo.read (captured, 0, capturedFrames, false))
++                return clips;
++
++            const juce::TemporaryFile temporary (recordedFile);
+             {
+-                AudioFileWriter writer (AudioFile (dstTrack->edit.engine, recordedFile), format,
++                AudioFileWriter writer (AudioFile (dstTrack->edit.engine, temporary.getFile()), format,
+                                         recordBuffer->numChannels,
                                          recordBuffer->sampleRate,
                                          wi.bitDepth, metadata, 0);
- 
+
 -                if (writer.isOpen())
 -                {
 -                    int numReady;
 -                    juce::AudioBuffer<float> scratchBuffer (recordBuffer->numChannels, 1000);
--
++                if (! writer.isOpen())
++                    return clips;
+
 -                    while ((numReady = recordBuffer->fifo.getNumReady()) > 0)
 -                    {
 -                        auto toRead = std::min (numReady, scratchBuffer.getNumSamples());
-+                if (! writer.isOpen())
-+                    return clips;
- 
+-
 -                        if (! recordBuffer->fifo.read (scratchBuffer, 0, toRead)
 -                             || ! writer.appendBuffer (scratchBuffer, toRead))
 -                            return nullptr;
 -                    }
-+                int numReady;
-+                juce::AudioBuffer<float> scratchBuffer (recordBuffer->numChannels, 1000);
-+                while ((numReady = recordBuffer->fifo.getNumReady()) > 0)
-+                {
-+                    const auto toRead = std::min (numReady, scratchBuffer.getNumSamples());
-+                    if (! recordBuffer->fifo.read (scratchBuffer, 0, toRead)
-+                         || ! writer.appendBuffer (scratchBuffer, toRead))
-+                        return clips;
-                 }
+-                }
++                if (! writer.appendBuffer (captured, capturedFrames))
++                    return clips;
++                writer.closeForWriting();
              }
- 
+
 -            auto proj = getProjectForEdit (edit);
--
++            if (! temporary.overwriteTargetFileWithTemporary())
++                return clips;
+
 -            if (proj == nullptr)
 +            ProjectItem::Ptr projectItem;
 +            if (auto proj = getProjectForEdit (edit))
@@ -218,7 +245,7 @@ index 55cefedd947..ecbf61bf0be 100644
 +                if (projectItem == nullptr)
 +                    continue;
              }
- 
+
 -            auto projectItem = proj->createNewItem (recordedFile, ProjectItem::waveItemType(),
 -                                                    recordedFile.getFileNameWithoutExtension(),
 -                                                    {}, ProjectItem::Category::recorded, true);
@@ -231,7 +258,7 @@ index 55cefedd947..ecbf61bf0be 100644
              auto clipName = getNameForNewClip (*dstTrack);
              TimePosition start;
              const auto recordedLength = TimeDuration::fromSeconds (AudioFile (dstTrack->edit.engine, recordedFile).getLength());
- 
+
              if (context.isPlaying() || recordBuffer->wasRecentlyPlaying (edit))
              {
 -                const auto blockSizeSeconds = edit.engine.getDeviceManager().getBlockLength();
@@ -246,7 +273,7 @@ index 55cefedd947..ecbf61bf0be 100644
 +                // Both clocks mark the exclusive end of the captured block.
 +                const auto adjust = -wi.getAdjustmentSeconds()
 +                    - TimeDuration::fromSamples (context.getLatencySamples(), edit.engine.getDeviceManager().getSampleRate());
- 
+
                  if (context.isPlaying())
                  {
 -                    start = context.globalStreamTimeToEditTime (recordBuffer->lastStreamTime) - recordedLength + adjust;
@@ -254,33 +281,56 @@ index 55cefedd947..ecbf61bf0be 100644
                  }
                  else
                  {
-@@ -1140,7 +1133,9 @@ public:
+@@ -1140,11 +1136,15 @@ public:
                  clipPos.time = clipPos.time.withStart (0s);
              }
- 
+
 -            auto newClip = dstTrack->insertWaveClip (clipName, projectItem->getProjectItemRef(), clipPos, false);
 +            auto newClip = projectItem != nullptr
 +                ? dstTrack->insertWaveClip (clipName, projectItem->getProjectItemRef(), clipPos, onlyTarget.isValid())
 +                : dstTrack->insertWaveClip (clipName, recordedFile, clipPos, onlyTarget.isValid());
- 
+
              if (newClip == nullptr)
                  continue;
-@@ -1838,7 +1833,7 @@ struct WaveInputRecordingThread::BlockQueue
+
++            recordBuffer->fifo.reset();
++
+             CRASH_TRACER
+
+             AudioFileUtils::applyBWAVStartTime (recordedFile, (SampleCount) tracktion::toSamples (newClip->getPosition().getStartOfSource(), recordBuffer->sampleRate));
+@@ -1430,7 +1430,12 @@ juce::StringArray WaveInputDevice::getRecordFormatNames()
+ InputDeviceInstance* WaveInputDevice::createInstance (EditPlaybackContext& ed)
+ {
+     if (! isTrackDevice() && retrospectiveBuffer == nullptr)
++    {
+         retrospectiveBuffer = std::make_unique<RetrospectiveRecordBuffer> (ed.edit.engine);
++        const auto rate = ed.edit.engine.getDeviceManager().getSampleRate();
++        if (rate > 0.0)
++            retrospectiveBuffer->updateSizeIfNeeded (getChannelSet().size(), rate);
++    }
+
+     return new WaveInputDeviceInstance (*this, ed);
+ }
+@@ -1838,7 +1843,7 @@ struct WaveInputRecordingThread::BlockQueue
          void load (AudioFileWriter& w, const juce::AudioBuffer<float>& newBuffer,
                     int start, int numSamples, const RecordingThumbnailManager::Thumbnail::Ptr& thumb)
          {
 -            buffer.setSize (newBuffer.getNumChannels(), numSamples);
 +            buffer.setSize (newBuffer.getNumChannels(), numSamples, false, false, true);
- 
+
              for (int i = buffer.getNumChannels(); --i >= 0;)
                  buffer.copyFrom (i, 0, newBuffer, i, start, numSamples);
-@@ -1862,6 +1857,23 @@ struct WaveInputRecordingThread::BlockQueue
+@@ -1860,14 +1865,33 @@ struct WaveInputRecordingThread::BlockQueue
+     QueuedBlock* lastPending = nullptr;
+     QueuedBlock* firstFree = nullptr;
      std::atomic<int> numPending { 0 };
++    int blockCapacity = 512;
      std::mutex processingMutex;
- 
+
 +    // Called before the worker starts, while the queue has no recording users.
 +    void reserveBlocks (int count, int samples)
 +    {
++        blockCapacity = samples;
 +        for (auto* b = firstFree; b != nullptr; b = b->next)
 +        {
 +            b->buffer.setSize (2, samples, false, false, true);
@@ -298,43 +348,122 @@ index 55cefedd947..ecbf61bf0be 100644
      QueuedBlock* findFreeBlock()
      {
          const juce::ScopedLock sl (freeQueueLock);
-@@ -2073,6 +2085,11 @@ void WaveInputRecordingThread::prepareToStart()
+
+         if (firstFree == nullptr)
+-            return new QueuedBlock();
++            return nullptr;
+
+         auto* b = firstFree;
+         firstFree = b->next;
+@@ -1981,11 +2005,20 @@ void WaveInputRecordingThread::removeUser()
+ void WaveInputRecordingThread::addBlockToRecord (AudioFileWriter& writer, const juce::AudioBuffer<float>& buffer,
+                                                  int start, int numSamples, const RecordingThumbnailManager::Thumbnail::Ptr& thumbnail)
+ {
+-    if (! threadShouldExit())
++    for (int written = 0; written < numSamples && ! threadShouldExit() && ! queueOverflow.load();)
+     {
+-        auto block = queue->findFreeBlock();
+-        block->load (writer, buffer, start, numSamples, thumbnail);
++        auto block = buffer.getNumChannels() <= 2 ? queue->findFreeBlock() : nullptr;
++        if (block == nullptr)
++        {
++            queueOverflow.store (true);
++            notify();
++            return;
++        }
++
++        const int count = std::min (numSamples - written, queue->blockCapacity);
++        block->load (writer, buffer, start + written, count, thumbnail);
+         queue->addToPendingQueue (block);
++        written += count;
+         notify();
+     }
+ }
+@@ -2012,6 +2045,13 @@ void WaveInputRecordingThread::run()
+
+     for (;;)
+     {
++        if (queueOverflow.load() && ! hasSentStop)
++        {
++            hasSentStop = true;
++            TRACKTION_LOG_ERROR ("Recording stopped because the disk writer could not keep up. The take is incomplete.");
++            startTimer (1);
++        }
++
+         if (queue->numPending > 500 && ! hasWarned)
+         {
+             hasWarned = true;
+@@ -2065,7 +2105,10 @@ void WaveInputRecordingThread::run()
+ void WaveInputRecordingThread::timerCallback()
+ {
+     stopTimer();
++    const bool overflow = queueOverflow.load();
+     TransportControl::stopAllTransports (engine, false, false);
++    if (overflow)
++        engine.getUIBehaviour().showWarningMessage (TRANS("The disk writer could not keep up. Recording stopped and the take is incomplete."));
+ }
+
+ void WaveInputRecordingThread::prepareToStart()
+@@ -2073,6 +2116,14 @@ void WaveInputRecordingThread::prepareToStart()
      flushAndStop();
      sleep (2);
      jassert (! isThreadRunning());
 +    const auto& devices = engine.getDeviceManager();
-+    const int samples = juce::jmax (1, devices.getBlockSize());
-+    // Allow 100 ms of writer jitter with eight simultaneous stereo takes.
-+    const int blocks = juce::jlimit (32, 4096, 8 * (int) std::ceil (0.1 * devices.getSampleRate() / samples));
++    const int samples = juce::jmax (512, devices.getBlockSize());
++    // Allow 750 ms of writer jitter with eight simultaneous stereo takes.
++    const double rate = juce::jmax (48000.0, devices.getSampleRate());
++    const int callbacks = (int) std::ceil (0.75 * rate / juce::jmax (64, devices.getBlockSize()));
++    // Also reserve for a burst of small blocks at punch and loop boundaries.
++    const int blocks = juce::jlimit (2304, 4096, 8 * callbacks);
 +    queue->reserveBlocks (blocks, samples);
      startThread (juce::Thread::Priority::normal);
  }
- 
+
+@@ -2082,6 +2133,7 @@ void WaveInputRecordingThread::flushAndStop()
+     notify();
+     stopThread (30000);
+     queue->moveAnyPendingBlocksToFree();
++    queueOverflow = false;
+     hasSentStop = false;
+     hasWarned = false;
+ }
+diff --git a/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.h b/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.h
+index 48210f61aad..52dac837dcc 100644
+--- a/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.h
++++ b/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.h
+@@ -164,6 +164,7 @@ public:
+
+ private:
+     int activeUsers = 0;
++    std::atomic<bool> queueOverflow { false };
+     bool hasWarned = false, hasSentStop = false;
+
+     struct BlockQueue;
 diff --git a/modules/tracktion_engine/playback/graph/tracktion_ClickNode.cpp b/modules/tracktion_engine/playback/graph/tracktion_ClickNode.cpp
 index 48805df96cc..0806f6b70cb 100644
 --- a/modules/tracktion_engine/playback/graph/tracktion_ClickNode.cpp
 +++ b/modules/tracktion_engine/playback/graph/tracktion_ClickNode.cpp
 @@ -203,15 +203,15 @@ bool ClickGenerator::isMutedAtTime (TimePosition time) const
      const bool clickEnabled = edit.clickTrackEnabled.get();
- 
+
      auto range = edit.getClickTrackRange();
 +    if (range.contains (time))
 +        return false;
 +
      if (! range.isEmpty() && time < range.getStart())
          return true;
- 
+
      if (clickEnabled && edit.clickTrackRecordingOnly)
          return ! (edit.getTransport().isRecording() || context.getNumActivelyRecordingDevices() >= 1);
- 
+
 -    if (! clickEnabled)
 -        return ! range.contains (time);
 -
      return ! clickEnabled;
  }
- 
+
 diff --git a/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp b/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp
-index e46f6c79169..782179ce31f 100644
+index e46f6c79169..03bf941ad8f 100644
 --- a/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp
 +++ b/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp
 @@ -1297,6 +1297,40 @@ std::unique_ptr<tracktion::graph::Node> createSidechainInputNodeForPlugin (Plugi
@@ -420,9 +549,182 @@ index e46f6c79169..782179ce31f 100644
      // If input has more channels than the plugin handles, wrap output in passthrough mode
      // so extra channels pass through unprocessed
      if (incomingChannels > effectivePluginChannels
-@@ -1989,6 +2058,65 @@ std::unique_ptr<tracktion::graph::Node> createMasterFadeInOutNode (Edit& edit,
+@@ -1443,9 +1512,140 @@ std::unique_ptr<tracktion::graph::Node> createNodeForRackInstance (RackInstance&
+                                      [dryGain = rackInstance.dryGain] { return dryGain->getCurrentValue(); });
  }
- 
+
++/** Filters a send branch while the original node continues through the main path. */
++class AuxSendCrossoverNode final : public Node
++{
++public:
++    AuxSendCrossoverNode (Node& in, Plugin& plugin, int bus)
++        : input (in), crossover (&plugin), frequency (*plugin.getAuxSendCrossover()), busNumber (bus)
++    {
++        setOptimisations ({ graph::ClearBuffers::no, graph::AllocateAudioBuffer::yes });
++    }
++
++    NodeProperties getNodeProperties() override
++    {
++        auto props = input.getNodeProperties();
++        props.hasMidi = false;
++        hash_combine (props.nodeID, crossover->itemID.getRawID());
++        hash_combine (props.nodeID, busNumber);
++        return props;
++    }
++
++    std::vector<Node*> getDirectInputNodes() override { return { &input }; }
++    bool isReadyToProcess() override { return input.hasProcessed(); }
++
++    void prepareToPlay (const graph::PlaybackInitialisationInfo& info) override
++    {
++        upperLimit = static_cast<float> (info.sampleRate * 0.49);
++        filter.prepare ({ info.sampleRate, static_cast<juce::uint32> (info.blockSize),
++                          static_cast<juce::uint32> (getNodeProperties().numberOfChannels) });
++        filter.setType (busNumber == 0 ? juce::dsp::LinkwitzRileyFilterType::highpass
++                                      : juce::dsp::LinkwitzRileyFilterType::lowpass);
++        const float initial = getFrequency();
++        smoothed.reset (info.sampleRate, 0.025);
++        smoothed.setCurrentAndTargetValue (initial);
++        filter.setCutoffFrequency (initial);
++        applied = initial;
++    }
++
++    void process (ProcessContext& pc) override
++    {
++        const auto source = input.getProcessedOutput().audio;
++        pc.buffers.midi.clear();
++        if (! crossover->isEnabled())
++        {
++            setAudioOutput (&input, source);
++            needsReset = true;
++            return;
++        }
++
++        if (std::exchange (needsReset, false))
++            filter.reset();
++
++        juce::ScopedNoDenormals noDenormals;
++        smoothed.setTargetValue (getFrequency());
++        const auto update = [this] (float hz)
++        {
++            if (! juce::exactlyEqual (hz, applied))
++            {
++                applied = hz;
++                filter.setCutoffFrequency (hz);
++            }
++        };
++        for (choc::buffer::FrameCount first = 0; first < source.getNumFrames();)
++        {
++            const auto count = smoothed.isSmoothing() ? std::min<choc::buffer::FrameCount> (16, source.getNumFrames() - first)
++                                                       : source.getNumFrames() - first;
++            update (smoothed.skip (static_cast<int> (count)));
++            for (choc::buffer::ChannelCount ch = 0; ch < source.getNumChannels(); ++ch)
++            {
++                const auto* in = source.getChannel (ch).data.data;
++                auto* out = pc.buffers.audio.getChannel (ch).data.data;
++                for (auto i = first; i < first + count; ++i)
++                    out[i] = filter.processSample (static_cast<int> (ch), in[i]);
++            }
++            first += count;
++        }
++    }
++
++private:
++    float getFrequency() const { return juce::jlimit (10.0f, upperLimit, frequency.getCurrentValue()); }
++
++    Node& input;
++    Plugin::Ptr crossover;
++    AutomatableParameter& frequency;
++    const int busNumber;
++    juce::dsp::LinkwitzRileyFilter<float> filter;
++    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> smoothed;
++    float upperLimit = 20000.0f, applied = 0.0f;
++    bool needsReset = false;
++};
++
++/** Owns the source and its send together so graph transforms keep the borrowed source alive. */
++class AuxSendCrossoverOutputNode final : public Node
++{
++public:
++    AuxSendCrossoverOutputNode (std::unique_ptr<Node> main, std::unique_ptr<Node> aux)
++        : input (std::move (main)), send (std::move (aux))
++    {
++        setOptimisations ({ graph::ClearBuffers::no, graph::AllocateAudioBuffer::no });
++    }
++
++    NodeProperties getNodeProperties() override
++    {
++        auto props = input->getNodeProperties();
++        hash_combine (props.nodeID, send->getNodeProperties().nodeID);
++        return props;
++    }
++
++    std::vector<Node*> getDirectInputNodes() override { return { input.get(), send.get() }; }
++    bool isReadyToProcess() override { return input->hasProcessed() && send->hasProcessed(); }
++
++    void process (ProcessContext& pc) override
++    {
++        auto source = input->getProcessedOutput();
++        setAudioOutput (input.get(), source.audio);
++        if (input->numOutputNodes == 1)
++            pc.buffers.midi.swapWith (source.midi);
++        else
++            pc.buffers.midi.copyFrom (source.midi);
++    }
++
++private:
++    std::unique_ptr<Node> input, send;
++};
++
+ std::unique_ptr<tracktion::graph::Node> createPluginNodeForList (PluginList& list, const TrackMuteState* trackMuteState, std::unique_ptr<Node> node,
+                                                                  tracktion::graph::PlayHeadState& playHeadState, const CreateNodeParams& params)
+ {
++    Plugin* sendCrossover = nullptr;
++    for (auto p : list)
++        if (p->getAuxSendCrossover() != nullptr && (params.forRendering || ! p->isFrozen()))
++        {
++            sendCrossover = p;
++            break;
++        }
++
+     for (auto p : list)
+     {
+         if (! params.forRendering && p->isFrozen())
+@@ -1457,12 +1657,27 @@ std::unique_ptr<tracktion::graph::Node> createPluginNodeForList (PluginList& lis
+         }
+         else if (auto sendPlugin = dynamic_cast<AuxSendPlugin*> (p))
+         {
+-            if (sendPlugin->isEnabled())
+-                node = makeNode<AuxSendNode> (std::move (node), sendPlugin->busNumber,
++            if (! sendPlugin->isEnabled())
++                continue;
++
++            const int bus = sendPlugin->getBusNumber();
++            const auto makeSend = [&] (std::unique_ptr<Node> source)
++            {
++                return makeNode<AuxSendNode> (std::move (source), bus,
+                                               SampleRateAndBlockSize { params.sampleRate, params.blockSize },
+-                                              *sendPlugin,
+-                                              playHeadState, trackMuteState,
++                                              *sendPlugin, playHeadState, trackMuteState,
+                                               list.getEdit().engine.getEngineBehaviour().shouldProcessAuxSendWhenTrackIsMuted (*sendPlugin));
++            };
++
++            if (sendCrossover != nullptr && (bus == 0 || bus == 1))
++            {
++                auto filtered = makeNode<AuxSendCrossoverNode> (*node, *sendCrossover, bus);
++                node = makeNode<AuxSendCrossoverOutputNode> (std::move (node), makeSend (std::move (filtered)));
++            }
++            else
++            {
++                node = makeSend (std::move (node));
++            }
+         }
+         else if (auto returnPlugin = dynamic_cast<AuxReturnPlugin*> (p))
+         {
+@@ -1989,6 +2204,65 @@ std::unique_ptr<tracktion::graph::Node> createMasterFadeInOutNode (Edit& edit,
+ }
+
  //==============================================================================
 +namespace
 +{
@@ -486,10 +788,10 @@ index e46f6c79169..782179ce31f 100644
  std::unique_ptr<tracktion::graph::Node> createNodeForEdit (EditPlaybackContext& epc, std::atomic<double>& audibleTimeToUpdate, const CreateNodeParams& params)
  {
      Edit& edit = epc.edit;
-@@ -2174,6 +2302,8 @@ std::unique_ptr<tracktion::graph::Node> createNodeForEdit (EditPlaybackContext&
+@@ -2174,6 +2448,8 @@ std::unique_ptr<tracktion::graph::Node> createNodeForEdit (EditPlaybackContext&
                                                                           ChannelMap::conversion (incomingChannels, deviceChannels));
          }
- 
+
 +        node = makeNode<PlaybackCountInNode> (std::move (node), edit.getTransport(), playHeadState.playHead, params.sampleRate);
 +
          if (edit.isClickTrackDevice (*device))
@@ -502,7 +804,7 @@ index 50116158958..4dac922ce6b 100644
 @@ -1361,6 +1361,18 @@ void DeviceManager::audioDeviceIOCallbackWithContext (const float* const* inputC
      }
  }
- 
+
 +void DeviceManager::addAudioInputObserver (AudioInputObserver* observer)
 +{
 +    const juce::ScopedLock lock (deviceManager.getAudioCallbackLock());
@@ -520,11 +822,11 @@ index 50116158958..4dac922ce6b 100644
                                                     int numSamples)
 @@ -1372,6 +1384,8 @@ void DeviceManager::audioDeviceIOCallbackInternal (const float* const* inputChan
              performanceMeasurement.getStatisticsAndReset();
- 
+
          const ScopedPerformanceMeasurement spm (performanceMeasurement);
 +        for (auto* observer : audioInputObservers)
 +            observer->onAudioInput (inputChannelData, numInputChannels, numSamples, currentSampleRate);
- 
+
          if (currentCpuUsage > cpuLimitBeforeMuting)
          {
 diff --git a/modules/tracktion_engine/playback/tracktion_DeviceManager.h b/modules/tracktion_engine/playback/tracktion_DeviceManager.h
@@ -547,10 +849,10 @@ index 67376c29568..8ddc3c66b1b 100644
 +    void removeAudioInputObserver (AudioInputObserver*);
 +
      void setGlobalOutputAudioProcessor (std::unique_ptr<juce::AudioProcessor>);
- 
+
      /** Returns a previously set globalOutputAudioProcessor. */
 @@ -292,6 +303,7 @@ private:
- 
+
      std::shared_mutex contextLock;
      juce::Array<EditPlaybackContext*> activeContexts;
 +    juce::Array<AudioInputObserver*> audioInputObservers;
@@ -567,7 +869,7 @@ index a75ca7872fb..20db98b8429 100644
      nodePlaybackContext->updateReferenceSampleRange (numSamples);
 +    if (std::isfinite (transport.getPlaybackCountInEndSeconds()))
 +        transport.updatePlaybackCountIn (getUnloopedPosition());
- 
+
      // Sync this playback context with a master context
      if (nodeContextToSyncTo && nodePlaybackContext->playHead.isPlaying() && nodeContextToSyncTo->getNodePlayHead() != nullptr)
 diff --git a/modules/tracktion_engine/playback/tracktion_TransportControl.cpp b/modules/tracktion_engine/playback/tracktion_TransportControl.cpp
@@ -576,7 +878,7 @@ index 879e3a6cb7c..f30b1f218f2 100644
 +++ b/modules/tracktion_engine/playback/tracktion_TransportControl.cpp
 @@ -876,11 +876,20 @@ void TransportControl::forceOrphanFreezeAndProxyFilesPurge()
  }
- 
+
  //==============================================================================
 -void TransportControl::play (bool justSendMMCIfEnabled)
 +void TransportControl::play (bool justSendMMCIfEnabled, int countInBeats)
@@ -584,7 +886,7 @@ index 879e3a6cb7c..f30b1f218f2 100644
 +    juce::ScopedValueSetter<int> countIn (nextPlaybackCountInBeats, countInBeats);
      transportState->play (justSendMMCIfEnabled);
  }
- 
+
 +void TransportControl::updatePlaybackCountIn (TimePosition unloopedPosition) noexcept
 +{
 +    auto end = playbackCountInEnd.load();
@@ -597,9 +899,9 @@ index 879e3a6cb7c..f30b1f218f2 100644
  {
      setPosition (startPosition);
 @@ -1419,21 +1428,46 @@ void TransportControl::performPlay()
- 
+
          ensureContextAllocated();
- 
+
 +        edit.setClickTrackRange ({});
 +        playbackCountInEnd = -std::numeric_limits<double>::infinity();
 +
@@ -650,16 +952,16 @@ index 879e3a6cb7c..f30b1f218f2 100644
 -        edit.setClickTrackRange ({});
      }
  }
- 
+
 @@ -1657,6 +1691,8 @@ void TransportControl::performStop()
      CRASH_TRACER
- 
+
      const juce::ScopedValueSetter<bool> svs (isStopInProgress, true);
 +    playbackCountInEnd = -std::numeric_limits<double>::infinity();
 +    edit.setClickTrackRange ({});
      screenSaverDefeater.reset();
      sectionPlayer.reset();
- 
+
 diff --git a/modules/tracktion_engine/playback/tracktion_TransportControl.h b/modules/tracktion_engine/playback/tracktion_TransportControl.h
 index 40ebde636f5..84835a5065f 100644
 --- a/modules/tracktion_engine/playback/tracktion_TransportControl.h
@@ -673,7 +975,7 @@ index 40ebde636f5..84835a5065f 100644
 +
 +    void updatePlaybackCountIn (TimePosition unloopedPosition) noexcept;
 +    double getPlaybackCountInEndSeconds() const noexcept { return playbackCountInEnd.load(); }
- 
+
      /** Sets the position to the startPosition and begins playback from there. */
      void playFromStart (bool justSendMMCIfEnabled);
 @@ -406,6 +409,8 @@ public:
@@ -690,7 +992,7 @@ index 9b10781ba3c..9a7eae3b943 100644
 --- a/modules/tracktion_engine/plugins/external/tracktion_ExternalPlugin.cpp
 +++ b/modules/tracktion_engine/plugins/external/tracktion_ExternalPlugin.cpp
 @@ -1904,6 +1904,7 @@ void ExternalPlugin::startPluginInstanceCreation (const juce::PluginDescription&
- 
+
  void ExternalPlugin::completePluginInstanceCreation (std::unique_ptr<juce::AudioPluginInstance> newInstance)
  {
 +    isAsyncInitialising = false;
@@ -702,21 +1004,40 @@ index 9b10781ba3c..9a7eae3b943 100644
      loadedInstance = LoadedInstance::create (*this, std::move (newInstance));
      hasLoadedInstance = true;
 -    isAsyncInitialising = false;
- 
+
      auto pi = getAudioPluginInstance();
- 
+
+diff --git a/modules/tracktion_engine/plugins/tracktion_Plugin.h b/modules/tracktion_engine/plugins/tracktion_Plugin.h
+index 3712e3e6e85..c659048b232 100644
+--- a/modules/tracktion_engine/plugins/tracktion_Plugin.h
++++ b/modules/tracktion_engine/plugins/tracktion_Plugin.h
+@@ -346,6 +346,14 @@ public:
+     */
+     virtual BusLayout getBusses() const = 0;
+
++    /** Optionally routes an output bus directly to an aux return. The main bus
++        stays in the plugin chain. A disabled route still reserves its channels. */
++    struct AuxOutputRoute { int busNumber; bool enabled = true; };
++    virtual std::optional<AuxOutputRoute> getAuxOutputRoute (int) const { return {}; }
++
++    /** Crossover frequency for the owning channel's first two aux sends. */
++    virtual AutomatableParameter* getAuxSendCrossover() const { return nullptr; }
++
+     /** Returns true if this plugin should be fed audio from upstream in the chain.
+         The default derives from the bus layout: a non-synth that declares at least
+         one audio input bus takes audio. Synths that also accept audio input (e.g.
 diff --git a/modules/tracktion_engine/plugins/tracktion_PluginWindowState.cpp b/modules/tracktion_engine/plugins/tracktion_PluginWindowState.cpp
 index fc693be88a2..4897f0470a1 100644
 --- a/modules/tracktion_engine/plugins/tracktion_PluginWindowState.cpp
 +++ b/modules/tracktion_engine/plugins/tracktion_PluginWindowState.cpp
 @@ -18,7 +18,7 @@ static bool isDialogOpen()
- 
+
      for (int i = juce::TopLevelWindow::getNumTopLevelWindows(); --i >= 0;)
          if (auto w = juce::TopLevelWindow::getTopLevelWindow (i))
 -            if (dynamic_cast<juce::AlertWindow*> (w))
 +            if (w->isShowing() && dynamic_cast<juce::AlertWindow*> (w))
                  return true;
- 
+
      return false;
 @@ -53,8 +53,16 @@ void PluginWindowState::showWindowExplicitly()
  {
@@ -734,12 +1055,12 @@ index fc693be88a2..4897f0470a1 100644
 +        showWindow (true);
 +    }
  }
- 
+
  void PluginWindowState::showWindowIfTemporarilyHidden()
 @@ -67,17 +75,15 @@ void PluginWindowState::closeWindowExplicitly()
  {
      TRACKTION_ASSERT_MESSAGE_THREAD
- 
+
 -    if (pluginWindow && pluginWindow->isVisible())
 -    {
 -        wasExplicitlyClosed = true;
@@ -751,7 +1072,7 @@ index fc693be88a2..4897f0470a1 100644
 +    deleteWindow();
 +    stopTimer();
  }
- 
+
  void PluginWindowState::hideWindowTemporarily()
  {
 -    if (isWindowShowing())
@@ -760,21 +1081,21 @@ index fc693be88a2..4897f0470a1 100644
          closeWindowExplicitly();
          temporarilyHidden = true;
 @@ -101,28 +107,19 @@ void PluginWindowState::recreateWindowIfShowing()
- 
+
  void PluginWindowState::hideWindowForShutdown()
  {
 +    explicitOpenPending = false;
      deleteWindow();
      stopTimer();
  }
- 
+
 -void PluginWindowState::showWindow()
 +void PluginWindowState::showWindow (bool takeFocus)
  {
 -    if (isDialogOpen())
 +    if (isDialogOpen() || openingWindow)
          return;
- 
+
      if (! pluginWindow)
      {
 -        // Ensure at least 40px of the window is on screen
@@ -790,17 +1111,17 @@ index fc693be88a2..4897f0470a1 100644
 -
 +        const juce::ScopedValueSetter<bool> opening (openingWindow, true);
          auto oldFocus = makeWeakRef (juce::Component::getCurrentlyFocusedComponent());
- 
+
          if (oldFocus == nullptr)
 @@ -135,7 +132,7 @@ void PluginWindowState::showWindow()
- 
+
          pluginWindow = engine.getUIBehaviour().createPluginWindow (*this);
- 
+
 -        if (oldFocus != nullptr)
 +        if (! takeFocus && oldFocus != nullptr)
              oldFocus->grabKeyboardFocus();
      }
- 
+
 @@ -143,7 +140,7 @@ void PluginWindowState::showWindow()
      {
          windowOpenTime = juce::Time::getCurrentTime();
@@ -809,11 +1130,11 @@ index fc693be88a2..4897f0470a1 100644
 +        pluginWindow->toFront (takeFocus);
      }
  }
- 
+
 @@ -227,6 +224,12 @@ void PluginWindowState::timerCallback()
  {
      stopTimer();
- 
+
 +    if (explicitOpenPending)
 +    {
 +        showWindowExplicitly();
@@ -826,7 +1147,7 @@ index fc693be88a2..4897f0470a1 100644
 @@ -248,8 +251,10 @@ juce::Point<int> PluginWindowState::choosePositionForPluginWindow()
              if (p->isFocused())
                  return p->getBounds().getPosition() + juce::Point<int> (80, 80);
- 
+
 -    return juce::Desktop::getInstance().getDisplays()
 -            .getPrimaryDisplay()->userBounds.getRelativePoint (0.2f, 0.2f).roundToInt();
 +    if (auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
@@ -834,7 +1155,7 @@ index fc693be88a2..4897f0470a1 100644
 +
 +    return {};
  }
- 
+
  } // namespace tracktion::inline engine
 diff --git a/modules/tracktion_engine/plugins/tracktion_PluginWindowState.h b/modules/tracktion_engine/plugins/tracktion_PluginWindowState.h
 index 1fa9b3e318f..431613f5582 100644
@@ -843,27 +1164,11 @@ index 1fa9b3e318f..431613f5582 100644
 @@ -63,7 +63,9 @@ struct PluginWindowState  : private juce::Timer
  private:
      void timerCallback() override;
- 
+
 -    void showWindow();
 +    void showWindow(bool takeFocus = false);
 +    bool explicitOpenPending = false;
 +    bool openingWindow = false;
      void deleteWindow();
- 
-     JUCE_DECLARE_WEAK_REFERENCEABLE (PluginWindowState)
-diff --git a/modules/tracktion_engine/plugins/tracktion_Plugin.h b/modules/tracktion_engine/plugins/tracktion_Plugin.h
-index 3712e3e6e85..11253984817 100644
---- a/modules/tracktion_engine/plugins/tracktion_Plugin.h
-+++ b/modules/tracktion_engine/plugins/tracktion_Plugin.h
-@@ -346,6 +346,11 @@ public:
-     */
-     virtual BusLayout getBusses() const = 0;
 
-+    /** Optionally routes an output bus directly to an aux return. The main bus
-+        stays in the plugin chain. A disabled route still reserves its channels. */
-+    struct AuxOutputRoute { int busNumber; bool enabled = true; };
-+    virtual std::optional<AuxOutputRoute> getAuxOutputRoute (int) const { return {}; }
-+
-     /** Returns true if this plugin should be fed audio from upstream in the chain.
-         The default derives from the bus layout: a non-synth that declares at least
-         one audio input bus takes audio. Synths that also accept audio input (e.g.
+     JUCE_DECLARE_WEAK_REFERENCEABLE (PluginWindowState)

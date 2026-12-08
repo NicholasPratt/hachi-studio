@@ -1777,6 +1777,20 @@ te::Plugin* AudioEngine::addEffect(int track, const juce::String& effectType, ju
         error = "Hachi Studio doesn't have an effect called " + effectType.quoted() + ".";
         return nullptr;
     }
+    if (effectType == BusCrossover::xmlTypeName)
+    {
+        if (!juce::isPositiveAndBelow(track, kNumTracks))
+        {
+            error = "Bus Crossover works on channel strips with Bus 1 and Bus 2 sends.";
+            return nullptr;
+        }
+        for (auto* insert : getInserts(track))
+            if (insert->getPluginType() == effectType)
+            {
+                error = "This channel already has a Bus Crossover.";
+                return nullptr;
+            }
+    }
     const bool midiEffect = type->kind == EffectPlugin::Kind::MidiEffect;
     if (midiEffect && (!juce::isPositiveAndBelow(track, kNumTracks) || !tracks[(size_t) track].midi.load()))
     {

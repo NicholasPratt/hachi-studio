@@ -172,6 +172,7 @@ target_sources(HachiStudioTests PRIVATE
     Source/Audio/ChordPreview.cpp
     Source/Audio/TunerCapture.cpp
     Source/Audio/Mp3Encoder.cpp
+    Source/Audio/ExportAnalysis.cpp
     Source/Audio/MasterAnalysis.cpp
     Source/Audio/ChordDetect.cpp
     Source/Audio/PitchCorrect.cpp

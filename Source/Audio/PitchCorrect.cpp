@@ -37,8 +37,9 @@ struct PitchCorrectEffect::State
     // Detection: the voice summed to mono, low-passed, and kept at about 12 kHz.
     int decimation = 4, decimateCount = 0;
     float lowPass = 0, lowPassCoeff = 0.5f, decimateSum = 0;
-    std::array<float, kWindow> window {};
-    int windowFill = 0, sinceReading = 0;
+    std::array<float, 2 * kWindow> window {};
+    int windowFill = 0, sinceReading = 0, windowWrite = 0;
+    double drift = 0.0;
 
     int target = -1;            // the note it's correcting to, or -1 between notes
     double correction = 0;      // semitones applied now
@@ -195,7 +196,8 @@ void PitchCorrectEffect::reset()
     s.fadeLeft = 0;
     s.period = 0;
     s.lowPass = s.decimateSum = 0;
-    s.decimateCount = s.windowFill = s.sinceReading = 0;
+    s.decimateCount = s.windowFill = s.sinceReading = s.windowWrite = 0;
+    s.drift = 0.0;
     s.window.fill(0.0f);
     s.target = -1;
     s.correction = s.desired = 0;
@@ -241,17 +243,18 @@ void PitchCorrectEffect::applyToBuffer(const te::PluginRenderContext& fc)
             const float sample = s.decimateSum / (float) s.decimation;
             s.decimateCount = 0;
             s.decimateSum = 0;
-            std::memmove(s.window.data(), s.window.data() + 1, sizeof(float) * (kWindow - 1));
-            s.window[kWindow - 1] = sample;
+            s.window[s.windowWrite] = s.window[s.windowWrite + kWindow] = sample;
+            s.windowWrite = (s.windowWrite + 1) % kWindow;
             s.windowFill = juce::jmin(kWindow, s.windowFill + 1);
             if (++s.sinceReading >= kHop && s.windowFill == kWindow)
             {
                 s.sinceReading = 0;
                 float meanSquare = 0;
-                for (float v : s.window)
-                    meanSquare += v * v;
+                const float* window = s.window.data() + s.windowWrite;
+                for (int j = 0; j < kWindow; ++j)
+                    meanSquare += window[j] * window[j];
                 meanSquare /= (float) kWindow;
-                const double hz = meanSquare > kSilentMeanSquare ? detectPitch(s.window.data(), kWindow, detectRate, kMinHz, kMaxHz) : 0.0;
+                const double hz = meanSquare > kSilentMeanSquare ? detectPitch(window, kWindow, detectRate, kMinHz, kMaxHz) : 0.0;
                 if (hz > 0)
                 {
                     const double midi = 69.0 + 12.0 * std::log2(hz / 440.0);
@@ -267,16 +270,16 @@ void PitchCorrectEffect::applyToBuffer(const te::PluginRenderContext& fc)
                     s.correction += release * (0.0 - s.correction);
                     s.period = 0;
                 }
+                s.drift = 1.0 - std::exp2(s.correction / 12.0);
             }
         }
 
         // Shift.
         s.line[0][(size_t) s.writePos] = inL;
         s.line[1][(size_t) s.writePos] = inR;
-        const double drift = 1.0 - std::exp2(s.correction / 12.0);   // faster reading is higher
-        s.delay += drift;
+        s.delay += s.drift;
         if (s.fadeLeft > 0)
-            s.oldDelay += drift;
+            s.oldDelay += s.drift;
         else if (s.delay < s.centre - s.range || s.delay > s.centre + s.range)
         {
             // Jump back towards the centre by whole periods (or 10 ms of something unpitched).

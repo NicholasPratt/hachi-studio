@@ -248,7 +248,7 @@ struct OscillatorsWT {
   // freq / baseSampleRate (oscillator runs at 1× base rate) — the
   // Voice then upsamples the oscillator output to 4× before the VCF.
   void PrepareBlock(float cps, float pulseWidth,
-                    bool sawOn, bool pulseOn, bool subOn, float subLevel)
+                    float sawLevel, float pulseLevel, bool subOn, float subLevel)
   {
     mCpsCached = cps;
 
@@ -266,8 +266,8 @@ struct OscillatorsWT {
 
     // Gain-ramp targets. The per-sample ramp itself stays in
     // ProcessSample because it's state, but the target is constant.
-    mSawTarget   = sawOn   ? 1.f : 0.f;
-    mPulseTarget = pulseOn ? 1.f : 0.f;
+    mSawTarget   = sawLevel;
+    mPulseTarget = pulseLevel;
     mSubTarget   = subOn   ? 1.f : 0.f;
     mSubLevel    = subLevel;
   }
@@ -354,10 +354,10 @@ struct OscillatorsWT {
   // Backward-compatible wrapper: one-shot Process with all args, no
   // split. Useful for priming and for any caller that doesn't want
   // to use the PrepareBlock / ProcessSample split.
-  float Process(float cps, float pulseWidth, bool sawOn, bool pulseOn, bool subOn, float subLevel,
+  float Process(float cps, float pulseWidth, float sawLevel, float pulseLevel, bool subOn, float subLevel,
                 float noiseAmp, bool& sync) {
     (void)noiseAmp;
-    PrepareBlock(cps, pulseWidth, sawOn, pulseOn, subOn, subLevel);
+    PrepareBlock(cps, pulseWidth, sawLevel, pulseLevel, subOn, subLevel);
     return ProcessSample(sync);
   }
 };

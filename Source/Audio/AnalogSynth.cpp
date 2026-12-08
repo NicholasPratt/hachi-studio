@@ -9,6 +9,7 @@ JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wshadow", "-Wshadow-field-in-constructor",
                                     "-Wshadow-uncaptured-local", "-Wshadow-field", "-Wcomma", "-Wunused-but-set-variable",
                                     "-Wimplicit-fallthrough", "-Wmissing-prototypes", "-Wundef", "-Wnon-virtual-dtor")
 #include "../../ThirdParty/kr106/KR106_DSP.h"
+#include "../../ThirdParty/kr106/KR106ParamValue.h"
 JUCE_END_IGNORE_WARNINGS_GCC_LIKE
 
 namespace
@@ -54,39 +55,49 @@ const char* AnalogSynth::xmlTypeName = "hachiAnalogSynth";
 
 AnalogSynth::AnalogSynth(te::PluginCreationInfo info) : EffectPlugin(info)
 {
-    saw       = addToggle("saw", "Saw", true, "Oscillator");
-    pulse     = addToggle("pulse", "Pulse", false, "Oscillator");
-    pwm       = addKnob("pwm", "PWM", { 0.0f, 1.0f, 0.01f }, 0.4f, percentText, "Oscillator");
-    pwmSource = addChoice("pwmSource", "PWM Source", { "LFO", "Manual", "Envelope" }, 0, "Oscillator");
-    sub       = addKnob("sub", "Sub", { 0.0f, 1.0f, 0.01f }, 0.4f, percentText, "Oscillator");
-    noise     = addKnob("noise", "Noise", { 0.0f, 1.0f, 0.01f }, 0.0f, percentText, "Oscillator");
-    range     = addChoice("range", "Range", { "16'", "8'", "4'" }, 1, "Oscillator");
+    saw       = addKnob("saw", "Saw", { 0.f, 1.f, 0.01f }, 1.f, percentText, "Wave Mixer");
+    pulse     = addKnob("pulse", "Pulse", { 0.f, 1.f, 0.01f }, 0.f, percentText, "Wave Mixer");
+    pwm       = addKnob("pwm", "PW", { 0.0f, 1.0f, 0.01f }, 0.4f, percentText, "Wave Mixer");
+    pwmSource = addChoice("pwmSource", "PWM Source", { "LFO", "Manual", "Envelope" }, 0, "Voice");
+    sub       = addKnob("sub", "Sub", { 0.0f, 1.0f, 0.01f }, 0.4f, percentText, "Wave Mixer");
+    noise     = addKnob("noise", "Noise", { 0.0f, 1.0f, 0.01f }, 0.0f, percentText, "Wave Mixer");
+    range     = addChoice("range", "Range", { "16'", "8'", "4'" }, 1, "Voice");
 
     hpf       = addChoice("hpf", "HPF", { "Bass Boost", "Flat", "236 Hz", "754 Hz" }, 1, "Filter");
     cutoff    = addKnob("cutoff", "Cutoff", { 0.0f, 1.0f, 0.005f }, 0.55f, percentText, "Filter");
     resonance = addKnob("resonance", "Resonance", { 0.0f, 1.0f, 0.01f }, 0.2f, percentText, "Filter");
-    envAmount = addKnob("envAmount", "Env", { 0.0f, 1.0f, 0.01f }, 0.35f, percentText, "Filter");
-    envInvert = addToggle("envInvert", "Invert Env", false, "Filter");
-    lfoAmount = addKnob("lfoAmount", "LFO", { 0.0f, 1.0f, 0.01f }, 0.0f, percentText, "Filter");
-    keyFollow = addKnob("keyFollow", "Key", { 0.0f, 1.0f, 0.01f }, 0.5f, percentText, "Filter");
+    envAmount = addKnob("envAmount", "Env", { 0.0f, 1.0f, 0.01f }, 0.35f, percentText, "Modulation");
+    envInvert = addToggle("envInvert", "Invert Env", false, "Modulation");
+    lfoAmount = addKnob("lfoAmount", "LFO", { 0.0f, 1.0f, 0.01f }, 0.0f, percentText, "Modulation");
+    keyFollow = addKnob("keyFollow", "Key", { 0.0f, 1.0f, 0.01f }, 0.5f, percentText, "Modulation");
 
     attack    = addKnob("attack", "Attack", { 0.0f, 1.0f, 0.01f }, 0.05f, percentText, "Envelope");
     decay     = addKnob("decay", "Decay", { 0.0f, 1.0f, 0.01f }, 0.4f, percentText, "Envelope");
     sustain   = addKnob("sustain", "Sustain", { 0.0f, 1.0f, 0.01f }, 0.6f, percentText, "Envelope");
     release   = addKnob("release", "Release", { 0.0f, 1.0f, 0.01f }, 0.3f, percentText, "Envelope");
-    vcaMode   = addChoice("vcaMode", "VCA", { "Envelope", "Gate" }, 0, "Envelope");
-    envModel  = addChoice("envModel", "Env Type", { "Analog", "Digital" }, 1, "Envelope");
+    vcaMode   = addChoice("vcaMode", "VCA", { "Envelope", "Gate" }, 0, "Voice");
+    envModel  = addChoice("envModel", "Env Type", { "Analog", "Digital" }, 1, "Voice");
 
     lfoRate   = addKnob("lfoRate", "Rate", { 0.0f, 1.0f, 0.01f }, 0.4f, percentText, "LFO");
     lfoDelay  = addKnob("lfoDelay", "Delay", { 0.0f, 1.0f, 0.01f }, 0.0f, percentText, "LFO");
     lfoPitch  = addKnob("lfoPitch", "Vibrato", { 0.0f, 1.0f, 0.01f }, 0.0f, percentText, "LFO");
+    lfoShape = addKnob("lfoShape", "Shape", { -1.f, 1.f, 0.01f }, 0.f,
+        [](float value)
+        {
+            if (value < -0.995f) return juce::String("Ramp down");
+            if (value > 0.995f) return juce::String("Ramp up");
+            if (std::abs(value) < 0.005f) return juce::String("Square");
+            return juce::String(juce::roundToInt(100.f * std::abs(value))) + (value < 0.f ? "% down" : "% up");
+        }, "LFO");
+    lfoWave = addChoice("lfoWave", "Waveform", { "Triangle", "Morph" }, 0, "LFO");
+
 
     voiceMode = addChoice("voiceMode", "Voices", voiceModeNames(), PolyI, "Voice");
     glide     = addKnob("glide", "Glide", { 0.0f, 1.0f, 0.01f }, 0.0f, percentText, "Voice");
-    chorus    = addChoice("chorus", "Chorus", { "Off", "I", "II", "I+II" }, 1, "Voice");
-    analog    = addKnob("analog", "Hiss & Hum", { 0.0f, 1.0f, 0.01f }, 0.0f, percentText, "Voice");
+    chorus    = addChoice("chorus", "Chorus", { "Off", "I", "II", "I+II" }, 1, "Chorus & Output");
+    analog    = addKnob("analog", "Hiss & Hum", { 0.0f, 1.0f, 0.01f }, 0.0f, percentText, "Chorus & Output");
     volume    = addKnob("volume", "Volume", { -36.0f, 6.0f, 0.1f }, -6.0f,
-                        [](float v) { return juce::String(v, 1) + " dB"; }, "Voice");
+                        [](float v) { return juce::String(v, 1) + " dB"; }, "Chorus & Output");
 
     dsp = std::make_unique<Dsp>();
 }
@@ -96,7 +107,7 @@ AnalogSynth::~AnalogSynth() { notifyListenersOfDeletion(); }
 bool AnalogSynth::isControlActive(const te::AutomatableParameter& p) const
 {
     if (&p == pwm || &p == pwmSource)
-        return isOn(*pulse);
+        return pulse->getCurrentValue() >= 0.05f;
     if (&p == glide)
         return choiceOf(*voiceMode) == Mono;
     if (&p == attack || &p == decay || &p == sustain || &p == release)
@@ -125,8 +136,8 @@ void AnalogSynth::applySettings(bool force)
     auto set = [&](int id, double v) { d.set(id, v, force); };
     // The envelope type first: it picks which hardware's curves the other values go through.
     set(kAdsrMode, choiceOf(*envModel));
-    set(kDcoSaw, isOn(*saw) ? 1.0 : 0.0);
-    set(kDcoPulse, isOn(*pulse) ? 1.0 : 0.0);
+    set(kDcoSaw, saw->getCurrentValue());
+    set(kDcoPulse, pulse->getCurrentValue());
     set(kDcoPwm, pwm->getCurrentValue());
     set(kPwmMode, choiceOf(*pwmSource));
     set(kDcoSub, sub->getCurrentValue());
@@ -152,6 +163,8 @@ void AnalogSynth::applySettings(bool force)
     set(kLfoRate, lfoRate->getCurrentValue());
     set(kLfoDelay, lfoDelay->getCurrentValue());
     set(kDcoLfo, lfoPitch->getCurrentValue());
+    d.synth.mLFO.mMorphEnabled = choiceOf(*lfoWave) == 1;
+    d.synth.mLFO.mShape = lfoShape->getCurrentValue();
     set(kLfoMode, 0.0);   // auto: the LFO runs on its own
 
     set(kPortaMode, choiceOf(*voiceMode));
@@ -231,7 +244,7 @@ void AnalogSynth::applyToBuffer(const te::PluginRenderContext& fc)
         until = juce::jmin(until, done + maxBlock);
         float* o[2] = { out[0] + done, (stereo ? out[1] : out[0]) + done };
         if (stereo)
-            d.synth.ProcessBlock(nullptr, o, 2, until - done);
+            d.synth.ProcessBlock(nullptr, o, 2, until - done, false);
         else
         {
             // Mono track: render stereo into the channel and a scratch buffer, then sum.
@@ -240,7 +253,7 @@ void AnalogSynth::applyToBuffer(const te::PluginRenderContext& fc)
             {
                 const int n = juce::jmin(512, until - s);
                 float* pair[2] = { out[0] + s, right };
-                d.synth.ProcessBlock(nullptr, pair, 2, n);
+                d.synth.ProcessBlock(nullptr, pair, 2, n, false);
                 for (int i = 0; i < n; ++i)
                     pair[0][i] = 0.5f * (pair[0][i] + right[i]);
             }
@@ -249,4 +262,33 @@ void AnalogSynth::applyToBuffer(const te::PluginRenderContext& fc)
             juce::FloatVectorOperations::multiply(o[ch], gain, until - done);
         done = until;
     }
+    if (!fc.isRendering && scope.active.load(std::memory_order_relaxed))
+    {
+        scope.push(out[0], out[0], fc.bufferNumSamples);
+        displayRate.store((float) sampleRate, std::memory_order_relaxed);
+        float liveCutoff = 0.0f, liveEnvelope = 0.0f;
+        for (int i = 0; i < d.synth.mActiveVoices; ++i)
+            if (const auto& voice = *d.synth.GetVoice(i); !voice.IsSilent())
+            {
+                liveCutoff = voice.mVcfSlew * (float) (sampleRate * 0.5);
+                liveEnvelope = voice.mADSR.mEnv;
+                break;
+            }
+        displayCutoff.store(liveCutoff, std::memory_order_relaxed);
+        displayEnvelope.store(liveEnvelope, std::memory_order_relaxed);
+        displayLfo.store(d.synth.mLFO.mLastTri, std::memory_order_relaxed);
+    }
+}
+
+float AnalogSynth::cutoffHz(float position) const
+{
+    return kr106::ParamValue::vcfFreqHz(position, choiceOf(*envModel) == 0);
+}
+
+std::array<float, 3> AnalogSynth::envelopeTimesMs() const
+{
+    const bool analogEnvelope = choiceOf(*envModel) == 0;
+    return { kr106::ParamValue::attackMs(attack->getCurrentValue(), analogEnvelope),
+             kr106::ParamValue::decRelMs(decay->getCurrentValue(), analogEnvelope),
+             kr106::ParamValue::decRelMs(release->getCurrentValue(), analogEnvelope) };
 }

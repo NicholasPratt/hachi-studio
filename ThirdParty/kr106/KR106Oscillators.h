@@ -138,7 +138,7 @@ struct Oscillators {
   // Process one sample.
   // cps: frequency in cycles per sample (freqHz / sampleRate)
   // pulseWidth: pulse width in [0.50, 0.95] (caller scales from knob/LFO)
-  // sawOn, pulseOn, subOn: waveform enable switches
+  // sawLevel and pulseLevel: waveform gains. subOn enables the sub oscillator
   // subLevel: sub oscillator mix gain (pre-tapered via AudioTaper)
   // noiseAmp: unused (noise is mixed at voice level from a shared source)
   // sync: set true on phase wraparound (for scope sync output)
@@ -154,7 +154,7 @@ struct Oscillators {
     return (std::exp(3.f * x) - 1.f) * kScale;
   }
 
-  float Process(float cps, float pulseWidth, bool sawOn, bool pulseOn, bool subOn, float subLevel,
+  float Process(float cps, float pulseWidth, float sawLevel, float pulseLevel, bool subOn, float subLevel,
                 float noiseAmp, bool &sync) {
 
     // --- Phase accumulator (shared by all oscillators) ---
@@ -173,8 +173,8 @@ struct Oscillators {
     // --- Gain ramps ---
     // Always update (cheap, keeps state consistent even for gated
     // waveforms so they resume smoothly when re-enabled).
-    mSawGain   += ((sawOn   ? 1.f : 0.f) - mSawGain)   * mSwitchRamp;
-    mPulseGain += ((pulseOn ? 1.f : 0.f) - mPulseGain) * mSwitchRamp;
+    mSawGain   += (sawLevel - mSawGain)   * mSwitchRamp;
+    mPulseGain += (pulseLevel - mPulseGain) * mSwitchRamp;
     mSubGain   += ((subOn   ? 1.f : 0.f) - mSubGain)   * mSwitchRamp;
 
     // --- Shared polyBLEP at the phase reset ---
@@ -202,14 +202,14 @@ struct Oscillators {
     // Active cost is significant: PW clamp, invert branch, comparator,
     // pw2 wrap, and a non-shared PolyBLEP call at the rising edge.
     // Skipping the whole block when the gain has decayed below kGainEps
-    // and pulseOn is false avoids all of that.
+    // and the pulse level is zero avoids all of that.
     //
     // Clamp effPW to [0.01, 0.99] so the variance editor's full PW range
     // (45-55% / 90-100%) is reachable on this path. Matches the wavetable
     // oscillator's clamp. At high notes with extreme PW the two BLEP
     // windows overlap, but the corrections sum additively and produce no
     // artifacts beyond what the bandlimited spectrum allows.
-    if (pulseOn || (mPulseGain > kGainEps)) {
+    if (pulseLevel > 0.f || (mPulseGain > kGainEps)) {
       float effPW = pulseWidth;
       if (mPulseInvert) effPW = 1.f - effPW; // J106: inverted duty cycle
       effPW = std::clamp(effPW, 0.01f, 0.99f);

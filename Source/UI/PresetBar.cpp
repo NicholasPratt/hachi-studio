@@ -58,7 +58,9 @@ void PresetBar::refresh()
     }
 
     // Reload the preset when it's another one, or its file was saved again.
-    const auto info = Presets::find(effect, current, factory);
+    std::optional<Presets::Info> info;
+    if (!factory || current != loadedName || !loadedFactory || !loadedTree.isValid())
+        info = Presets::find(effect, current, factory);
     const auto time = info && !info->factory ? info->file.getLastModificationTime() : juce::Time();
     if (current != loadedName || factory != loadedFactory || time != loadedTime || !loadedTree.isValid())
     {
@@ -82,8 +84,29 @@ void PresetBar::showMenu()
     menu.addSectionHeader("Factory");
     int i = 0;
     bool anyYours = false;
+    std::vector<std::pair<juce::String, juce::PopupMenu>> categories;
     for (; i < (int) presets.size() && presets[(size_t) i].factory; ++i)
-        menu.addItem(i + 1, presets[(size_t) i].name, true, current && *current == presets[(size_t) i]);
+    {
+        const auto& preset = presets[(size_t) i];
+        const auto category = preset.tree["category"].toString();
+        auto* destination = &menu;
+        if (category.isNotEmpty())
+        {
+            auto match = std::find_if(categories.begin(), categories.end(),
+                                      [&](const auto& entry) { return entry.first == category; });
+            if (match == categories.end())
+            {
+                categories.emplace_back(category, juce::PopupMenu());
+                match = std::prev(categories.end());
+            }
+            destination = &match->second;
+        }
+        destination->addItem(i + 1, preset.name, true, current && *current == preset);
+    }
+    std::sort(categories.begin(), categories.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [category, submenu] : categories)
+        menu.addSubMenu(category, submenu);
     menu.addSectionHeader("Yours");
     for (; i < (int) presets.size(); ++i)
     {

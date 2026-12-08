@@ -59,8 +59,8 @@ public:
   float mOctTranspose = 0.f; // octave shift in semitones (±12)
 
 
-  bool mSawOn       = true;
-  bool mPulseOn     = true;
+  float mSawLevel   = 1.f;
+  float mPulseLevel = 1.f;
   bool mSubOn       = false;
   int mPwmMode      = 0;       // -1=LFO, 0=MAN, 1=ENV
   int mVcfEnvInvert = 1;       // 1 or -1
@@ -1043,6 +1043,8 @@ public:
     mADSR.mEnvInt = 0;
     mADSR.mEnvNext = 0.f;
     mADSR.mEnvPrev = 0.f;
+    mFwEnvPending = mFwEnvNext = 0.f;
+    mVcaSlew = 0.f;
   }
 
   void SetSampleRateAndBlockSize(double sampleRate, int blockSize)
@@ -1138,10 +1140,9 @@ public:
     float targetPitch = static_cast<float>(pitch);
     float baseFreq    = 0.f;
     if (!mPortaEnabled)
-    {
       mGlidePitch = targetPitch;
-      baseFreq    = 440.f * powf(2.f, targetPitch + static_cast<float>(pitchBend));
-    }
+    if (mGlidePitch == targetPitch)
+      baseFreq = 440.f * powf(2.f, targetPitch + static_cast<float>(pitchBend));
 
     // LFO buffer from global modulation (index 0)
     T* lfoBuffer = (nInputs > 0 && inputs[0]) ? inputs[0] : nullptr;
@@ -1155,7 +1156,7 @@ public:
 
     for (int i = startIdx; i < startIdx + nFrames; i++)
     {
-      if (mPortaEnabled)
+      if (mPortaEnabled && mGlidePitch != targetPitch)
       {
         float diff = targetPitch - mGlidePitch;
         if (mPortaStep > 0.f && fabsf(diff) > mPortaStep)
@@ -1317,7 +1318,7 @@ public:
         for (int k = 0; k < mOversample; k++)
         {
           bool sync = false;
-          float s = mOscBLEP.Process(cpsOS, pw, mSawOn, mPulseOn, mSubOn, mDcoSub, 0.f, sync);
+          float s = mOscBLEP.Process(cpsOS, pw, mSawLevel, mPulseLevel, mSubOn, mDcoSub, 0.f, sync);
           s += noise;
           s = DcBlockPostOsc(s);
           mixSlot[k] += DcBlockPostVcf(mVCF.ProcessSample(s)) * vcaGain;
@@ -1329,7 +1330,7 @@ public:
       else
       {
         // --- Wavetable at 1× (base rate) + upsampling ---
-        mOsc.PrepareBlock(cps, pw, mSawOn, mPulseOn, mSubOn, mDcoSub);
+        mOsc.PrepareBlock(cps, pw, mSawLevel, mPulseLevel, mSubOn, mDcoSub);
         bool syncBase = false;
         float oscOut = mOsc.ProcessSample(syncBase);
         if (noiseAT > 0.f)

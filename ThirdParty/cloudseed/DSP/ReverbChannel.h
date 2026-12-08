@@ -28,6 +28,8 @@ THE SOFTWARE.
 #include "ModulatedDelay.h"
 #include "MultitapDelay.h"
 #include "RandomBuffer.h"
+#include "LcgRandom.h"
+#include <climits>
 #include "Lp1.h"
 #include "Hp1.h"
 #include "DelayLine.h"
@@ -61,6 +63,10 @@ namespace Cloudseed
 		Lp1 lowPass;
 
 		int delayLineSeed;
+        uint64_t cachedLineSeed = 0;
+        float cachedCrossSeed = -1.0f;
+        float delayLineSeeds[TotalLineCount * 3] {};
+        bool lineUpdatesDeferred = false, linesDirty = false;
 		int postDiffusionSeed;
 
 		// Used the the main process loop
@@ -115,6 +121,13 @@ namespace Cloudseed
 			for (int i = 0; i < Parameter::COUNT; i++)
 				SetParameter(i, paramsScaled[i]);
 		}
+
+        void DeferLineUpdates(bool defer)
+        {
+            lineUpdatesDeferred = defer;
+            if (!defer && linesDirty)
+                UpdateLines();
+        }
 
 		void SetParameter(int para, double scaledValue)
 		{
@@ -378,8 +391,15 @@ namespace Cloudseed
 			return 1.0 / std::sqrt(lineCount);
 		}
 
-		void UpdateLines()
-		{
+        void UpdateLines()
+        {
+            if (lineUpdatesDeferred)
+            {
+                linesDirty = true;
+                return;
+            }
+            linesDirty = false;
+
 			auto lineDelaySamples = (int)Ms2Samples(paramsScaled[Parameter::LateLineSize]);
 			auto lineDecayMillis = paramsScaled[Parameter::LateLineDecay] * 1000;
 			auto lineDecaySamples = Ms2Samples(lineDecayMillis);
@@ -390,7 +410,19 @@ namespace Cloudseed
 			auto lateDiffusionModAmount = Ms2Samples(paramsScaled[Parameter::LateDiffuseModAmount]);
 			auto lateDiffusionModRate = paramsScaled[Parameter::LateDiffuseModRate];
 
-			auto delayLineSeeds = RandomBuffer::Generate(delayLineSeed, TotalLineCount * 3, crossSeed);
+            const uint64_t seed = static_cast<uint64_t>(delayLineSeed);
+            if (cachedLineSeed != seed || cachedCrossSeed != crossSeed)
+            {
+                cachedLineSeed = seed;
+                cachedCrossSeed = crossSeed;
+                LcgRandom first(seed), second(~seed);
+                for (auto& value : delayLineSeeds)
+                {
+                    const float a = first.NextUInt() / static_cast<float>(UINT_MAX);
+                    const float b = second.NextUInt() / static_cast<float>(UINT_MAX);
+                    value = a * (1 - crossSeed) + b * crossSeed;
+                }
+            }
 
 			for (int i = 0; i < TotalLineCount; i++)
 			{

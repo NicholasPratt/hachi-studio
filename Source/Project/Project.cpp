@@ -1823,7 +1823,7 @@ juce::String Project::whyCannotExport(const ExportSettings& settings) const
     return {};
 }
 
-bool Project::exportMix(const juce::File& file, const ExportSettings& settings, juce::String& error)
+bool Project::exportMix(const juce::File& file, const ExportSettings& settings, juce::String& error, ExportMonitor* monitor)
 {
     error = whyCannotExport(settings);
     if (error.isNotEmpty())
@@ -1837,11 +1837,11 @@ bool Project::exportMix(const juce::File& file, const ExportSettings& settings, 
 
     engine.stop();
     engine.syncNow();
-    return renderExport(file, settings, std::nullopt, error);
+    return renderExport(file, settings, std::nullopt, error, monitor);
 }
 
 bool Project::exportStems(const juce::File& folder, const ExportSettings& settings, juce::String& error,
-                          juce::StringArray* skipped, juce::Array<juce::File>* written)
+                          juce::StringArray* skipped, juce::Array<juce::File>* written, ExportMonitor* monitor)
 {
     error = whyCannotExport(settings);
     if (error.isNotEmpty())
@@ -1883,7 +1883,7 @@ bool Project::exportStems(const juce::File& folder, const ExportSettings& settin
     {
         const auto name = juce::String(t + 1).paddedLeft('0', 2) + " " + engine.getTrack(t).name;
         const auto file = folder.getChildFile(juce::File::createLegalFileName(name) + "." + settings.extension());
-        if (!renderExport(file, settings, t, error))
+        if (!renderExport(file, settings, t, error, monitor))
             return false;
         if (written != nullptr)
             written->add(file);
@@ -1891,8 +1891,66 @@ bool Project::exportStems(const juce::File& folder, const ExportSettings& settin
     return true;
 }
 
-bool Project::renderExport(const juce::File& file, const ExportSettings& settings, std::optional<int> stem, juce::String& error)
+namespace
 {
+    te::TimeDuration renderTail(te::Edit& edit, const AudioEngine& engine, const Arrangement& arrangement,
+                                bool includeMaster, double minimum, const std::set<int>* sources = nullptr)
+    {
+        const auto inspect = [](te::PluginList& plugins)
+        {
+            double seconds = 0.0;
+            for (auto* plugin : plugins)
+                if (plugin->isEnabled())
+                {
+                    const double tail = plugin->getTailLength();
+                    seconds += std::isfinite(tail) ? juce::jlimit(0.0, 90.0, tail) : 30.0;
+                }
+            return seconds;
+        };
+
+        std::array<double, AudioEngine::kStereoBusCount> busTails {};
+        for (auto* track : te::getAllTracks(edit))
+            for (auto* plugin : track->pluginList)
+                if (auto* input = dynamic_cast<te::AuxReturnPlugin*>(plugin))
+                    if (const int bus = input->busNumber.get(); juce::isPositiveAndBelow(bus, (int) busTails.size()))
+                        busTails[(size_t) bus] = inspect(track->pluginList);
+
+        double longestTrack = 0.0;
+        for (int index = 0; index < kNumTracks; ++index)
+        {
+            auto* track = engine.getAudioTrack(index);
+            if (track == nullptr || arrangement.tracks[(size_t) index].empty()
+                || (sources != nullptr && !sources->contains(index)))
+                continue;
+
+            double clipTail = 0.0;
+            for (auto* clip : track->getClips())
+                if (auto* plugins = clip->getPluginList())
+                    clipTail = juce::jmax(clipTail, inspect(*plugins));
+
+            double routedTail = 0.0;
+            const bool drumOutputs = dynamic_cast<DrumSampler*>(engine.getInstrument(index)) != nullptr;
+            if (engine.hasTrackRoute(index, AudioEngine::Route::Bus1) || drumOutputs)
+                routedTail = busTails[0] + (engine.bus1FeedsBus2() ? busTails[1] : 0.0);
+            if (engine.hasTrackRoute(index, AudioEngine::Route::Bus2) || drumOutputs)
+                routedTail = juce::jmax(routedTail, busTails[1]);
+            longestTrack = juce::jmax(longestTrack, clipTail + inspect(track->pluginList) + routedTail);
+        }
+        const double master = includeMaster ? inspect(edit.getMasterPluginList()) : 0.0;
+        return te::TimeDuration::fromSeconds(juce::jlimit(minimum, 90.0, longestTrack + master));
+    }
+}
+
+bool Project::renderExport(const juce::File& file, const ExportSettings& settings, std::optional<int> stem,
+                           juce::String& error, ExportMonitor* monitor)
+{
+    const auto cancelled = [monitor] { return monitor != nullptr && monitor->preview.isCancelled(); };
+    if (cancelled())
+        return false;
+    ExportRenderPreview validation;
+    auto& preview = monitor != nullptr ? monitor->preview : validation;
+    preview.beginFile();
+
     const bool mp3 = settings.format == ExportSettings::Format::mp3;
     const auto end = arrangement.getEnd();
 
@@ -1905,7 +1963,7 @@ bool Project::renderExport(const juce::File& file, const ExportSettings& setting
     render.bitDepth = mp3 ? 24 : settings.wavBitDepth;
     render.sampleRateForAudio = mp3 ? 44100.0 : engine.getSampleRate();
     render.blockSizeForAudio = edit->engine.getDeviceManager().getBlockSize();
-    render.time = { te::TimePosition(), engine.toTime(end) + te::TimeDuration::fromSeconds(3.0) };
+    render.time = { te::TimePosition(), engine.toTime(end) + renderTail(*edit, engine, arrangement, !stem.has_value(), 3.0) };
     render.useMasterPlugins = !stem.has_value();
     render.canRenderInMono = !mp3 && !stem.has_value();   // stems all stereo, so they line up in any DAW
 
@@ -1921,25 +1979,53 @@ bool Project::renderExport(const juce::File& file, const ExportSettings& setting
         for (auto* track : allTracks)
             tracks.add(track);
         const te::Renderer::ScopedClipSlotDisabler slotDisabler(*edit, tracks);
-        if (te::Renderer::renderToFile(stem ? "Rendering " + what + "..." : juce::String("Rendering audio..."), render) == juce::File())
+        const te::Edit::ScopedRenderStatus renderStatus(*edit, true);
+        te::TransportControl::stopAllTransports(edit->engine, false, true);
+        auto task = te::render_utils::createRenderTask(render, "Rendering " + what + "...", nullptr,
+                                                       &preview);
+        if (task == nullptr)
         {
             error = "Couldn't render " + what + " to " + file.getFullPathName();
             return false;
         }
+        task->setCancellationCheck(cancelled);
+        const auto work = [&]
+        {
+            while (!cancelled() && task->runJob() == juce::ThreadPoolJob::jobNeedsRunningAgain)
+            {}
+            if (cancelled())
+                return;
+            if (task->errorMessage.isNotEmpty())
+                error = task->errorMessage;
+            else if (preview.hasInvalidAudio())
+                error = "The render produced invalid audio samples.";
+            else if (!render.destFile.existsAsFile())
+                error = "Couldn't render " + what + " to " + file.getFullPathName();
+            else if (mp3)
+            {
+                if (monitor != nullptr)
+                    monitor->preview.startEncoding();
+                if (!Mp3Encoder::encode(intermediate.getFile(), output.getFile(), settings.mp3BitrateKbps, cancelled)
+                    && !cancelled())
+                    error = "Couldn't encode " + what + " as MP3.";
+            }
+        };
+        if (monitor != nullptr && monitor->run)
+            monitor->run(file.getFileName(), monitor->preview, work);
+        else
+            background(task->getJobName(), work);
     }
 
-    bool encoded = true;
-    bool saved = false;
-    background(mp3 ? "Encoding MP3..." : "Saving WAV...", [&]
+    if (cancelled())
     {
-        if (mp3)
-            encoded = Mp3Encoder::encode(intermediate.getFile(), output.getFile(), settings.mp3BitrateKbps);
-        if (encoded && output.getFile().getSize() > 0)
-            saved = output.overwriteTargetFileWithTemporary();
-    });
-    if (!saved)
+        error.clear();
+        return false;
+    }
+    if (error.isNotEmpty())
+        return false;
+    if (output.getFile().getSize() <= 0 || !output.overwriteTargetFileWithTemporary())
     {
-        error = encoded ? "Couldn't save " + file.getFullPathName() : "Couldn't encode " + what + " as MP3.";
+        error = "Couldn't save " + file.getFullPathName();
         return false;
     }
     return true;
@@ -1988,8 +2074,7 @@ bool Project::bounce(const BounceSettings& settings, juce::String& error)
             end = juce::jmax(end, c.end());
         }
 
-    // 32-bit float, so a bounce that goes over 0 dB doesn't clip. The tail is a fixed length
-    // (a delay's repeats have silence between them) and the silence is trimmed from the clip.
+    // Preserve floating-point headroom and trim trailing silence after rendering the tail.
     constexpr double kTailSeconds = 10.0;
     const auto file = getAudioFolder().getNonexistentChildFile("Bounce", ".wav", false);
     juce::WavAudioFormat wavFormat;
@@ -1999,7 +2084,7 @@ bool Project::bounce(const BounceSettings& settings, juce::String& error)
     render.bitDepth = 32;
     render.sampleRateForAudio = engine.getSampleRate();
     render.blockSizeForAudio = edit->engine.getDeviceManager().getBlockSize();
-    render.time = { engine.toTime(start), engine.toTime(end) + te::TimeDuration::fromSeconds(kTailSeconds) };
+    render.time = { engine.toTime(start), engine.toTime(end) + renderTail(*edit, engine, arrangement, false, kTailSeconds, &settings.sources) };
     render.useMasterPlugins = false;
     render.canRenderInMono = false;
     {

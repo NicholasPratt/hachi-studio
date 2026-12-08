@@ -27,6 +27,7 @@ namespace
 std::vector<EffectPlugin::Type> EffectPlugin::getTypes()
 {
     return {
+        type<BusCrossover>("Splits channel sends by frequency: highs to Bus 1, lows to Bus 2"),
         type<StereoUtility>("Trim, route, invert and adjust stereo width"),
         type<TransientShaper>("Shape the attack and sustain of percussion and instruments"),
         type<GateEffect>("Opens above the threshold, keyed from this track or another track or bus"),
@@ -34,7 +35,7 @@ std::vector<EffectPlugin::Type> EffectPlugin::getTypes()
         type<LimiterEffect>("Stops peaks going over a ceiling: for the master"),
         type<EqEffect>("Five bands of parametric EQ, over a spectrum analyser"),
         type<DeEsserEffect>("Tames sibilance: the S and T sounds of a voice"),
-        type<DriveEffect>("Overdrive, distortion, fuzz and tube, into a cabinet or an impulse response"),
+        type<DriveEffect>("Pedal and tube drive with tone shaping, EQ and optional speaker cabinets"),
         type<DelayEffect>("Echoes, free or in time with the song"),
         type<ChorusEffect>("CE-2, Juno and Dimension-style bucket-brigade chorus"),
         type<DoublerEffect>("Double-tracks a voice: late, detuned, drifting copies, spread wide"),
@@ -53,6 +54,7 @@ std::vector<EffectPlugin::Type> EffectPlugin::getTypes()
 
 void EffectPlugin::registerTypes(te::PluginManager& pm)
 {
+    pm.createBuiltInType<BusCrossover>();
     pm.createBuiltInType<StereoUtility>();
     pm.createBuiltInType<TransientShaper>();
     pm.createBuiltInType<GateEffect>();

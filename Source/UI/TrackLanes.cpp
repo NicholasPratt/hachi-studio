@@ -155,7 +155,19 @@ void TrackLanes::paint(juce::Graphics& g)
             auto r = clipRect(c, t);
             if (r.getRight() < 0.0f || r.getX() > width || r.getBottom() < 0.0f || r.getY() > (float) getHeight())
                 continue;
-            paintClip(g, c, t, selection.count(c.id) > 0, hover.clipId == c.id && !dragActive);
+            const bool selected = previewCopies.empty() ? selection.count(c.id) > 0 : previewCopies.count(c.id) > 0;
+            paintClip(g, c, t, selected, hover.clipId == c.id && !dragActive);
+
+            if (auto button = dragActive ? juce::Rectangle<float>() : duplicateButton(c, t); !button.isEmpty())
+            {
+                const bool lit = hoverDuplicate && hover.clipId == c.id;
+                g.setColour(lit ? Theme::text : Theme::panel.withAlpha(0.85f));
+                g.fillRoundedRectangle(button, 3.0f);
+                g.setColour(lit ? Theme::panel : Theme::text);
+                const auto centre = button.getCentre();
+                g.fillRect(juce::Rectangle<float>(8.0f, 1.6f).withCentre(centre));
+                g.fillRect(juce::Rectangle<float>(1.6f, 8.0f).withCentre(centre));
+            }
         }
 
     paintLiveTakes(g);
@@ -238,6 +250,18 @@ juce::Rectangle<float> TrackLanes::takeControl(const Clip& c, int track) const
     if (header.getWidth() < 110)
         return {};
     return header.withTrimmedRight(8).removeFromRight(92);
+}
+
+juce::Rectangle<float> TrackLanes::duplicateButton(const Clip& c, int track) const
+{
+    if (hover.clipId != c.id && selection.count(c.id) == 0)
+        return {};
+    // In the visible part of the clip, so a clip running off the right still shows it.
+    const auto r = clipRect(c, track).getIntersection(getLocalBounds().toFloat());
+    if (r.getWidth() < 40.0f || r.getHeight() < 36.0f)
+        return {};
+    // Clear of the trim edge (the last 6 pixels).
+    return juce::Rectangle<float>(16.0f, 16.0f).withPosition(r.getRight() - 8.0f - 16.0f, r.getBottom() - 4.0f - 16.0f);
 }
 
 void TrackLanes::paintClip(juce::Graphics& g, const Clip& c, int track, bool selected, bool hovered)
@@ -333,7 +357,8 @@ void TrackLanes::paintClip(juce::Graphics& g, const Clip& c, int track, bool sel
 
 void TrackLanes::paintNotes(juce::Graphics& g, const Clip& c, juce::Rectangle<float> area, juce::Colour colour)
 {
-    auto* mc = project.getMidiClip(c.id);   // (pieces that only exist in a drag preview have no notes yet)
+    const auto source = previewCopies.find(c.id);
+    auto* mc = project.getMidiClip(source == previewCopies.end() ? c.id : source->second);
     if (mc == nullptr || area.getHeight() < 4.0f)
         return;
     auto& notes = mc->getSequence().getNotes();
@@ -475,6 +500,18 @@ void TrackLanes::mouseMove(const juce::MouseEvent& e)
         hover = hit;
         repaint();
     }
+    const auto* hovered = hit.clipId != 0 ? project.getArrangement().findClip(hit.clipId) : nullptr;
+    const bool onPlus = hovered != nullptr && duplicateButton(*hovered, hit.track).contains(e.position);
+    if (onPlus != hoverDuplicate)
+    {
+        hoverDuplicate = onPlus;
+        repaint();
+    }
+    if (onPlus)
+    {
+        setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        return;
+    }
 
     switch (hit.zone)
     {
@@ -490,6 +527,7 @@ void TrackLanes::mouseMove(const juce::MouseEvent& e)
 void TrackLanes::mouseExit(const juce::MouseEvent&)
 {
     hover = {};
+    hoverDuplicate = false;
     repaint();
 }
 
@@ -506,6 +544,7 @@ void TrackLanes::mouseDown(const juce::MouseEvent& e)
 
     dragHit = findHit(e.position);
     dragActive = false;
+    dragCopy = false;
     dragDownSample = view.sampleAt(e.position.x);
     dragDownTrack = trackAtY(e.position.y);
 
@@ -538,6 +577,17 @@ void TrackLanes::mouseDown(const juce::MouseEvent& e)
                 repaint();
                 return;
             }
+            if (duplicateButton(*clip, dragDownTrack).contains(e.position))
+            {
+                // The clip on its own, unless it's one of several selected: then all of them.
+                if (selection.count(clip->id) == 0)
+                    selection = { clip->id };
+                dragHit = {};
+                if (onDuplicateOnce)
+                    onDuplicateOnce();
+                repaint();
+                return;
+            }
         }
     if (e.mods.isShiftDown())
     {
@@ -561,7 +611,7 @@ void TrackLanes::mouseDown(const juce::MouseEvent& e)
     }
 }
 
-std::function<bool(Arrangement&)> TrackLanes::editForDrag(const juce::MouseEvent& e) const
+std::function<bool(Arrangement&)> TrackLanes::editForDrag(const juce::MouseEvent& e, DragCopies& copies) const
 {
     const auto& arr = project.getArrangement();
     const Clip* found = arr.findClip(dragHit.clipId);
@@ -577,7 +627,7 @@ std::function<bool(Arrangement&)> TrackLanes::editForDrag(const juce::MouseEvent
     {
         case Zone::Body:
         {
-            const auto shift = std::max<juce::int64>(0, snapped(orig.start + delta, e.mods)) - orig.start;
+            const auto shift = std::max<juce::int64>(0, snapped(orig.start + delta, dragCopy ? juce::ModifierKeys{} : e.mods)) - orig.start;
             const int trackShift = trackAtY(e.position.y) - dragDownTrack;
             auto ids = selection;
             ids.insert(id);
@@ -585,7 +635,7 @@ std::function<bool(Arrangement&)> TrackLanes::editForDrag(const juce::MouseEvent
             for (int t = 0; t < kNumTracks; ++t)
                 midiTrack[(size_t) t] = engine.getTrack(t).midi.load();
 
-            return [ids, shift, trackShift, midiTrack](Arrangement& a)
+            return [ids, shift, trackShift, midiTrack, copying = dragCopy, &copies](Arrangement& a)
             {
                 std::vector<std::pair<int, Clip>> moving;
                 int minTrack = kNumTracks, maxTrack = -1;
@@ -601,19 +651,46 @@ std::function<bool(Arrangement&)> TrackLanes::editForDrag(const juce::MouseEvent
                         allowedShift = juce::jmax(allowedShift, -m->start);   // nothing before zero
                     }
                 }
+                if (moving.empty())
+                    return false;
+
                 int ts = juce::jlimit(-minTrack, kNumTracks - 1 - maxTrack, trackShift);
                 for (auto& m : moving)   // audio clips stay on audio tracks, MIDI clips on MIDI tracks
                     if (midiTrack[(size_t) (m.first + ts)] != m.second.midi)
+                    {
+                        if (copying)
+                            return false;
                         ts = 0;
-                if (moving.empty() || (allowedShift == 0 && ts == 0))
+                    }
+                if (allowedShift == 0 && ts == 0)
                     return false;
 
-                for (auto& m : moving)
-                    a.removeClip(m.second.id);
-                for (auto& m : moving)
+                if (copying)
                 {
-                    m.second.start += allowedShift;
-                    a.insertClip(m.first + ts, m.second);
+                    for (const auto& [track, clip] : moving)
+                    {
+                        if (clip.length <= 0 || clip.sourceLength <= 0)
+                            return false;
+                        // A copy must leave all of its source clips intact on non-overlapping lanes.
+                        const auto start = clip.start + allowedShift, end = start + clip.length;
+                        for (const auto& [sourceTrack, source] : moving)
+                            if (sourceTrack == track + ts && start < source.end() && end > source.start)
+                                return false;
+                    }
+                }
+                else
+                    for (const auto& [track, clip] : moving)
+                        a.removeClip(clip.id);
+
+                for (auto& [track, clip] : moving)
+                {
+                    const auto source = clip.id;
+                    clip.start += allowedShift;
+                    if (copying)
+                        clip.id = 0;
+                    const auto inserted = a.insertClip(track + ts, clip);
+                    if (copying)
+                        copies.emplace(inserted, source);
                 }
                 return true;
             };
@@ -680,13 +757,20 @@ void TrackLanes::mouseDrag(const juce::MouseEvent& e)
         return;
     }
 
-    if (!dragActive && e.getDistanceFromDragStart() < 3)
-        return;
-    dragActive = true;
+    if (!dragActive)
+    {
+        if (e.getDistanceFromDragStart() < 3)
+            return;
+        dragActive = true;
+        dragCopy = dragHit.zone == Zone::Body && e.mods.isCommandDown();
+    }
 
     preview = project.getArrangement();
-    if (auto edit = editForDrag(e))
+    previewCopies.clear();
+    if (auto edit = editForDrag(e, previewCopies))
         edit(*preview);
+    if (dragCopy)
+        setMouseCursor(previewCopies.empty() ? juce::MouseCursor::NormalCursor : juce::MouseCursor::CopyingCursor);
     repaint();
 }
 
@@ -710,13 +794,39 @@ void TrackLanes::mouseUp(const juce::MouseEvent& e)
 
     if (dragActive && dragHit.clipId != 0)
     {
-        if (auto edit = editForDrag(e))
-            project.perform(edit);
+        DragCopies copies;
+        if (auto edit = editForDrag(e, copies))
+        {
+            std::vector<std::pair<int, juce::int64>> placed;
+            if (project.perform([&](Arrangement& a)
+                {
+                    if (!edit(a))
+                        return false;
+                    for (const auto& [id, source] : copies)
+                    {
+                        int track = 0;
+                        if (const auto* clip = a.findClip(id, &track))
+                            placed.emplace_back(track, clip->start);
+                    }
+                    return true;
+                }) && dragCopy)
+            {
+                // Tracktion assigns new IDs when it writes the copies to the Edit.
+                selection.clear();
+                for (const auto& [track, start] : placed)
+                    for (const auto& clip : project.getArrangement().tracks[(size_t) track])
+                        if (clip.start == start)
+                            selection.insert(clip.id);
+            }
+        }
     }
     dragActive = false;
+    dragCopy = false;
     dragHit = {};
     preview.reset();
+    previewCopies.clear();
     pruneSelection();
+    mouseMove(e);
     repaint();
 }
 
@@ -957,6 +1067,11 @@ void TrackLanes::mouseMagnify(const juce::MouseEvent& e, float scale)
 
 void TrackLanes::mouseDoubleClick(const juce::MouseEvent& e)
 {
+    // A quick second click on a clip's + is just another copy (mouseDown made it).
+    if (const auto hit = findHit(e.position); hit.clipId != 0)
+        if (auto* clip = project.getArrangement().findClip(hit.clipId); clip != nullptr && duplicateButton(*clip, hit.track).contains(e.position))
+            return;
+
     if (const int track = trackAtY(e.position.y), lane = laneAtY(track, e.position.y); lane >= 0)
     {
         auto* param = engine.getLaneTarget(track, lane);

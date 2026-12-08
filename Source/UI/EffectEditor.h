@@ -16,6 +16,12 @@ class EffectControls : public juce::Component, private juce::Timer
 {
 public:
     EffectControls(EffectPlugin&, std::function<bool(const juce::String& row)> include = {});
+    struct Layout
+    {
+        int cellWidth, rowHeight;
+        bool showRules;
+    };
+    EffectControls(EffectPlugin&, std::function<bool(const juce::String& row)> include, Layout);
     ~EffectControls() override;
 
     /** The height for this width, after wrapping. */
@@ -42,6 +48,7 @@ private:
     int columnsFor(int width) const;
 
     EffectPlugin& effect;
+    const Layout layout;
     juce::OwnedArray<Item> items;
     std::vector<Row> rows;
 };

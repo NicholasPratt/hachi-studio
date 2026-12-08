@@ -14,16 +14,35 @@ namespace
     class Overlay : public juce::Component
     {
     public:
-        Overlay(const juce::String& text, std::function<float()> getProgress)
-            : message(text), progress(std::move(getProgress))
+        Overlay(const juce::String& text, std::function<float()> getProgress, juce::Component* panelToShow)
+            : message(text), progress(std::move(getProgress)), panel(panelToShow)
         {
             setWantsKeyboardFocus(true);
-            setMouseCursor(juce::MouseCursor::WaitCursor);
+            if (panel != nullptr)
+            {
+                preferredSize = panel->getLocalBounds();
+                addAndMakeVisible(*panel);
+            }
+            else
+                setMouseCursor(juce::MouseCursor::WaitCursor);
+        }
+
+        void resized() override
+        {
+            if (panel != nullptr)
+            {
+                const auto bounds = getLocalBounds().reduced(12);
+                panel->setBounds(bounds.withSizeKeepingCentre(juce::jmin(bounds.getWidth(), preferredSize.getWidth()),
+                                                             juce::jmin(bounds.getHeight(), preferredSize.getHeight())));
+            }
         }
 
         /** Moves the animation on; elapsed is the time since the job started. */
         void update(double elapsedMs)
         {
+            if (panel != nullptr)
+                return;
+
             const float newAlpha = (float) juce::jlimit(0.0, 1.0, (elapsedMs - kShowAfterMs) / kFadeMs);
             angle = (float) (elapsedMs / 1000.0 * juce::MathConstants<double>::twoPi * 1.2);
             if (progress)
@@ -39,18 +58,23 @@ namespace
 
         void paint(juce::Graphics& g) override
         {
+            if (panel != nullptr)
+            {
+                g.fillAll(juce::Colours::black.withAlpha(0.65f));
+                return;
+            }
             if (alpha <= 0.0f)
                 return;
             g.fillAll(juce::Colours::black.withAlpha(0.45f * alpha));
 
             const bool hasBar = (bool) progress;
-            auto panel = getLocalBounds().withSizeKeepingCentre(320, hasBar ? 104 : 84).toFloat();
+            auto panelBounds = getLocalBounds().withSizeKeepingCentre(320, hasBar ? 104 : 84).toFloat();
             g.setColour(Theme::panelLight.withAlpha(alpha));
-            g.fillRoundedRectangle(panel, 10.0f);
+            g.fillRoundedRectangle(panelBounds, 10.0f);
             g.setColour(Theme::outline.withAlpha(alpha));
-            g.drawRoundedRectangle(panel.reduced(0.5f), 10.0f, 1.0f);
+            g.drawRoundedRectangle(panelBounds.reduced(0.5f), 10.0f, 1.0f);
 
-            auto content = panel.reduced(22.0f, 18.0f);
+            auto content = panelBounds.reduced(22.0f, 18.0f);
             auto top = content.removeFromTop(48.0f);
 
             // Spinner: a faint ring with a bright arc going round it.
@@ -85,25 +109,23 @@ namespace
     private:
         juce::String message;
         std::function<float()> progress;
+        juce::Component* panel;
+        juce::Rectangle<int> preferredSize;
         float alpha = 0.0f, angle = 0.0f, fraction = 0.0f;
     };
 
-    std::unique_ptr<Overlay> showOverlay(const juce::String& message, std::function<float()> progress)
+    std::unique_ptr<Overlay> showOverlay(const juce::String& message, std::function<float()> progress,
+                                         juce::Component* panel = nullptr)
     {
-        auto overlay = std::make_unique<Overlay>(message, std::move(progress));
+        auto overlay = std::make_unique<Overlay>(message, std::move(progress), panel);
         host->addAndMakeVisible(*overlay);
         overlay->setBounds(host->getLocalBounds());
         overlay->enterModalState(true);
         return overlay;
     }
-}
 
-namespace Busy
-{
-    void setHost(juce::Component* component) { host = component; }
-    bool isBusy() { return busy; }
-
-    void run(const juce::String& message, const std::function<void()>& work, std::function<float()> progress)
+    void runJob(const juce::String& message, const std::function<void()>& work,
+                std::function<float()> progress, juce::Component* panel)
     {
         // Without a window (tests), or inside another job, just do the work.
         if (host == nullptr || busy || !juce::MessageManager::getInstance()->isThisTheMessageThread())
@@ -113,7 +135,7 @@ namespace Busy
         }
 
         busy = true;
-        auto overlay = showOverlay(message, std::move(progress));
+        auto overlay = showOverlay(message, std::move(progress), panel);
 
         std::atomic<bool> done { false };
         std::thread worker([&work, &done]
@@ -134,6 +156,22 @@ namespace Busy
         overlay->exitModalState(0);
         overlay.reset();
         busy = false;
+    }
+}
+
+namespace Busy
+{
+    void setHost(juce::Component* component) { host = component; }
+    bool isBusy() { return busy; }
+
+    void run(const juce::String& message, const std::function<void()>& work, std::function<float()> progress)
+    {
+        runJob(message, work, std::move(progress), nullptr);
+    }
+
+    void runWithPanel(juce::Component& panel, const std::function<void()>& work)
+    {
+        runJob({}, work, {}, &panel);
     }
 
     void runHere(const juce::String& message, const std::function<void()>& work)

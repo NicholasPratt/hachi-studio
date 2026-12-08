@@ -274,6 +274,13 @@ float EffectSvf::process(float x, Mode mode)
 
 //==============================================================================
 // Noise Gate
+BusCrossover::BusCrossover(te::PluginCreationInfo info) : EffectPlugin(info)
+{
+    cutoff = addKnob("cutoff", "Crossover", { 20.0f, 18000.0f, 1.0f, 0.25f }, 1000.0f,
+                     [](float hz) { return juce::String(juce::roundToInt(hz)) + " Hz"; },
+                     "Bus 1 High / Bus 2 Low");
+}
+
 const char* GateEffect::xmlTypeName = "hachiGate";
 
 GateEffect::GateEffect(te::PluginCreationInfo info) : KeyedEffect(info)

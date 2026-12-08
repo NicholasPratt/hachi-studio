@@ -1,0 +1,20 @@
+Finger Bass YR
+--------------
+
+Version 2019-09-30
+
+Sound samples created by Andrea Biasior <reusenoise@gmail.com> from a Yamaha RBX bass guitar. It was sent for inclusion in FreePats on September 2019. A few small edits to the samples and sound banks were made by <roberto@zenvoid.org> for integration with other sound banks in the FreePats project.
+
+Please visit FreePats web pages for updates and more content:
+http://freepats.zenvoid.org/
+https://freepats.zenvoid.org/ElectricGuitar/clean-electric-bass.html
+https://github.com/freepats/electric-bass-YR/releases/tag/2019-09-30 (FingerBassYR-SFZ+FLAC-20190930.7z)
+
+Hachi Studio took samples/finger/E.flac to D#.flac (MIDI notes 28 to 39), trimmed
+each from its onset to where it falls 55 dB under its peak (at most 5 seconds),
+faded the end, normalized it to -0.5 dBFS and stored it as 16-bit FLAC.
+bass_0_<root>.flac is the note played at MIDI note <root>.
+
+
+Published under the terms of Creative Commons CC0 public domain dedication:
+https://creativecommons.org/publicdomain/zero/1.0/

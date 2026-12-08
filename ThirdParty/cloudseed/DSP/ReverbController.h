@@ -70,6 +70,12 @@ namespace Cloudseed
 			return parameters;
 		}
 
+        void DeferLineUpdates(bool defer)
+        {
+            channelL.DeferLineUpdates(defer);
+            channelR.DeferLineUpdates(defer);
+        }
+
 		void SetParameter(int paramId, double value)
 		{
 			parameters[paramId] = value;

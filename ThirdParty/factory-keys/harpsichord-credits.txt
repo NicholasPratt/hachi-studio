@@ -1,0 +1,19 @@
+Harpsichord (French)
+--------------------
+
+From the Versilian Community Sample Library (VCSL) by Versilian Studios LLC:
+https://versilian-studios.com/vcsl/
+https://github.com/sgossner/VCSL (revision c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e)
+
+Source files: Chordophones/Zithers/Harpsichord, French/Sustains/
+Harpsi2_Normal_<note>_rr1_Main.wav for D0, C1, F#1, C2, F#2, C3, F#3, C4, F#4
+and C5 (VCSL names middle C as C3).
+
+Hachi Studio trimmed each note from its onset to where it falls 60 dB under its
+peak (at most 5 seconds), faded the end, normalized each note to -0.5 dBFS and
+stored it as 16-bit FLAC at the original 48 kHz. harpsichord_0_<root>.flac is
+the note played at MIDI note <root>.
+
+
+Published under the terms of Creative Commons CC0 public domain dedication:
+https://creativecommons.org/publicdomain/zero/1.0/

@@ -265,7 +265,8 @@ void InsertSlots::showAddMenu()
     juce::PopupMenu menu;
     menu.addSectionHeader("Hachi Studio");
     for (size_t i = 0; i < builtIn.size(); ++i)
-        if (builtIn[i].kind == EffectPlugin::Kind::Effect)
+        if (builtIn[i].kind == EffectPlugin::Kind::Effect
+            && (isTrack || builtIn[i].xmlType != BusCrossover::xmlTypeName))
             menu.addItem(juce::PopupMenu::Item(builtIn[i].name).setID(kFirstEffect + (int) i));
     if (isTrack)
     {
@@ -555,9 +556,11 @@ void ChannelStrip::resized()
     r.removeFromTop(6);
 
     const auto valueRow = r.removeFromBottom(14);
+    meter.setBounds(r.removeFromLeft(10));
+    r.removeFromLeft(4);
     {
         // Main, then the bus sends under it
-        auto bank = r.removeFromLeft(32).withTrimmedTop(2);
+        auto bank = r.removeFromRight(32).withTrimmedTop(2);
         mainRoute.setBounds(bank.removeFromTop(20));
         bank.removeFromTop(4);
         const int knobHeight = juce::jlimit(24, 42, (bank.getHeight() - 4) / 2);
@@ -565,8 +568,6 @@ void ChannelStrip::resized()
         bank.removeFromTop(4);
         send2.setBounds(bank.removeFromTop(knobHeight));
     }
-    r.removeFromLeft(4);
-    meter.setBounds(r.removeFromRight(10));
     r.removeFromRight(4);
     faderValue.setBounds(valueRow.withWidth(40).withCentre({ r.getCentreX(), valueRow.getCentreY() }));
     fader.setBounds(r);

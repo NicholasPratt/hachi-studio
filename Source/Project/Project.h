@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../Audio/AudioEngine.h"
+#include "../Audio/ExportAnalysis.h"
 #include "../Model/Arrangement.h"
 #include "../Model/DrumPattern.h"
 #include <functional>
@@ -148,9 +149,16 @@ public:
         const char* extension() const { return format == Format::mp3 ? "mp3" : "wav"; }
     };
 
+    struct ExportMonitor
+    {
+        ExportRenderPreview preview;
+        // Runs the export work to completion while the caller displays the preview.
+        std::function<void(const juce::String&, ExportRenderPreview&, const std::function<void()>&)> run;
+    };
+
     /** Renders the whole arrangement, with a reverb tail. */
     bool exportMix(const juce::File& file, juce::String& error);
-    bool exportMix(const juce::File& file, const ExportSettings&, juce::String& error);
+    bool exportMix(const juce::File& file, const ExportSettings&, juce::String& error, ExportMonitor* = nullptr);
 
     /** Renders each track that has clips and isn't muted on its own: as it sounds in the mix
         (instrument, inserts, EQ, fader, pan, automation and the buses it feeds) but without the
@@ -158,7 +166,7 @@ public:
         line up. Writes "<nn> <track name>.<ext>" into the folder, creating it if need be.
         Tracks that can't be rendered (MIDI hardware only, no instrument) go in `skipped`. */
     bool exportStems(const juce::File& folder, const ExportSettings&, juce::String& error,
-                     juce::StringArray* skipped = nullptr, juce::Array<juce::File>* written = nullptr);
+                     juce::StringArray* skipped = nullptr, juce::Array<juce::File>* written = nullptr, ExportMonitor* = nullptr);
 
     /** Mixes tracks down to one stereo clip, like bouncing on a tape machine. */
     struct BounceSettings
@@ -198,7 +206,7 @@ private:
     /** Why this export can't go ahead, or an empty string. */
     juce::String whyCannotExport(const ExportSettings&) const;
     /** Renders the mix (or with `stem`, just that track) to the file and encodes it. */
-    bool renderExport(const juce::File& file, const ExportSettings&, std::optional<int> stem, juce::String& error);
+    bool renderExport(const juce::File& file, const ExportSettings&, std::optional<int> stem, juce::String& error, ExportMonitor*);
     bool canPlaceMidiRegion(int track, te::TimeRange, bool allowEmptyAudioTrack) const;
     void setEdit(std::unique_ptr<te::Edit> newEdit, bool fresh);
     void rebuild();

@@ -1,6 +1,8 @@
 #include "EffectEditor.h"
 #include "SamplerEditors.h"
 #include "EqEditor.h"
+#include "../Audio/AnalogSynth.h"
+#include "../Model/TrackPalette.h"
 #include "Theme.h"
 #include "AutomationMenus.h"
 
@@ -40,6 +42,11 @@ public:
         auto* track = effect.getOwnerTrack();
         auto ink = track != nullptr ? track->getColour() : Theme::accent;
         if (ink.isTransparent()) ink = Theme::accent;
+        auto* synth = dynamic_cast<AnalogSynth*>(&effect);
+        if (synth != nullptr && &param == synth->lfoRate)
+            lfoRateOwner = synth;
+        const bool isShape = synth != nullptr && &param == synth->lfoShape;
+        if (c.row == "LFO") ink = juce::Colour(kTrackPalette[5]);
         cells = c.cells;
         using Kind = EffectPlugin::Control::Kind;
         name.setText(c.label.isNotEmpty() ? c.label : param.getParameterName(), juce::dontSendNotification);
@@ -53,7 +60,15 @@ public:
         {
             const auto& r = param.valueRange;
             slider.setNormalisableRange({ (double) r.start, (double) r.end, (double) r.interval, (double) r.skew });
-            slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+            slider.setSliderStyle(c.row == "Wave Mixer" ? juce::Slider::LinearVertical
+                                                            : juce::Slider::RotaryHorizontalVerticalDrag);
+            if (isShape)
+            {
+                constexpr float pi = juce::MathConstants<float>::pi;
+                slider.setRotaryParameters(7.f * pi / 6.f, 17.f * pi / 6.f, true);
+            }
+            slider.setColour(juce::Slider::trackColourId, ink);
+            slider.setColour(juce::Slider::thumbColourId, ink);
             slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
             slider.setColour(juce::Slider::rotarySliderFillColourId, ink);
             slider.setScrollWheelEnabled(false);
@@ -62,7 +77,12 @@ public:
                 slider.setDoubleClickReturnValue(true, *def);
             slider.onDragStart = [this] { begin(); };
             slider.onDragEnd = [this] { param.parameterChangeGestureEnd(); };
-            slider.onValueChange = [this] { param.setParameter((float) slider.getValue(), juce::sendNotification); };
+            slider.onValueChange = [this, synth, isShape]
+            {
+                if (isShape && synth->lfoWave->getCurrentValue() < 0.5f)
+                    synth->lfoWave->setParameter(1.f, juce::sendNotification);
+                param.setParameter((float) slider.getValue(), juce::sendNotification);
+            };
             slider.setTooltip(param.getParameterName());
             addAndMakeVisible(slider);
 
@@ -108,6 +128,20 @@ public:
             AutomationMenus::showForControl(*menuEngine, *menuProject, param);
     }
 
+    void paint(juce::Graphics& g) override
+    {
+        if (lfoRateOwner == nullptr)
+            return;
+        const auto area = slider.getBounds().toFloat();
+        const float diameter = juce::jmin(area.getWidth(), area.getHeight()) + 6.f;
+        const auto ring = area.withSizeKeepingCentre(diameter, diameter);
+        const juce::Colour cyan { kTrackPalette[5] };
+        g.setColour(cyan.withAlpha(0.08f + 0.22f * lfoLight));
+        g.drawEllipse(ring.expanded(2.f), 4.f);
+        g.setColour(cyan.withAlpha(0.20f + 0.80f * lfoLight));
+        g.drawEllipse(ring, 1.6f);
+    }
+
     void resized() override
     {
         using Kind = EffectPlugin::Control::Kind;
@@ -116,7 +150,7 @@ public:
         {
             name.setBounds(r.removeFromTop(14));
             value.setBounds(r.removeFromBottom(14));
-            slider.setBounds(r.reduced(4, 0));
+            slider.setBounds(lfoRateOwner != nullptr ? r.reduced(7, 5) : r.reduced(4, 0));
         }
         else
         {
@@ -150,6 +184,16 @@ public:
             toggle.setButtonText(v >= 0.5f ? "On" : "Off");
         }
 
+        if (lfoRateOwner != nullptr)
+        {
+            const auto current = juce::jlimit(0.f, 1.f, 0.5f + 0.5f * lfoRateOwner->displayLfo.load(std::memory_order_relaxed));
+            if (std::abs(current - lfoLight) > 0.01f)
+            {
+                lfoLight = current;
+                repaint();
+            }
+        }
+
         const bool active = effect.isControlActive(param);
         if (active != isEnabled())
         {
@@ -176,6 +220,8 @@ private:
     EffectPlugin& effect;
     te::AutomatableParameter& param;
     const EffectPlugin::Control::Kind kind;
+    AnalogSynth* lfoRateOwner = nullptr;
+    float lfoLight = 0.f;
     juce::Label name, value;
     RightClickable<juce::Slider> slider;
     RightClickable<juce::ComboBox> menu;
@@ -345,7 +391,13 @@ private:
 }
 
 //==============================================================================
-EffectControls::EffectControls(EffectPlugin& e, std::function<bool(const juce::String&)> include) : effect(e)
+EffectControls::EffectControls(EffectPlugin& e, std::function<bool(const juce::String&)> include)
+    : EffectControls(e, std::move(include), { kCellWidth, kRowHeight, true })
+{
+}
+
+EffectControls::EffectControls(EffectPlugin& e, std::function<bool(const juce::String&)> include, Layout config)
+    : effect(e), layout(config)
 {
     auto place = [&](Item* item, const juce::String& rowName)
     {
@@ -374,7 +426,7 @@ EffectControls::EffectControls(EffectPlugin& e, std::function<bool(const juce::S
 
 EffectControls::~EffectControls() { stopTimer(); }
 
-int EffectControls::columnsFor(int width) const { return juce::jmax(1, width / kCellWidth); }
+int EffectControls::columnsFor(int width) const { return juce::jmax(1, width / layout.cellWidth); }
 
 int EffectControls::linesFor(const Row& row, int columns) const
 {
@@ -398,14 +450,14 @@ int EffectControls::naturalWidth() const
             cells += item->cells;
         widest = juce::jmax(widest, cells);
     }
-    return juce::jmin(widest, kMaxColumns) * kCellWidth;
+    return juce::jmin(widest, kMaxColumns) * layout.cellWidth;
 }
 
 int EffectControls::heightForWidth(int width) const
 {
     int height = 0;
     for (auto& row : rows)
-        height += kRowTitle + linesFor(row, columnsFor(width)) * kRowHeight;
+        height += kRowTitle + linesFor(row, columnsFor(width)) * layout.rowHeight;
     return height;
 }
 
@@ -420,11 +472,11 @@ void EffectControls::resized()
         for (auto* item : row.items)
         {
             if (used > 0 && used + item->cells > columns)
-                y += kRowHeight, used = 0;
-            item->setBounds(juce::Rectangle<int>(used * kCellWidth, y, item->cells * kCellWidth, kRowHeight).reduced(3, 4));
+                y += layout.rowHeight, used = 0;
+            item->setBounds(juce::Rectangle<int>(used * layout.cellWidth, y, item->cells * layout.cellWidth, layout.rowHeight).reduced(3, 4));
             used += item->cells;
         }
-        y += kRowHeight;
+        y += layout.rowHeight;
     }
 }
 
@@ -440,9 +492,12 @@ void EffectControls::paint(juce::Graphics& g)
         const auto text = row.name.toUpperCase();
         g.setColour(Theme::textDim);
         g.drawText(text, title, juce::Justification::centredLeft, false);
-        g.setColour(Theme::outline);
-        g.drawHorizontalLine(title.getCentreY(), (float) (juce::GlyphArrangement::getStringWidthInt(font, text) + 8), (float) getWidth());
-        y += kRowTitle + linesFor(row, columns) * kRowHeight;
+        if (layout.showRules)
+        {
+            g.setColour(Theme::outline);
+            g.drawHorizontalLine(title.getCentreY(), (float) (juce::GlyphArrangement::getStringWidthInt(font, text) + 8), (float) getWidth());
+        }
+        y += kRowTitle + linesFor(row, columns) * layout.rowHeight;
     }
 }
 
@@ -465,6 +520,513 @@ EffectEditor::EffectEditor(EffectPlugin& e) : effect(e), controls(e)
 
 EffectEditor::~EffectEditor() { stopTimer(); }
 
+namespace
+{
+class AnalogSynthEditor final : public te::Plugin::EditorComponent, private juce::Timer
+{
+public:
+    explicit AnalogSynthEditor(AnalogSynth& instrument)
+        : synth(instrument),
+          mixer(synth, [](const auto& row) { return row == "Wave Mixer"; }, { 86, 138, false }),
+          routing(synth, [](const auto& row) { return row == "Voice"; }),
+          modulation(synth, [](const auto& row) { return row == "Modulation"; }, { 78, 96, false }),
+          lfo(synth, [](const auto& row) { return row == "LFO"; }, { 78, 96, false }),
+          output(synth, [](const auto& row) { return row == "Chorus & Output"; })
+    {
+        for (auto* controls : { &mixer, &routing, &modulation, &lfo, &output })
+            addAndMakeVisible(*controls);
+        spectrum.fill(-84.0f);
+        setSize(width, controlsTop + routing.heightForWidth(width - 2 * margin)
+                                     + lfo.heightForWidth(lfoWidth)
+                                     + output.heightForWidth(width - 2 * margin) + 38);
+        synth.scope.active.store(true, std::memory_order_relaxed);
+        timerCallback();
+        startTimerHz(24);
+    }
+
+    ~AnalogSynthEditor() override
+    {
+        stopTimer();
+        synth.scope.active.store(false, std::memory_order_relaxed);
+        finishGesture();
+    }
+
+    bool allowWindowResizing() override { return false; }
+    juce::ComponentBoundsConstrainer* getBoundsConstrainer() override { return nullptr; }
+
+    void resized() override
+    {
+        mixer.setBounds(margin + 8, margin + 22, 5 * EffectControls::kCellWidth,
+                        mixer.heightForWidth(5 * EffectControls::kCellWidth));
+        const int available = getWidth() - 2 * margin;
+        routing.setBounds(margin, controlsTop, available, routing.heightForWidth(available));
+        const int rowY = routing.getBottom() + 12;
+        const int modWidth = available - lfoWidth - 12;
+        modulation.setBounds(margin, rowY, modWidth, modulation.heightForWidth(modWidth));
+        lfo.setBounds(modulation.getRight() + 12, rowY, lfoWidth, lfo.heightForWidth(lfoWidth));
+        output.setBounds(margin, lfo.getBottom() + 10, available, output.heightForWidth(available));
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(Theme::bg);
+        const auto top = juce::Rectangle<int>(margin, margin, width - 2 * margin, topHeight);
+        box(g, top, "Oscillator", oscillatorInk, "Wave mix before filtering");
+        box(g, routing.getBounds().expanded(0, 5), {}, routingInk, {});
+        box(g, output.getBounds().expanded(0, 5), {}, outputInk, {});
+        box(g, modulation.getBounds().expanded(0, 5), {}, routingInk, {});
+        box(g, lfo.getBounds().expanded(0, 5), {}, lfoInk, {});
+
+        drawOscillator(g, top.withTrimmedLeft(450).reduced(12, 28).toFloat());
+        drawFilter(g);
+        drawEnvelope(g);
+    }
+
+    void mouseDown(const juce::MouseEvent& event) override
+    {
+        const auto handle = hitTestHandle(event.position);
+        if (handle == Handle::none)
+            return;
+        const auto targets = parameters(handle);
+        if (event.mods.isPopupMenu())
+        {
+            if (menuEngine != nullptr && menuProject != nullptr && targets[0] != nullptr)
+            {
+                if (handle != Handle::filter)
+                {
+                    AutomationMenus::showForControl(*menuEngine, *menuProject, *targets[0]);
+                    return;
+                }
+                juce::PopupMenu menu;
+                menu.addItem(1, "Cutoff automation");
+                menu.addItem(2, "Resonance automation");
+                menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this),
+                    [safe = SafePointer<AnalogSynthEditor>(this)](int selected)
+                    {
+                        if (safe != nullptr && (selected == 1 || selected == 2) && menuEngine && menuProject)
+                            AutomationMenus::showForControl(*menuEngine, *menuProject,
+                                *(selected == 1 ? safe->synth.cutoff : safe->synth.resonance));
+                    });
+            }
+            return;
+        }
+        if (!event.mods.isLeftButtonDown())
+            return;
+
+        dragging = handle;
+        start = event.position;
+        synth.edit.getUndoManager().beginNewTransaction("Shape " + targets[0]->getParameterName());
+        for (auto* parameter : targets)
+            if (parameter != nullptr)
+                parameter->parameterChangeGestureBegin();
+        if (event.getNumberOfClicks() == 2)
+        {
+            for (auto* parameter : targets)
+                if (parameter != nullptr)
+                    if (auto value = parameter->getDefaultValue())
+                        parameter->setParameter(*value, juce::sendNotification);
+            finishGesture();
+            refreshControls();
+        }
+    }
+
+    void mouseDrag(const juce::MouseEvent& event) override
+    {
+        const auto value = [](float x) { return juce::jlimit(0.f, 1.f, x); };
+        const auto set = [](te::AutomatableParameter& parameter, float v) { parameter.setParameter(v, juce::sendNotification); };
+        const auto graph = filterGraph();
+        const auto delta = event.position - start;
+        if (dragging == Handle::filter)
+        {
+            if (std::abs(delta.x) >= 1.f)
+            {
+                const auto hz = hzAtX(graph, event.position.x);
+                float low = 0.f, high = 1.f;
+                for (int i = 0; i < 12; ++i)
+                {
+                    const float middle = 0.5f * (low + high);
+                    if (synth.cutoffHz(middle) < hz) low = middle;
+                    else high = middle;
+                }
+                set(*synth.cutoff, 0.5f * (low + high));
+            }
+            if (std::abs(delta.y) >= 1.f)
+                set(*synth.resonance, value((filterBaseline(graph) - event.position.y) / (graph.getHeight() * resonanceSpan)));
+        }
+        else if (dragging == Handle::hpf)
+        {
+            int mode = 0;
+            for (int i = 1; i < (int) hpfPositions.size(); ++i)
+                if (std::abs(event.position.x - xForHz(graph, hpfPositions[(size_t) i]))
+                    < std::abs(event.position.x - xForHz(graph, hpfPositions[(size_t) mode])))
+                    mode = i;
+            set(*synth.hpf, (float) mode);
+        }
+        else if (dragging != Handle::none)
+        {
+            const auto area = envelopeGraph();
+            const int stage = (int) dragging - (int) Handle::attack;
+            const auto [left, right] = stageRange(area, stage);
+            auto* parameter = parameters(dragging)[0];
+            const float v = dragging == Handle::sustain
+                ? value((area.getBottom() - event.position.y) / area.getHeight())
+                : value((event.position.x - left) / (right - left));
+            set(*parameter, v);
+        }
+        refreshControls();
+    }
+
+    void mouseUp(const juce::MouseEvent&) override { finishGesture(); }
+
+    void mouseMove(const juce::MouseEvent& event) override
+    {
+        const auto handle = hitTestHandle(event.position);
+        setMouseCursor(handle == Handle::none ? juce::MouseCursor::NormalCursor
+                       : handle == Handle::filter ? juce::MouseCursor::DraggingHandCursor
+                       : handle == Handle::sustain ? juce::MouseCursor::UpDownResizeCursor
+                                                   : juce::MouseCursor::LeftRightResizeCursor);
+    }
+
+private:
+    enum class Handle { none, filter, hpf, attack, decay, sustain, release };
+    static constexpr int margin = 14, width = 758, topHeight = 187, graphHeight = 221, lfoWidth = 398;
+    static constexpr int graphTop = margin + topHeight + 10, controlsTop = graphTop + graphHeight + 18;
+    static constexpr int fftOrder = 11, fftSize = 1 << fftOrder;
+    static constexpr float resonanceSpan = 0.30f;
+    static constexpr std::array<float, 4> hpfPositions { 30.f, 68.f, 236.f, 754.f };
+    static constexpr std::array<const char*, 4> hpfNames { "Bass boost", "Flat", "236 Hz", "754 Hz" };
+
+    juce::Rectangle<int> filterPanel() const { return { margin, graphTop, 360, graphHeight }; }
+    juce::Rectangle<int> envelopePanel() const { return { 384, graphTop, width - 384 - margin, graphHeight }; }
+    juce::Rectangle<float> filterGraph() const { return filterPanel().reduced(13, 0).withTrimmedTop(43).withTrimmedBottom(30).toFloat(); }
+    juce::Rectangle<float> envelopeGraph() const { return envelopePanel().reduced(16, 0).withTrimmedTop(46).withTrimmedBottom(87).toFloat(); }
+
+    static float xForHz(juce::Rectangle<float> area, float hz)
+    {
+        return area.getX() + area.getWidth() * std::log10(juce::jlimit(20.f, 20000.f, hz) / 20.f) / 3.f;
+    }
+
+    static float hzAtX(juce::Rectangle<float> area, float x)
+    {
+        return 20.f * std::pow(1000.f, juce::jlimit(0.f, 1.f, (x - area.getX()) / area.getWidth()));
+    }
+
+    static float filterBaseline(juce::Rectangle<float> area) { return area.getY() + area.getHeight() * 0.43f; }
+
+    static std::pair<float, float> stageRange(juce::Rectangle<float> area, int stage)
+    {
+        constexpr std::array<float, 4> begin { 0.05f, 0.30f, 0.61f, 0.69f };
+        constexpr std::array<float, 4> end { 0.23f, 0.51f, 0.61f, 0.98f };
+        return { area.getX() + area.getWidth() * begin[(size_t) stage], area.getX() + area.getWidth() * end[(size_t) stage] };
+    }
+
+    std::array<juce::Point<float>, 4> envelopePoints() const
+    {
+        const auto area = envelopeGraph();
+        std::array<juce::Point<float>, 4> points {};
+        for (int i = 0; i < (int) points.size(); ++i)
+        {
+            const auto [left, right] = stageRange(area, i);
+            const float level = i == 0 ? 1.f : (i == 3 ? 0.f : envelopeValues[2]);
+            points[(size_t) i] = { juce::jmap(envelopeValues[(size_t) i], left, right),
+                                  area.getBottom() - area.getHeight() * level };
+        }
+        return points;
+    }
+
+    juce::Point<float> filterPoint() const
+    {
+        const auto area = filterGraph();
+        return { xForHz(area, cutoffHz), filterBaseline(area) - resonance * area.getHeight() * resonanceSpan };
+    }
+
+    juce::Point<float> highPassPoint() const
+    {
+        const auto area = filterGraph();
+        return { xForHz(area, hpfPositions[(size_t) hpfMode]), area.getBottom() - 14.f };
+    }
+
+    Handle hitTestHandle(juce::Point<float> position) const
+    {
+        if (position.getDistanceFrom(filterPoint()) < 14.f) return Handle::filter;
+        if (position.getDistanceFrom(highPassPoint()) < 16.f) return Handle::hpf;
+        const auto points = envelopePoints();
+        for (size_t i = 0; i < points.size(); ++i)
+            if (position.getDistanceFrom(points[i]) < 14.f)
+                return (Handle) ((int) Handle::attack + (int) i);
+        return Handle::none;
+    }
+
+    std::array<te::AutomatableParameter*, 2> parameters(Handle handle) const
+    {
+        switch (handle)
+        {
+            case Handle::filter: return { synth.cutoff, synth.resonance };
+            case Handle::hpf: return { synth.hpf, nullptr };
+            case Handle::attack: return { synth.attack, nullptr };
+            case Handle::decay: return { synth.decay, nullptr };
+            case Handle::sustain: return { synth.sustain, nullptr };
+            case Handle::release: return { synth.release, nullptr };
+            case Handle::none: return {};
+        }
+        return {};
+    }
+
+    void finishGesture()
+    {
+        for (auto* parameter : parameters(dragging))
+            if (parameter != nullptr)
+                parameter->parameterChangeGestureEnd();
+        dragging = Handle::none;
+    }
+
+    static void box(juce::Graphics& g, juce::Rectangle<int> bounds, const juce::String& name,
+                    juce::Colour colour, const juce::String& value)
+    {
+        g.setColour(colour.withAlpha(0.08f).overlaidWith(Theme::panelLight.withAlpha(0.77f)));
+        g.fillRoundedRectangle(bounds.toFloat(), 7.f);
+        g.setColour(colour.withAlpha(0.44f));
+        g.drawRoundedRectangle(bounds.toFloat().reduced(0.5f), 7.f, 1.f);
+        const auto label = bounds.reduced(13, 0).removeFromTop(29);
+        g.setFont(Theme::font(13.f, true));
+        g.setColour(colour);
+        g.drawText(name, label, juce::Justification::centredLeft);
+        g.setFont(Theme::font(11.f));
+        g.setColour(Theme::textDim);
+        g.drawText(value, label, juce::Justification::centredRight);
+    }
+
+    static void stroke(juce::Graphics& g, const juce::Path& path, juce::Colour colour, float thickness)
+    {
+        g.setColour(colour);
+        g.strokePath(path, juce::PathStrokeType(thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+
+    static void dot(juce::Graphics& g, juce::Point<float> point, juce::Colour colour)
+    {
+        const auto outline = juce::Rectangle<float>(13.f, 13.f).withCentre(point);
+        g.setColour(Theme::bg);
+        g.fillEllipse(outline);
+        g.setColour(colour);
+        g.drawEllipse(outline.reduced(0.75f), 1.5f);
+        g.fillEllipse(outline.reduced(4.f));
+    }
+
+    void drawFilter(juce::Graphics& g) const
+    {
+        box(g, filterPanel(), "Filter", filterInk, juce::String(liveHz, 0) + " Hz live");
+        const auto area = filterGraph();
+        const auto labels = filterPanel().reduced(13, 0).withTrimmedTop(26).removeFromTop(16);
+        g.setFont(Theme::font(10.f));
+        g.setColour(Theme::textDim);
+        g.drawText("Drag cutoff across, resonance up", labels, juce::Justification::centredLeft);
+        g.drawText("Hz", labels, juce::Justification::centredRight);
+        for (const float hz : { 20.f, 100.f, 1000.f, 10000.f })
+        {
+            const float x = xForHz(area, hz);
+            g.setColour(filterInk.withAlpha(0.16f));
+            g.drawVerticalLine(juce::roundToInt(x), area.getY(), area.getBottom());
+            g.setColour(Theme::textDim);
+            g.drawText(hz >= 1000.f ? juce::String(hz / 1000.f, 0) + "k" : juce::String(hz, 0),
+                       (int) x + 3, (int) area.getBottom() + 5, 28, 15, juce::Justification::centredLeft);
+        }
+
+        juce::Path analysis;
+        analysis.startNewSubPath(area.getBottomLeft());
+        for (size_t i = 0; i < spectrum.size(); ++i)
+            analysis.lineTo(area.getX() + area.getWidth() * (float) i / (float) (spectrum.size() - 1),
+                            area.getBottom() - area.getHeight() * juce::jlimit(0.f, 1.f, (spectrum[i] + 84.f) / 84.f));
+        analysis.lineTo(area.getBottomRight());
+        analysis.closeSubPath();
+        g.setColour(filterInk.withAlpha(0.20f));
+        g.fillPath(analysis);
+        g.setColour(filterInk.withAlpha(0.35f));
+        g.drawHorizontalLine(juce::roundToInt(filterBaseline(area)), area.getX(), area.getRight());
+
+        juce::Path response;
+        for (int i = 0; i <= 150; ++i)
+        {
+            const float x = area.getX() + area.getWidth() * (float) i / 150.f;
+            const float hz = hzAtX(area, x);
+            const float ratio = hz / juce::jmax(20.f, liveHz);
+            const float denominator = std::hypot(1.f - ratio * ratio, ratio / (0.707f + 5.f * resonance));
+            const float hpfRatio = hpfPositions[(size_t) hpfMode] / hz;
+            const float hpfDb = hpfMode > 1 ? -10.f * std::log10(1.f + hpfRatio * hpfRatio)
+                              : hpfMode == 0 ? 4.f / (1.f + hz * hz / 10000.f) : 0.f;
+            const float db = hpfDb - 40.f * std::log10(juce::jmax(0.01f, denominator));
+            const float y = juce::jlimit(area.getY(), area.getBottom(), filterBaseline(area) - area.getHeight() * db / 88.f);
+            if (i == 0) response.startNewSubPath(x, y);
+            else response.lineTo(x, y);
+        }
+        stroke(g, response, filterInk, 2.f);
+        const auto marker = xForHz(area, liveHz);
+        g.setColour(filterInk.withAlpha(0.36f));
+        g.drawVerticalLine(juce::roundToInt(marker), area.getY(), area.getBottom());
+        dot(g, filterPoint(), filterInk);
+        dot(g, highPassPoint(), oscillatorInk);
+        g.setColour(oscillatorInk);
+        g.drawText("HPF " + juce::String(hpfNames[(size_t) hpfMode]),
+                   (int) highPassPoint().x + 10, (int) highPassPoint().y - 7, 102, 14, juce::Justification::centredLeft);
+    }
+
+    void drawEnvelope(juce::Graphics& g) const
+    {
+        box(g, envelopePanel(), "Envelope", envelopeInk, "Drag the four points");
+        const auto area = envelopeGraph();
+        const auto points = envelopePoints();
+        juce::Path line;
+        line.startNewSubPath(area.getBottomLeft());
+        line.lineTo(points[0]);
+        line.quadraticTo(points[0].x + (points[1].x - points[0].x) * 0.25f, points[1].y, points[1].x, points[1].y);
+        line.lineTo(points[2]);
+        line.quadraticTo(points[2].x + (points[3].x - points[2].x) * 0.35f, points[3].y, points[3].x, points[3].y);
+        auto fill = line;
+        fill.closeSubPath();
+        g.setColour(envelopeInk.withAlpha(0.19f));
+        g.fillPath(fill);
+        stroke(g, line, envelopeInk, 2.f);
+        for (const auto point : points)
+            dot(g, point, envelopeInk);
+        const std::array<juce::String, 4> labels { "Attack", "Decay", "Sustain", "Release" };
+        const std::array<juce::String, 4> values { timeLabel(times[0]), timeLabel(times[1]),
+            juce::String(juce::roundToInt(100.f * envelopeValues[2])) + "%", timeLabel(times[2]) };
+        const int column = (int) (area.getWidth() / 4.f);
+        for (size_t i = 0; i < labels.size(); ++i)
+        {
+            const int x = (int) area.getX() + (int) i * column;
+            g.setFont(Theme::font(10.f, true));
+            g.setColour(envelopeInk);
+            g.drawText(labels[i], x, (int) area.getBottom() + 9, column, 12, juce::Justification::centred);
+            g.setFont(Theme::font(10.f));
+            g.setColour(Theme::textDim);
+            g.drawText(values[i], x, (int) area.getBottom() + 22, column, 12, juce::Justification::centred);
+        }
+
+        auto scope = envelopePanel().reduced(13, 0).removeFromBottom(46).withTrimmedBottom(10).toFloat();
+        g.setColour(Theme::bg.withAlpha(0.6f));
+        g.fillRoundedRectangle(scope, 4.f);
+        g.setFont(Theme::font(10.f, true));
+        g.setColour(scopeInk);
+        g.drawText("Scope", scope.removeFromLeft(47.f), juce::Justification::centred);
+        scope.reduce(4.f, 3.f);
+        juce::Path waveform;
+        constexpr int visible = 720;
+        int first = fftSize - visible;
+        for (int i = first; i > first - 800; --i)
+            if (samples[(size_t) i - 1] <= 0.f && samples[(size_t) i] > 0.f)
+            {
+                first = i;
+                break;
+            }
+        for (int i = 0; i < visible; i += 3)
+        {
+            const float x = scope.getX() + scope.getWidth() * (float) i / (visible - 3);
+            const float y = scope.getCentreY() - juce::jlimit(-1.f, 1.f, samples[(size_t) (first + i)]) * scope.getHeight() * 0.49f;
+            if (i == 0) waveform.startNewSubPath(x, y);
+            else waveform.lineTo(x, y);
+        }
+        stroke(g, waveform, scopeInk, 1.3f);
+    }
+
+    static juce::String timeLabel(float ms)
+    {
+        return ms >= 1000.f ? juce::String(ms / 1000.f, 2) + " s" : juce::String(ms, 0) + " ms";
+    }
+
+    void drawOscillator(juce::Graphics& g, juce::Rectangle<float> area) const
+    {
+        g.setColour(Theme::bg.withAlpha(0.53f));
+        g.fillRoundedRectangle(area, 5.f);
+        area.reduce(7.f, 6.f);
+        g.setColour(oscillatorInk.withAlpha(0.35f));
+        g.drawHorizontalLine(juce::roundToInt(area.getCentreY()), area.getX(), area.getRight());
+        const float saw = synth.saw->getCurrentValue(), pulse = synth.pulse->getCurrentValue();
+        const float sub = synth.sub->getCurrentValue(), noise = synth.noise->getCurrentValue();
+        const int mode = juce::roundToInt(synth.pwmSource->getCurrentValue());
+        const float depth = synth.pwm->getCurrentValue();
+        const float lfo = synth.displayLfo.load(std::memory_order_relaxed);
+        const float envelope = synth.displayEnvelope.load(std::memory_order_relaxed);
+        const float depthNow = mode == 0 ? depth * (0.5f + 0.5f * lfo)
+                             : mode == 2 ? depth * envelope : depth;
+        const float duty = juce::jlimit(0.05f, 0.95f, 0.5f + 0.45f * depthNow);
+        juce::Random random(42);
+        juce::Path wave;
+        for (int i = 0; i <= 200; ++i)
+        {
+            const float t = (float) i / 200.f;
+            const float phase = 2.f * t - std::floor(2.f * t);
+            const float v = saw * (2.f * phase - 1.f) + pulse * (phase < duty ? 1.f : -1.f)
+                          + sub * (t < 0.5f ? 1.f : -1.f) + noise * (2.f * random.nextFloat() - 1.f);
+            const float y = area.getCentreY() - area.getHeight() * 0.45f * v / juce::jmax(1.f, saw + pulse + sub + noise);
+            const float x = area.getX() + area.getWidth() * t;
+            if (i == 0) wave.startNewSubPath(x, y);
+            else wave.lineTo(x, y);
+        }
+        stroke(g, wave, oscillatorInk, 1.7f);
+    }
+
+    void refreshControls()
+    {
+        cutoffHz = synth.cutoffHz();
+        const float actual = synth.displayCutoff.load(std::memory_order_relaxed);
+        liveHz = actual > 0.f ? actual : cutoffHz;
+        resonance = synth.resonance->getCurrentValue();
+        hpfMode = juce::jlimit(0, 3, juce::roundToInt(synth.hpf->getCurrentValue()));
+        const std::array<float, 4> values { synth.attack->getCurrentValue(), synth.decay->getCurrentValue(),
+                                           synth.sustain->getCurrentValue(), synth.release->getCurrentValue() };
+        const auto model = synth.envModel->getCurrentValue();
+        if (values != envelopeValues || !juce::exactlyEqual(model, lastEnvModel))
+        {
+            envelopeValues = values;
+            lastEnvModel = model;
+            times = synth.envelopeTimesMs();
+        }
+        repaint(0, 0, getWidth(), controlsTop + 18);
+    }
+
+    void timerCallback() override
+    {
+        synth.scope.read(samples.data(), (int) samples.size());
+        std::copy(samples.begin(), samples.end(), fftData.begin());
+        std::fill(fftData.begin() + fftSize, fftData.end(), 0.f);
+        window.multiplyWithWindowingTable(fftData.data(), fftSize);
+        fft.performFrequencyOnlyForwardTransform(fftData.data(), true);
+        const float binHz = synth.displayRate.load(std::memory_order_relaxed) / (float) fftSize;
+        for (size_t i = 0; i < spectrum.size(); ++i)
+        {
+            const float x = (float) i / (float) (spectrum.size() - 1);
+            const float half = 0.5f / (float) (spectrum.size() - 1);
+            const auto bin = [&](float position) { return juce::jlimit(1, fftSize / 2 - 1,
+                juce::roundToInt(20.f * std::pow(1000.f, position) / binHz)); };
+            const int first = bin(x - half), last = bin(x + half);
+            float peak = 0.f;
+            for (int k = first; k <= last; ++k)
+                peak = juce::jmax(peak, fftData[(size_t) k]);
+            const float db = juce::Decibels::gainToDecibels(peak * (4.f / fftSize), -84.f);
+            spectrum[i] = juce::jmax(db, spectrum[i] + 0.22f * (db - spectrum[i]));
+        }
+        refreshControls();
+    }
+
+    AnalogSynth& synth;
+    EffectControls mixer, routing, modulation, lfo, output;
+    juce::dsp::FFT fft { fftOrder };
+    juce::dsp::WindowingFunction<float> window { fftSize, juce::dsp::WindowingFunction<float>::hann, false };
+    std::array<float, fftSize * 2> fftData {};
+    std::array<float, fftSize> samples {};
+    std::array<float, 120> spectrum {};
+    std::array<float, 4> envelopeValues {};
+    std::array<float, 3> times {};
+    float cutoffHz = 1000.f, liveHz = 1000.f, resonance = 0.f, lastEnvModel = -1.f;
+    int hpfMode = 1;
+    Handle dragging = Handle::none;
+    juce::Point<float> start;
+    const juce::Colour oscillatorInk { kTrackPalette[2] }, filterInk { kTrackPalette[0] },
+        envelopeInk { kTrackPalette[4] }, scopeInk { kTrackPalette[1] }, routingInk { kTrackPalette[5] },
+        outputInk { kTrackPalette[3] }, lfoInk { kTrackPalette[5] };
+};
+}
+
 void EffectEditor::install(AudioEngine* engine, Project* project)
 {
     menuEngine = engine;
@@ -473,6 +1035,8 @@ void EffectEditor::install(AudioEngine* engine, Project* project)
     {
         if (auto custom = createSamplerEditor(e, engine, project))
             return custom;
+        if (auto* synth = dynamic_cast<AnalogSynth*>(&e))
+            return std::make_unique<AnalogSynthEditor>(*synth);
         if (auto* eq = dynamic_cast<EqEffect*>(&e))
             return std::make_unique<EqEditor>(*eq);
         return std::make_unique<EffectEditor>(e);

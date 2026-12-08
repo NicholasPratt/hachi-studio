@@ -15,11 +15,28 @@ namespace
         std::vector<std::pair<const char*, juce::var>> values;
         std::vector<std::pair<const char*, const char*>> properties {};
         bool keepSounds = false;   // for presets that shape your sound rather than replace it
+        const char* category = nullptr;
     };
+
+    struct SynthPatch
+    {
+        const char* category;
+        const char* name;
+        double saw, pulse, sub, cutoff, resonance, envelope, attack, decay, sustain, release;
+        int voice, octave, chorus;
+        double pwm, filterLfo, glide, noise;
+    };
+
+    constexpr SynthPatch synthPatches[] {
+#include "AnalogSynthPresets.inc"
+    };
+    static_assert(std::size(synthPatches) == 100);
 
     const std::vector<Definition>& definitions()
     {
-        static const std::vector<Definition> all {
+        static const auto all = []
+        {
+        std::vector<Definition> bank {
             // Noise Gate
             { "hachiGate", "Gentle Cleanup", { { "threshold", -50.0 }, { "hysteresis", 6.0 }, { "attack", 2.0 }, { "hold", 80.0 }, { "release", 250.0 }, { "floor", -18.0 } } },
             { "hachiGate", "Tight Drums", { { "threshold", -30.0 }, { "hysteresis", 3.0 }, { "attack", 0.2 }, { "hold", 15.0 }, { "release", 60.0 }, { "floor", -80.0 } } },
@@ -43,9 +60,17 @@ namespace
             { "hachiDrive", "Edge of Breakup", { { "model", "Tube" }, { "drive", 10.0 }, { "tone", 0.55 }, { "cab", "2x12" }, { "level", -6.0 } } },
             { "hachiDrive", "Classic Overdrive", { { "model", "Overdrive" }, { "drive", 24.0 }, { "tone", 0.6 }, { "cab", "4x12" }, { "level", -14.0 } } },
             { "hachiDrive", "High Gain Stack", { { "model", "Distortion" }, { "drive", 38.0 }, { "tone", 0.5 }, { "cab", "4x12" }, { "level", -22.0 } } },
+            { "hachiDrive", "Modern Metal", { { "model", "Distortion" }, { "drive", 43.0 }, { "tight", 190.0 }, { "tone", 0.64 }, { "bass", 2.0 }, { "mids", -3.5 }, { "treble", 2.0 }, { "cab", "4x12" }, { "level", -18.0 } } },
+            { "hachiDrive", "Classic Metal", { { "model", "Rat Dist" }, { "drive", 34.0 }, { "tight", 55.0 }, { "tone", 0.62 }, { "mids", 4.0 }, { "treble", -1.0 }, { "cab", "Nave 4x12 Ceramic Cone" }, { "level", -17.0 } } },
             { "hachiDrive", "Fuzz Box", { { "model", "Fuzz" }, { "drive", 34.0 }, { "bias", 0.5 }, { "tone", 0.45 }, { "cab", "1x12 Open" }, { "level", -20.0 } } },
             { "hachiDrive", "Bass Grit", { { "model", "Tube" }, { "drive", 16.0 }, { "tone", 0.4 }, { "cab", "1x15 Bass" }, { "level", -10.0 }, { "mix", 0.6 } } },
             { "hachiDrive", "Lo-Fi Vocal", { { "model", "Overdrive" }, { "drive", 14.0 }, { "tone", 0.35 }, { "cab", "1x12 Open" }, { "level", -8.0 }, { "mix", 0.7 } } },
+            { "hachiDrive", "Green Mid Boost", { { "model", "Green OD" }, { "drive", 22.0 }, { "tone", 0.58 }, { "mids", 2.0 }, { "cab", "Off" }, { "level", -7.0 } } },
+            { "hachiDrive", "Gold Edge", { { "model", "Gold OD" }, { "drive", 13.0 }, { "tone", 0.62 }, { "cab", "Off" }, { "level", -3.0 } } },
+            { "hachiDrive", "Rat Crunch", { { "model", "Rat Dist" }, { "drive", 26.0 }, { "tight", 85.0 }, { "tone", 0.48 }, { "cab", "Off" }, { "level", -10.0 } } },
+            { "hachiDrive", "Orange Bite", { { "model", "Orange Dist" }, { "drive", 30.0 }, { "tone", 0.65 }, { "cab", "Off" }, { "level", -7.0 } } },
+            { "hachiDrive", "Pi Sustain", { { "model", "Pi Fuzz" }, { "drive", 34.0 }, { "tone", 0.48 }, { "bass", 2.0 }, { "cab", "Off" }, { "level", -9.0 } } },
+            { "hachiDrive", "Germanium Wool", { { "model", "Germanium Fuzz" }, { "drive", 19.0 }, { "bias", 0.45 }, { "tone", 0.42 }, { "cab", "Off" }, { "level", -9.0 } } },
 
             // Delay
             { "hachiDelay", "Slapback", { { "sync", "Off" }, { "time", 110.0 }, { "feedback", 0.1 }, { "lowCut", 150.0 }, { "highCut", 5000.0 }, { "mix", 0.25 } } },
@@ -152,25 +177,25 @@ namespace
             { "hachiDeEsser", "Bright Voice", { { "frequency", 8000.0 }, { "threshold", -30.0 }, { "range", 10.0 }, { "detect", "Band Pass" } } },
 
             // Analog Synth
-            { "hachiAnalogSynth", "Juno Strings", { { "voiceMode", "Poly I" }, { "saw", "On" }, { "pulse", "Off" }, { "sub", 0.15 }, { "cutoff", 0.62 }, { "resonance", 0.1 },
-                                                         { "envAmount", 0.12 }, { "attack", 0.4 }, { "decay", 0.6 }, { "sustain", 0.85 }, { "release", 0.55 }, { "chorus", "I+II" } } },
-            { "hachiAnalogSynth", "Warm Pad", { { "voiceMode", "Poly II" }, { "saw", "On" }, { "pulse", "On" }, { "pwmSource", "LFO" }, { "pwm", 0.5 }, { "sub", 0.3 },
+            { "hachiAnalogSynth", "Juno Strings", { { "voiceMode", "Poly I" }, { "saw", 1.0 }, { "pulse", 0.0 }, { "sub", 0.15 }, { "cutoff", 0.62 }, { "resonance", 0.1 },
+                                                         { "envAmount", 0.12 }, { "attack", 0.4 }, { "decay", 0.6 }, { "sustain", 0.85 }, { "release", 0.55 }, { "chorus", "I+II" } }, {}, false, "Strings" },
+            { "hachiAnalogSynth", "Warm Pad", { { "voiceMode", "Poly II" }, { "saw", 1.0 }, { "pulse", 1.0 }, { "pwmSource", "LFO" }, { "pwm", 0.5 }, { "sub", 0.3 },
                                                      { "cutoff", 0.45 }, { "resonance", 0.15 }, { "envAmount", 0.2 }, { "attack", 0.55 }, { "decay", 0.7 }, { "sustain", 0.8 },
-                                                     { "release", 0.7 }, { "lfoRate", 0.25 }, { "chorus", "II" } } },
-            { "hachiAnalogSynth", "Poly Brass", { { "voiceMode", "Poly I" }, { "saw", "On" }, { "sub", 0.2 }, { "cutoff", 0.35 }, { "resonance", 0.1 }, { "envAmount", 0.55 },
-                                                       { "attack", 0.15 }, { "decay", 0.45 }, { "sustain", 0.65 }, { "release", 0.3 }, { "chorus", "I" } } },
-            { "hachiAnalogSynth", "Pluck", { { "voiceMode", "Poly I" }, { "saw", "On" }, { "pulse", "On" }, { "pwmSource", "Manual" }, { "pwm", 0.3 }, { "cutoff", 0.3 },
+                                                     { "release", 0.7 }, { "lfoRate", 0.25 }, { "chorus", "II" } }, {}, false, "Pads" },
+            { "hachiAnalogSynth", "Poly Brass", { { "voiceMode", "Poly I" }, { "saw", 1.0 }, { "sub", 0.2 }, { "cutoff", 0.35 }, { "resonance", 0.1 }, { "envAmount", 0.55 },
+                                                       { "attack", 0.15 }, { "decay", 0.45 }, { "sustain", 0.65 }, { "release", 0.3 }, { "chorus", "I" } }, {}, false, "Brass" },
+            { "hachiAnalogSynth", "Pluck", { { "voiceMode", "Poly I" }, { "saw", 1.0 }, { "pulse", 1.0 }, { "pwmSource", "Manual" }, { "pwm", 0.3 }, { "cutoff", 0.3 },
                                                   { "resonance", 0.25 }, { "envAmount", 0.6 }, { "attack", 0.0 }, { "decay", 0.35 }, { "sustain", 0.0 }, { "release", 0.3 },
-                                                  { "chorus", "I" } } },
-            { "hachiAnalogSynth", "Mono Bass", { { "voiceMode", "Mono" }, { "saw", "Off" }, { "pulse", "On" }, { "pwmSource", "Manual" }, { "pwm", 0.0 }, { "sub", 0.8 },
+                                                  { "chorus", "I" } }, {}, false, "Plucks" },
+            { "hachiAnalogSynth", "Mono Bass", { { "voiceMode", "Mono" }, { "saw", 0.0 }, { "pulse", 1.0 }, { "pwmSource", "Manual" }, { "pwm", 0.0 }, { "sub", 0.8 },
                                                       { "range", "16'" }, { "cutoff", 0.25 }, { "resonance", 0.35 }, { "envAmount", 0.45 }, { "attack", 0.0 }, { "decay", 0.35 },
-                                                      { "sustain", 0.3 }, { "release", 0.12 }, { "chorus", "Off" }, { "glide", 0.05 } } },
-            { "hachiAnalogSynth", "Acid Lead", { { "voiceMode", "Mono" }, { "saw", "On" }, { "sub", 0.0 }, { "cutoff", 0.28 }, { "resonance", 0.8 }, { "envAmount", 0.7 },
+                                                      { "sustain", 0.3 }, { "release", 0.12 }, { "chorus", "Off" }, { "glide", 0.05 } }, {}, false, "Bass" },
+            { "hachiAnalogSynth", "Acid Lead", { { "voiceMode", "Mono" }, { "saw", 1.0 }, { "sub", 0.0 }, { "cutoff", 0.28 }, { "resonance", 0.8 }, { "envAmount", 0.7 },
                                                       { "attack", 0.0 }, { "decay", 0.3 }, { "sustain", 0.1 }, { "release", 0.1 }, { "envModel", "Analog" }, { "chorus", "Off" },
-                                                      { "glide", 0.15 } } },
-            { "hachiAnalogSynth", "Vibrato Lead", { { "voiceMode", "Mono" }, { "saw", "On" }, { "pulse", "On" }, { "pwmSource", "Manual" }, { "pwm", 0.5 }, { "cutoff", 0.55 },
+                                                      { "glide", 0.15 } }, {}, false, "Leads" },
+            { "hachiAnalogSynth", "Vibrato Lead", { { "voiceMode", "Mono" }, { "saw", 1.0 }, { "pulse", 1.0 }, { "pwmSource", "Manual" }, { "pwm", 0.5 }, { "cutoff", 0.55 },
                                                          { "resonance", 0.2 }, { "envAmount", 0.25 }, { "attack", 0.05 }, { "sustain", 0.8 }, { "release", 0.25 },
-                                                         { "lfoRate", 0.5 }, { "lfoDelay", 0.4 }, { "lfoPitch", 0.2 }, { "chorus", "I" }, { "glide", 0.1 } } },
+                                                         { "lfoRate", 0.5 }, { "lfoDelay", 0.4 }, { "lfoPitch", 0.2 }, { "chorus", "I" }, { "glide", 0.1 } }, {}, false, "Leads" },
 
             // Arpeggiator
             { "hachiArpeggiator", "Sixteenths Up", { { "mode", "Up" }, { "rate", "1/16" }, { "octaves", 1.0 }, { "gate", 0.5 } } },
@@ -184,6 +209,9 @@ namespace
             // Sampler: these shape the sound you've loaded, and keep it
             { "hachiSampler", "Upright Piano", { { "soundBank", "Upright Piano" }, { "release", 0.6 } }, {}, true },
             { "hachiSampler", "FM Electric Piano", { { "soundBank", "FM Electric Piano" }, { "release", 0.4 } }, {}, true },
+            { "hachiSampler", "Harpsichord", { { "soundBank", "Harpsichord" }, { "release", 0.3 }, { "velocity", 0.3 } }, {}, true },
+            { "hachiSampler", "Strings", { { "soundBank", "Strings" }, { "attack", 0.08 }, { "release", 0.8 }, { "loop", "On" }, { "loopStart", 0.5 } }, {}, true },
+            { "hachiSampler", "Finger Bass", { { "soundBank", "Finger Bass" }, { "release", 0.15 } }, {}, true },
             { "hachiSampler", "Pad (Slow and Looped)", { { "loop", "On" }, { "loopStart", 0.3 }, { "attack", 0.6 }, { "decay", 1.0 }, { "sustain", 1.0 }, { "release", 1.5 },
                                                               { "tone", -0.2 } }, {}, true },
             { "hachiSampler", "Pluck", { { "loop", "Off" }, { "attack", 0.001 }, { "decay", 0.4 }, { "sustain", 0.0 }, { "release", 0.2 } }, {}, true },
@@ -194,6 +222,19 @@ namespace
             { "hachiDrumSampler", "Acoustic Kit", {}, { { "factoryKit", "acoustic" } } },
             { "hachiDrumSampler", "Electronic Kit", {}, { { "factoryKit", "electronic" } } },
         };
+        bank.reserve(bank.size() + std::size(synthPatches));
+        for (const auto& patch : synthPatches)
+            bank.push_back({ "hachiAnalogSynth", patch.name,
+                { { "saw", patch.saw }, { "pulse", patch.pulse }, { "sub", patch.sub },
+                  { "cutoff", patch.cutoff }, { "resonance", patch.resonance }, { "envAmount", patch.envelope },
+                  { "attack", patch.attack }, { "decay", patch.decay }, { "sustain", patch.sustain },
+                  { "release", patch.release }, { "voiceMode", patch.voice }, { "range", patch.octave },
+                  { "chorus", patch.chorus }, { "pwmSource", patch.filterLfo > 0.1 ? 0 : 1 },
+                  { "pwm", patch.pwm }, { "lfoAmount", patch.filterLfo }, { "glide", patch.glide },
+                  { "noise", patch.noise }, { "volume", patch.voice == 0 ? -16.0 : -10.0 } },
+                {}, false, patch.category });
+        return bank;
+        }();
         return all;
     }
 
@@ -228,6 +269,8 @@ std::vector<juce::ValueTree> Presets::factoryPresets(EffectPlugin& effect)
         if (type != d.type)
             continue;
         auto tree = make(d.name);
+        if (d.category != nullptr)
+            tree.setProperty("category", d.category, nullptr);
         if (d.keepSounds)
             tree.setProperty("keepSounds", true, nullptr);
         for (auto& [id, value] : d.values)

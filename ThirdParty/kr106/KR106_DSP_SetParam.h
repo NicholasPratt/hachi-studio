@@ -175,10 +175,10 @@ void KR106DSP<T>::SetParam(int paramIdx, double value)
     }
 
     case kDcoPulse:
-      ForEachVoice([value](kr106::Voice<T>& v) { v.mPulseOn = value > 0.5; });
+      ForEachVoice([value](kr106::Voice<T>& v) { v.mPulseLevel = static_cast<float>(value); });
       break;
     case kDcoSaw:
-      ForEachVoice([value](kr106::Voice<T>& v) { v.mSawOn = value > 0.5; });
+      ForEachVoice([value](kr106::Voice<T>& v) { v.mSawLevel = static_cast<float>(value); });
       break;
     case kDcoSubSw:
       ForEachVoice([value](kr106::Voice<T>& v) { v.mSubOn = value > 0.5; });

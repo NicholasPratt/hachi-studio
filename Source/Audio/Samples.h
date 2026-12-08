@@ -80,18 +80,16 @@ public:
 private:
     void onAudioInput(const float* const*, int channels, int frames, double sampleRate) override;
     void timerCallback() override;
-    void drain();
 
     te::DeviceManager& devices;
     std::atomic<bool> recording { false };
     std::atomic<float> level { 0.0f };
     std::atomic<double> deviceRate { 48000.0 };
     int first = 0, count = 1;   // set under the callback lock
-    static constexpr int kFifo = 1 << 17;
-    juce::AbstractFifo fifo { kFifo };
-    juce::AudioBuffer<float> ring { 2, kFifo };
     juce::AudioBuffer<float> taken;
-    int takenLength = 0, maxLength = 0;
+    std::atomic<int> takenLength { 0 };
+    double captureRate = 48000.0;
+    std::atomic<bool> rateChanged { false };
 };
 
 /** A two-band tilt: dark (-1) to bright (+1) around 1 kHz. */

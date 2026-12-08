@@ -191,6 +191,7 @@ void ReverbEffect::reset()
 void ReverbEffect::applySettings()
 {
     auto& e = *cloud;
+    e.reverb.DeferLineUpdates(true);
     const auto shape = shapeOf(choiceOf(*space));
     const double diff = diffusion->getCurrentValue();
     const double depth = modDepth->getCurrentValue();
@@ -233,6 +234,7 @@ void ReverbEffect::applySettings()
     e.set(P::LateDiffuseModRate, rate);
     e.set(P::EarlyDiffuseModAmount, 0.5 * depth);
     e.set(P::EarlyDiffuseModRate, rate);
+    e.reverb.DeferLineUpdates(false);
 }
 
 void ReverbEffect::applyToBuffer(const te::PluginRenderContext& fc)

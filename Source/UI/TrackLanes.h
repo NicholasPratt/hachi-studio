@@ -12,7 +12,10 @@
 
     Mouse:
       click a clip            select it (shift-click adds to the selection)
+      click a clip's +        (bottom right, on a hovered or selected clip) duplicate it straight after
+                              itself; with several selected, the whole selection
       drag a clip             move it, in time and onto other tracks (snaps to the grid)
+      cmd-drag a clip         copy it, or copy the selection if the clip is selected
       drag a clip's edge      trim it
       drag a top corner       adjust the fade-in or fade-out
       click empty space       move the playhead there
@@ -22,7 +25,7 @@
                               join / normalise / transpose
       right-click empty space paste the copied clips there; on a MIDI track, add a one-bar clip
       wheel / trackpad        scroll;  cmd + wheel or pinch to zoom
-      hold cmd while dragging to turn snapping off for that drag
+      press cmd during a move to bypass snapping; hold cmd to bypass snapping when trimming
       drop audio files        import them at the drop point
       double-click            on a MIDI clip: edit its notes; on an empty MIDI lane: add a one-bar clip
 
@@ -76,6 +79,7 @@ public:
 
     // The clipboard lives with the Edit menu; the right-click menus use it through these.
     std::function<void()> onCut, onCopy, onDuplicate;
+    std::function<void()> onDuplicateOnce;   // one copy of the selection, straight after it (the clip's + button)
     std::function<void(int track, juce::int64 position)> onPaste;
     std::function<bool()> canPaste;
 
@@ -101,12 +105,15 @@ public:
 private:
     enum class Zone { None, Body, TrimStart, TrimEnd, FadeIn, FadeOut };
     struct Hit { juce::int64 clipId = 0; int track = -1; Zone zone = Zone::None; };
+    using DragCopies = std::map<juce::int64, juce::int64>; // preview clip ID -> source clip ID
 
     Hit findHit(juce::Point<float> p) const;
     juce::Rectangle<float> clipRect(const Clip& c, int track) const;
     juce::int64 snapped(juce::int64 s, const juce::ModifierKeys& mods) const;
-    std::function<bool(Arrangement&)> editForDrag(const juce::MouseEvent& e) const;
+    std::function<bool(Arrangement&)> editForDrag(const juce::MouseEvent&, DragCopies&) const;
     juce::Rectangle<float> takeControl(const Clip&, int track) const;
+    /** The + button in a hovered or selected clip's bottom-right corner, or empty when the clip is too small. */
+    juce::Rectangle<float> duplicateButton(const Clip&, int track) const;
     void showClipMenu(juce::int64 clipId, int track, juce::int64 position);
     /** position is snapped, for pasting; clicked is exactly where the mouse was. */
     void showEmptyMenu(int track, juce::int64 position, juce::int64 clicked);
@@ -148,6 +155,7 @@ private:
 
     std::set<juce::int64> selection;
     Hit hover;
+    bool hoverDuplicate = false;   // the pointer is on the hovered clip's + button
 
     struct MidiDrop
     {
@@ -163,10 +171,11 @@ private:
 
     // Drag state
     Hit dragHit;
-    bool dragActive = false;
+    bool dragActive = false, dragCopy = false;
     juce::int64 dragDownSample = 0;
     int dragDownTrack = 0;
     std::optional<Arrangement> preview;
+    DragCopies previewCopies;
 
     // Rectangle selection, while dragging on empty space
     std::optional<juce::Rectangle<float>> marquee;

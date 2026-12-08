@@ -4,30 +4,77 @@
 
 namespace
 {
-    struct FactoryKeys
+    /** A sound under Sound: its samples are ThirdParty/factory-keys/<prefix>_<layer>_<root>.flac,
+        layer 0 the softest, root the MIDI note each was played at. */
+    struct FactoryBank
     {
-        std::array<std::array<Sample::Ptr, 6>, 5> samples;
-        FactoryKeys()
+        const char* name;
+        const char* prefix;
+        std::vector<int> velocityTops;   // the highest velocity each layer plays
+        struct Zone { int root; Sample::Ptr sample; };
+        std::vector<std::vector<Zone>> layers {};
+
+        int layerFor(int velocity) const
         {
-            for (int layer = 0; layer < 5; ++layer)
-                for (int key = 0; key < 6; ++key)
-                {
-                    const auto id = juce::String(layer < 2 ? "upright_" : "fm_")
-                                  + juce::String(layer < 2 ? layer : layer - 2) + "_"
-                                  + juce::String(36 + key * 12) + "_flac";
-                    int size = 0;
-                    juce::String error;
-                    if (auto* bytes = FactoryKeySamples::getNamedResource(id.toRawUTF8(), size))
-                        samples[(size_t) layer][(size_t) key] = Sample::load(
-                            std::make_unique<juce::MemoryInputStream>(bytes, (size_t) size, false),
-                            layer < 2 ? "Upright Piano" : "FM Electric Piano", error);
-                }
+            for (size_t i = 0; i < velocityTops.size(); ++i)
+                if (velocity <= velocityTops[i])
+                    return (int) i;
+            return (int) velocityTops.size() - 1;
+        }
+        /** The sample played nearest its own pitch, or nullptr if the layer has none. */
+        const Zone* zoneFor(int layer, int note) const
+        {
+            const Zone* best = nullptr;
+            for (auto& z : layers[(size_t) layer])
+                if (best == nullptr || std::abs(z.root - note) < std::abs(best->root - note))
+                    best = &z;
+            return best;
         }
     };
-    const FactoryKeys& factoryKeys()
+
+    std::vector<FactoryBank> loadFactoryBanks()
     {
-        static const FactoryKeys banks;
+        // Append new sounds: projects keep the index of their choice.
+        std::vector<FactoryBank> banks {
+            { "Upright Piano", "upright", { 80, 127 } },
+            { "FM Electric Piano", "fm", { 69, 109, 127 } },
+            { "Harpsichord", "harpsichord", { 127 } },
+            { "Strings", "strings", { 80, 127 } },
+            { "Finger Bass", "bass", { 127 } },
+        };
+        for (auto& b : banks)
+            b.layers.resize(b.velocityTops.size());
+        for (int i = 0; i < FactoryKeySamples::namedResourceListSize; ++i)
+        {
+            const juce::String id = FactoryKeySamples::namedResourceList[i];   // e.g. "strings_1_62_flac"
+            const auto parts = juce::StringArray::fromTokens(id, "_", {});
+            if (parts.size() != 4 || parts[3] != "flac")
+                continue;
+            for (auto& b : banks)
+            {
+                const int layer = parts[1].getIntValue();
+                if (parts[0] != b.prefix || layer < 0 || layer >= (int) b.layers.size())
+                    continue;
+                int size = 0;
+                juce::String error;
+                if (auto* bytes = FactoryKeySamples::getNamedResource(id.toRawUTF8(), size))
+                    if (auto s = Sample::load(std::make_unique<juce::MemoryInputStream>(bytes, (size_t) size, false), b.name, error))
+                        b.layers[(size_t) layer].push_back({ parts[2].getIntValue(), s });
+            }
+        }
         return banks;
+    }
+    const std::vector<FactoryBank>& factoryBanks()
+    {
+        static const auto banks = loadFactoryBanks();
+        return banks;
+    }
+    juce::StringArray soundChoices()
+    {
+        juce::StringArray names { "User Sample" };
+        for (auto& b : factoryBanks())
+            names.add(b.name);
+        return names;
     }
     juce::String percentText(float v) { return juce::String(juce::roundToInt(v * 100.0f)) + "%"; }
     juce::String secondsText(float v) { return v < 1.0f ? juce::String(juce::roundToInt(v * 1000.0f)) + " ms" : juce::String(v, 2) + " s"; }
@@ -37,8 +84,8 @@ const char* KeySampler::xmlTypeName = "hachiSampler";
 
 KeySampler::KeySampler(te::PluginCreationInfo info) : EffectPlugin(info)
 {
-    factoryKeys(); // Decode once, before the audio callback can play a voice.
-    sound = addChoice("soundBank", "Sound", { "User Sample", "Upright Piano", "FM Electric Piano" }, 0, "Sample");
+    factoryBanks(); // Decode once, before the audio callback can play a voice.
+    sound = addChoice("soundBank", "Sound", soundChoices(), 0, "Sample");
     root      = addKnob("root", "Root", { 0.0f, 127.0f, 1.0f }, 60.0f,
                         [](float v) { return juce::MidiMessage::getMidiNoteName(juce::roundToInt(v), true, true, 4); }, "Sample");
     fine      = addKnob("fine", "Fine", { -100.0f, 100.0f, 1.0f }, 0.0f, [](float v) { return signedText(v, 0, " ct"); }, "Sample");
@@ -146,7 +193,10 @@ bool KeySampler::useRecording(Sample::Ptr sample, juce::String& error)
 Sample::Ptr KeySampler::getSample() const
 {
     const int bank = choiceOf(*sound);
-    return bank == 0 ? slot.get() : factoryKeys().samples[bank == 1 ? 0 : 2][2];
+    if (bank == 0)
+        return slot.get();
+    auto* zone = factoryBanks()[(size_t) bank - 1].zoneFor(0, 60);
+    return zone != nullptr ? zone->sample : nullptr;
 }
 
 bool KeySampler::detectRoot()
@@ -209,9 +259,15 @@ void KeySampler::playKey(int note, bool on)
 void KeySampler::noteOn(int note, int vel)
 {
     const int bank = choiceOf(*sound);
-    const int key = juce::jlimit(0, 5, juce::roundToInt((note - 36) / 12.0));
-    const int layer = bank == 1 ? (vel <= 80 ? 0 : 1) : (vel <= 69 ? 2 : vel <= 109 ? 3 : 4);
-    auto sample = bank == 0 ? slot.get() : factoryKeys().samples[(size_t) layer][(size_t) key];
+    Sample::Ptr sample = slot.get();
+    double sampleRoot = root->getCurrentValue();
+    if (bank > 0)
+    {
+        auto& b = factoryBanks()[(size_t) bank - 1];
+        auto* zone = b.zoneFor(b.layerFor(vel), note);
+        sample = zone != nullptr ? zone->sample : nullptr;
+        sampleRoot = zone != nullptr ? zone->root : 60;
+    }
     if (sample == nullptr)
         return;
     Voice* voice = nullptr;
@@ -228,8 +284,7 @@ void KeySampler::noteOn(int note, int vel)
     v.sample = sample;
     v.note = note;
     v.pos = (double) start->getCurrentValue() * sample->audio.getNumSamples();
-    const int factoryRoot = 36 + key * 12 + (layer == 1 && key == 2 ? 3 : 0);
-    const double semis = (double) note - (bank == 0 ? root->getCurrentValue() : (float) factoryRoot) - fine->getCurrentValue() / 100.0;
+    const double semis = (double) note - sampleRoot - fine->getCurrentValue() / 100.0;
     v.step = sample->rate / sampleRate * std::pow(2.0, semis / 12.0);
     const float sens = velocity->getCurrentValue();
     v.gain = 1.0f - sens + sens * (float) vel / 127.0f;

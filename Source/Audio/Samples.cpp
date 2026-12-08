@@ -116,20 +116,22 @@ void InputRecorder::start(int firstChannel, int numChannels, double maxSeconds)
 {
     {
         const juce::ScopedLock lock(devices.deviceManager.getAudioCallbackLock());
-        first = firstChannel;
-        count = juce::jlimit(1, 2, numChannels);
-        fifo.reset();
-        recording = true;
+        recording = false;
     }
-    maxLength = (int) (maxSeconds * deviceRate.load());
-    taken.setSize(count, maxLength, false, true);
+    captureRate = deviceRate.load();
+    first = juce::jmax(0, firstChannel);
+    count = juce::jlimit(1, 2, numChannels);
+    taken.setSize(count, juce::jmax(1, (int) (maxSeconds * captureRate)));
+    taken.clear();
     takenLength = 0;
+    rateChanged = false;
+    recording = true;
     startTimerHz(30);
 }
 
 double InputRecorder::getSeconds() const
 {
-    return takenLength / deviceRate.load();
+    return takenLength.load() / captureRate;
 }
 
 Sample::Ptr InputRecorder::stop(const juce::String& name)
@@ -139,7 +141,6 @@ Sample::Ptr InputRecorder::stop(const juce::String& name)
         recording = false;
     }
     stopTimer();
-    drain();
     level = 0.0f;
 
     // Trim the silence before the first sound (-50 dB), keeping 5 ms ahead of it.
@@ -154,7 +155,7 @@ Sample::Ptr InputRecorder::stop(const juce::String& name)
             break;
         ++start;
     }
-    start = juce::jmax(0, start - (int) (0.005 * deviceRate.load()));
+    start = juce::jmax(0, start - (int) (0.005 * captureRate));
     const int length = takenLength - start;
     if (length <= 0)
         return nullptr;
@@ -163,7 +164,7 @@ Sample::Ptr InputRecorder::stop(const juce::String& name)
         out.copyFrom(ch, 0, taken, ch, start, length);
     taken.setSize(1, 1);
     takenLength = 0;
-    return Sample::fromBuffer(std::move(out), deviceRate.load(), name);
+    return Sample::fromBuffer(std::move(out), captureRate, name);
 }
 
 void InputRecorder::onAudioInput(const float* const* input, int numInputs, int frames, double sampleRate)
@@ -171,51 +172,36 @@ void InputRecorder::onAudioInput(const float* const* input, int numInputs, int f
     deviceRate = sampleRate;
     if (!recording.load())
         return;
+    if (sampleRate != captureRate)
+    {
+        rateChanged = true;
+        return;
+    }
+    if (rateChanged.load())
+        return;
+
+    const int position = takenLength.load(std::memory_order_relaxed);
+    const int length = juce::jmin(frames, taken.getNumSamples() - position);
+    if (length <= 0)
+        return;
     float peak = 0.0f;
-    int s1, n1, s2, n2;
-    fifo.prepareToWrite(frames, s1, n1, s2, n2);
     for (int ch = 0; ch < count; ++ch)
     {
         const int source = first + ch;
-        const float* in = source < numInputs ? input[source] : nullptr;
-        if (in == nullptr)
+        if (const float* in = source < numInputs ? input[source] : nullptr)
         {
-            if (n1 > 0) ring.clear(ch, s1, n1);
-            if (n2 > 0) ring.clear(ch, s2, n2);
-            continue;
+            taken.copyFrom(ch, position, in, length);
+            peak = juce::jmax(peak, juce::FloatVectorOperations::findMaximum(in, length),
+                              -juce::FloatVectorOperations::findMinimum(in, length));
         }
-        if (n1 > 0) ring.copyFrom(ch, s1, in, n1);
-        if (n2 > 0) ring.copyFrom(ch, s2, in + n1, n2);
-        peak = juce::jmax(peak, juce::FloatVectorOperations::findMaximum(in, frames),
-                          -juce::FloatVectorOperations::findMinimum(in, frames));
     }
-    fifo.finishedWrite(n1 + n2);
+    takenLength.store(position + length, std::memory_order_release);
     level = juce::jmax(peak, level.load() * 0.9f);
-}
-
-void InputRecorder::drain()
-{
-    int s1, n1, s2, n2;
-    const int ready = fifo.getNumReady();
-    fifo.prepareToRead(ready, s1, n1, s2, n2);
-    auto copy = [&](int from, int n)
-    {
-        n = juce::jmin(n, maxLength - takenLength);
-        if (n <= 0)
-            return;
-        for (int ch = 0; ch < taken.getNumChannels(); ++ch)
-            taken.copyFrom(ch, takenLength, ring, ch, from, n);
-        takenLength += n;
-    };
-    copy(s1, n1);
-    copy(s2, n2);
-    fifo.finishedRead(n1 + n2);
 }
 
 void InputRecorder::timerCallback()
 {
-    drain();
-    if (takenLength >= maxLength && recording.load())
+    if ((takenLength.load() >= taken.getNumSamples() || rateChanged.load()) && recording.load())
     {
         stopTimer();
         if (onLimitReached)
