@@ -542,6 +542,8 @@ void TrackLanes::mouseDown(const juce::MouseEvent& e)
         return;
     }
 
+    automationRange = {};
+    repaint();
     dragHit = findHit(e.position);
     dragActive = false;
     dragCopy = false;
@@ -725,6 +727,13 @@ std::function<bool(Arrangement&)> TrackLanes::editForDrag(const juce::MouseEvent
 
 void TrackLanes::mouseDrag(const juce::MouseEvent& e)
 {
+    if (selectingAutomationRange)
+    {
+        automationRange.cursor = std::max<juce::int64>(0, snapped(view.sampleAt(e.position.x), e.mods));
+        repaint();
+        return;
+    }
+
     if (autoDrag.param != nullptr)
     {
         auto& param = *autoDrag.param;
@@ -776,6 +785,12 @@ void TrackLanes::mouseDrag(const juce::MouseEvent& e)
 
 void TrackLanes::mouseUp(const juce::MouseEvent& e)
 {
+    if (selectingAutomationRange)
+    {
+        selectingAutomationRange = false;
+        return;
+    }
+
     if (autoDrag.param != nullptr)
     {
         autoDrag = {};
@@ -1075,7 +1090,8 @@ void TrackLanes::mouseDoubleClick(const juce::MouseEvent& e)
     if (const int track = trackAtY(e.position.y), lane = laneAtY(track, e.position.y); lane >= 0)
     {
         auto* param = engine.getLaneTarget(track, lane);
-        if (param == nullptr)
+        if (param == nullptr || e.mods.isShiftDown()
+            || (midiWriteButton(track).contains(e.position) && engine.getMidiAssignment(engine.getLaneKey(track, lane))))
             return;
         auto& um = project.getEdit().getUndoManager();
         const auto shape = Automation::shapeOf(*param);
@@ -1183,6 +1199,63 @@ namespace
     }
 }
 
+te::AutomatableParameter* TrackLanes::automationRangeTarget() const
+{
+    if (engine.getEdit() == nullptr || automationRange.editState != engine.getEdit()->state
+        || automationRange.track < 0 || automationRange.key.isEmpty() || engine.getShownLane(automationRange.track) != automationRange.lane
+        || !engine.areLanesOpen(automationRange.track)
+        || engine.getLaneKey(automationRange.track, automationRange.lane) != automationRange.key)
+        return nullptr;
+    return engine.getLaneTarget(automationRange.track, automationRange.lane);
+}
+
+bool TrackLanes::canCopyAutomationRange() const
+{
+    return automationRange.anchor != automationRange.cursor && automationRangeTarget() != nullptr;
+}
+
+bool TrackLanes::canPasteAutomationRange() const
+{
+    return !copiedAutomation.empty() && automationRangeTarget() != nullptr
+        && copiedAutomationRange.editState == automationRange.editState
+        && copiedAutomationRange.track == automationRange.track
+        && copiedAutomationRange.lane == automationRange.lane && copiedAutomationRange.key == automationRange.key;
+}
+
+bool TrackLanes::copyAutomationRange()
+{
+    if (!canCopyAutomationRange())
+        return false;
+    const auto [start, end] = std::minmax(automationRange.anchor, automationRange.cursor);
+    copiedAutomation = Automation::copyRange(*automationRangeTarget(), engine.toTime(start).inSeconds(), engine.toTime(end).inSeconds());
+    copiedAutomationRange = automationRange;
+    return true;
+}
+
+bool TrackLanes::pasteAutomationRange()
+{
+    if (!canPasteAutomationRange() || engine.getState() == AudioEngine::State::Recording)
+        return false;
+    auto& parameter = *automationRangeTarget();
+    const auto position = std::max<juce::int64>(0, engine.getPosition());
+    const double start = engine.toTime(position).inSeconds();
+    const double end = start + copiedAutomation.back().offset;
+    auto& undo = project.getEdit().getUndoManager();
+    undo.beginNewTransaction("Paste automation range");
+    Automation::replaceRange(parameter, start, end, copiedAutomation, parameter.getCurrentBaseValue(), undo);
+    undo.beginNewTransaction();
+    project.markDirty();
+    automationRange.anchor = position;
+    automationRange.cursor = engine.toSamples(te::TimePosition::fromSeconds(end));
+    repaint();
+    return true;
+}
+
+juce::Rectangle<float> TrackLanes::midiWriteButton(int track) const
+{
+    return laneRow(track).removeFromTop(22.0f).removeFromRight(69.0f).reduced(4.0f, 2.0f);
+}
+
 void TrackLanes::paintLane(juce::Graphics& g, int track, int lane)
 {
     const auto row = laneRow(track);
@@ -1210,6 +1283,17 @@ void TrackLanes::paintLane(juce::Graphics& g, int track, int lane)
     else
         paintCurve(g, *param, shape, area);
 
+    if (automationRange.track == track && automationRange.lane == lane && canCopyAutomationRange())
+    {
+        const float left = view.xFor(std::min(automationRange.anchor, automationRange.cursor));
+        const float right = view.xFor(std::max(automationRange.anchor, automationRange.cursor));
+        const auto selected = row.getIntersection({ left, row.getY(), right - left, row.getHeight() });
+        g.setColour(kAutomationColour.withAlpha(0.20f));
+        g.fillRect(selected);
+        g.setColour(kAutomationColour.withAlpha(0.7f));
+        g.drawRect(selected);
+    }
+
     // A control that does nothing with the current settings (Time while Sync is on).
     if (auto* effect = dynamic_cast<EffectPlugin*>(param->getPlugin()); effect != nullptr && !effect->isControlActive(*param))
     {
@@ -1219,6 +1303,41 @@ void TrackLanes::paintLane(juce::Graphics& g, int track, int lane)
         g.setFont(Theme::font(11.0f, true));
         g.drawText(param->getParameterName() + " has no effect with " + effect->getName() + "'s current settings",
                    row.reduced(10.0f, 0.0f), juce::Justification::centredRight, true);
+    }
+    const auto key = engine.getLaneKey(track, lane);
+    if (engine.getMidiAssignment(key))
+    {
+        const auto button = midiWriteButton(track);
+        const bool armed = engine.isMidiLaneArmed(key);
+        const auto preview = engine.getMidiWritePreview(key);
+        if (preview)
+        {
+            const auto xForSeconds = [this](double seconds)
+            {
+                return view.xFor(engine.toSamples(te::TimePosition::fromSeconds(seconds)));
+            };
+            juce::Graphics::ScopedSaveState clipToLane(g);
+            g.reduceClipRegion(row.getSmallestIntegerContainer());
+            juce::Path path;
+            float y = yForValue(shape, preview->points.front().value, area);
+            path.startNewSubPath(xForSeconds(preview->start), y);
+            for (const auto& point : preview->points)
+            {
+                const auto x = xForSeconds(preview->start + point.offset);
+                if (shape.states)
+                    path.lineTo(x, y);
+                y = yForValue(shape, point.value, area);
+                path.lineTo(x, y);
+            }
+            path.lineTo(xForSeconds(preview->end), y);
+            g.setColour(Theme::record);
+            g.strokePath(path, juce::PathStrokeType(2.0f));
+        }
+        g.setColour(armed ? Theme::record : Theme::control);
+        g.fillRoundedRectangle(button, 4.0f);
+        g.setColour(Theme::text);
+        g.setFont(Theme::font(10.0f, true));
+        g.drawText(preview ? "Writing" : armed ? "Write" : "Read", button, juce::Justification::centred);
     }
 }
 
@@ -1350,12 +1469,29 @@ void TrackLanes::laneMouseDown(const juce::MouseEvent& e, int track, int lane)
         AutomationMenus::chooseLaneTarget(engine, project, track, lane, nullptr);
         return;
     }
+    const auto key = engine.getLaneKey(track, lane);
+    if (automationRangeTarget() != param || !e.mods.isPopupMenu())
+        automationRange = { project.getEdit().state, key, track, lane };
     if (e.mods.isPopupMenu())
     {
         showLaneMenu(track, lane);
         return;
     }
 
+    if (engine.getMidiAssignment(key) && midiWriteButton(track).contains(e.position))
+    {
+        engine.setMidiLaneArmed(track, lane, !engine.isMidiLaneArmed(key));
+        repaint();
+        return;
+    }
+    if (e.mods.isShiftDown())
+    {
+        automationRange.anchor = automationRange.cursor = std::max<juce::int64>(0, snapped(view.sampleAt(e.position.x), e.mods));
+        selectingAutomationRange = true;
+        repaint();
+        return;
+    }
+    repaint();
     auto& um = project.getEdit().getUndoManager();
     const auto shape = Automation::shapeOf(*param);
     const auto time = engine.toTime(std::max<juce::int64>(0, snapped(view.sampleAt(e.position.x), e.mods)));
@@ -1453,6 +1589,16 @@ void TrackLanes::showLaneMenu(int track, int lane)
     menu.addItem(3, "Empty This Lane");
     menu.addSeparator();
     menu.addItem(4, "Hide Automation Lanes");
+    menu.addSeparator();
+    menu.addItem(5, "Copy Automation Range (Shift-drag to select)", canCopyAutomationRange());
+    menu.addItem(6, "Paste Automation at Playhead",
+                 canPasteAutomationRange() && engine.getState() != AudioEngine::State::Recording);
+    const auto key = engine.getLaneKey(track, lane);
+    if (const auto assignment = engine.getMidiAssignment(key))
+    {
+        const auto mode = assignment->writeMode == AudioEngine::MidiWriteMode::Touch ? "Touch" : "Latch";
+        menu.addItem(7, engine.isMidiLaneArmed(key) ? "Switch to Read" : "Arm Write (" + juce::String(mode) + ")");
+    }
     menu.showMenuAsync(juce::PopupMenu::Options(),
                        [safe = juce::Component::SafePointer<TrackLanes>(this), track, lane](int result)
     {
@@ -1476,6 +1622,12 @@ void TrackLanes::showLaneMenu(int track, int lane)
             AutomationMenus::assign(eng, safe->project, track, lane, {});
         else if (result == 4)
             eng.setLanesOpen(track, false);
+        else if (result == 5)
+            safe->copyAutomationRange();
+        else if (result == 6)
+            safe->pasteAutomationRange();
+        else if (result == 7)
+            eng.setMidiLaneArmed(track, lane, !eng.isMidiLaneArmed(eng.getLaneKey(track, lane)));
         safe->repaint();
     });
 }

@@ -195,6 +195,9 @@ void AudioEngine::setLane(int track, int lane, const juce::String& key)
     if (old == key)
         return;
 
+    setMidiLaneArmed(track, lane, false);
+    if (const int other = findLane(track, key); other >= 0)
+        setMidiLaneArmed(track, other, false);
     auto& um = edit->getUndoManager();
     um.beginNewTransaction(key.isEmpty() ? "Empty automation lane" : "Automation lane");
     if (const int other = findLane(track, key); other >= 0)
@@ -267,4 +270,147 @@ void AudioEngine::adoptAutomation(int track)
         if (getLaneTarget(track, getShownLane(track)) == nullptr)
             setShownLane(track, firstAdopted);
     }
+}
+
+namespace
+{
+    // A trimmed Bézier segment cannot always be represented by one Tracktion curve handle.
+    // Sample only the trimmed piece, subdividing until linear interpolation follows it.
+    template<class Evaluate, class Append>
+    void sampleTrimmedCurve(double start, double end, float left, float right, float tolerance,
+                            const Evaluate& evaluate, const Append& append, int depth = 0)
+    {
+        const double middle = (start + end) * 0.5;
+        const float value = evaluate(middle);
+        const auto error = [&](double at, float expected) { return std::abs(evaluate(at) - expected); };
+        if (depth == 10 || (std::abs(value - std::lerp(left, right, 0.5f)) <= tolerance
+                           && error(std::lerp(start, end, 0.25), std::lerp(left, right, 0.25f)) <= tolerance
+                           && error(std::lerp(start, end, 0.75), std::lerp(left, right, 0.75f)) <= tolerance))
+            return;
+
+        sampleTrimmedCurve(start, middle, left, value, tolerance, evaluate, append, depth + 1);
+        append(middle, value);
+        sampleTrimmedCurve(middle, end, value, right, tolerance, evaluate, append, depth + 1);
+    }
+}
+
+std::vector<Automation::RangePoint> Automation::copyRange(te::AutomatableParameter& param, double start, double end)
+{
+    auto& curve = param.getCurve();
+    const auto time = [](double seconds) { return te::TimePosition::fromSeconds(seconds); };
+    const float fallback = param.getCurrentBaseValue();
+    if (shapeOf(param).states)
+    {
+        std::vector<RangePoint> points { { 0.0, fallback, 0.f } };
+        float last = fallback;
+        for (const auto& block : blocks(param))
+        {
+            if (block.start <= start)
+                points.front().value = block.value;
+            else if (block.start < end)
+                points.push_back({ block.start - start, block.value, 0.f });
+            if (block.start < end)
+                last = block.value;
+        }
+        points.push_back({ end - start, last, 0.f });
+        return points;
+    }
+    const auto valueAt = [&](double seconds) { return curve.getValueAt(time(seconds), fallback); };
+    const auto tolerance = std::max(1.0e-7f, param.getValueRange().getLength() * 0.0001f);
+    const int firstIndex = curve.indexBefore(time(start));
+    const bool startsOnPoint = firstIndex >= 0 && curve.getPointTime(firstIndex) == time(start);
+    std::vector<RangePoint> points { { 0.0, startsOnPoint ? curve.getPointValue(firstIndex) : valueAt(start), 0.f } };
+    const auto append = [&](double seconds, float value) { points.push_back({ seconds - start, value, 0.f }); };
+    for (int i = std::max(0, firstIndex); i < curve.getNumPoints(); ++i)
+    {
+        const double first = curve.getPointTime(i).inSeconds();
+        if (first >= end)
+            break;
+        if (first > start)
+            append(first, curve.getPointValue(i));
+        if (i + 1 >= curve.getNumPoints() || curve.getPointCurve(i) == 0.f)
+            continue;
+        const double next = curve.getPointTime(i + 1).inSeconds();
+        const double left = std::max(start, first), right = std::min(end, next);
+        if (right > left)
+        {
+            if (first == left && next == right)
+                points.back().curve = curve.getPointCurve(i);
+            else
+                sampleTrimmedCurve(left, right, left == first ? curve.getPointValue(i) : valueAt(left),
+                                   right == next ? curve.getPointValue(i + 1) : valueAt(right), tolerance, valueAt, append);
+        }
+    }
+    append(end, valueAt(end));
+    return points;
+}
+
+void Automation::replaceRange(te::AutomatableParameter& param, double start, double end,
+                              const std::vector<RangePoint>& points, float fallback, juce::UndoManager& undo)
+{
+    if (end <= start || points.empty())
+        return;
+    auto& curve = param.getCurve();
+    const auto time = [](double seconds) { return te::TimePosition::fromSeconds(seconds); };
+    if (shapeOf(param).states)
+    {
+        auto states = curve.getNumPoints() > 0 ? blocks(param) : std::vector<Block> { { 0.0, fallback } };
+        float right = fallback;
+        for (const auto& block : states)
+            if (block.start <= end)
+                right = block.value;
+        std::erase_if(states, [&](const Block& block) { return block.start >= start && block.start <= end; });
+        for (const auto& point : points)
+            if (start + point.offset < end)
+                states.push_back({ start + point.offset, point.value });
+        states.push_back({ end, right });
+        writeBlocks(param, std::move(states), &undo);
+        return;
+    }
+
+    const double edge = std::min(0.000001, (end - start) * 0.25);
+    const auto before = time(std::max(0.0, start - edge));
+    const auto after = time(end);
+    const auto left = curve.getValueAt(before, fallback);
+    const auto right = curve.getValueAt(after, fallback);
+    const int leadingSegment = curve.indexBefore(before);
+    const int followingSegment = curve.indexBefore(after);
+    const bool exactEnd = followingSegment >= 0 && curve.getPointTime(followingSegment) == after;
+    const auto valueAt = [&](double seconds) { return curve.getValueAt(time(seconds), fallback); };
+    const auto tolerance = std::max(1.0e-7f, param.getValueRange().getLength() * 0.0001f);
+    std::vector<RangePoint> boundaryPoints;
+    const auto append = [&](double seconds, float value) { boundaryPoints.push_back({ seconds, value, 0.f }); };
+    bool lineariseLeading = false;
+    if (start > 0.0 && leadingSegment >= 0 && leadingSegment + 1 < curve.getNumPoints()
+        && curve.getPointCurve(leadingSegment) != 0.f)
+    {
+        const auto first = curve.getPointTime(leadingSegment).inSeconds();
+        if (first < before.inSeconds())
+        {
+            sampleTrimmedCurve(first, before.inSeconds(), curve.getPointValue(leadingSegment), left,
+                               tolerance, valueAt, append);
+            lineariseLeading = true;
+        }
+    }
+    if (!exactEnd && followingSegment >= 0 && followingSegment + 1 < curve.getNumPoints()
+        && curve.getPointCurve(followingSegment) != 0.f)
+    {
+        const auto next = curve.getPointTime(followingSegment + 1).inSeconds();
+        sampleTrimmedCurve(end, next, right, curve.getPointValue(followingSegment + 1), tolerance, valueAt, append);
+    }
+
+    if (lineariseLeading)
+        curve.setCurveValue(leadingSegment, 0.f, &undo);
+    for (int i = curve.getNumPoints(); --i >= 0;)
+        if (const double at = curve.getPointTime(i).inSeconds(); at >= start && at < end)
+            curve.removePoint(i, &undo);
+
+    if (start > 0.0 && (leadingSegment < 0 || curve.getPointTime(leadingSegment) != before))
+        curve.addPoint(before, left, 0.f, &undo);
+    for (const auto& point : points)
+        curve.addPoint(time(std::min(end - edge, start + point.offset)), point.value, point.curve, &undo);
+    if (!exactEnd)
+        curve.addPoint(after, right, 0.f, &undo);
+    for (const auto& point : boundaryPoints)
+        curve.addPoint(time(point.offset), point.value, 0.f, &undo);
 }

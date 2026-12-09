@@ -35,6 +35,12 @@ namespace
             assigned.onClick = [this] { showAssignments(); };
             addAndMakeVisible(assigned);
 
+            writeMode.addItem("Latch", 1);
+            writeMode.addItem("Touch", 2);
+            writeMode.setSelectedId(1, juce::dontSendNotification);
+            writeMode.setTooltip("Automation write mode for the next MIDI assignment");
+            addChildComponent(writeMode);
+
             status.setColour(juce::Label::textColourId, Theme::textDim);
             status.setFont(Theme::font(12.0f));
             addAndMakeVisible(status);
@@ -60,6 +66,8 @@ namespace
             auto r = getLocalBounds().reduced(6, 4);
             learn.setBounds(r.removeFromLeft(92));
             assigned.setBounds(r.removeFromRight(76));
+            if (learning)
+                writeMode.setBounds(r.removeFromLeft(76).withTrimmedLeft(4));
             r.removeFromLeft(8);
             status.setBounds(r);
         }
@@ -93,6 +101,8 @@ namespace
                 status.setText({}, juce::dontSendNotification);
                 startTimerHz(4);
             }
+            writeMode.setVisible(learning);
+            resized();
             learn.setToggleState(learning, juce::dontSendNotification);
             learn.setButtonText(learning ? "Learning..." : "MIDI Learn");
         }
@@ -140,7 +150,9 @@ namespace
                                juce::dontSendNotification);
                 return;
             }
-            engine.assignMidi(AudioEngine::parameterKey(*touched), channel, controller);
+            engine.assignMidi(AudioEngine::parameterKey(*touched), channel, controller,
+                              writeMode.getSelectedId() == 2 ? AudioEngine::MidiWriteMode::Touch
+                                                            : AudioEngine::MidiWriteMode::Latch);
             status.setText(touched->getParameterName() + " follows CC " + juce::String(controller)
                                + " on channel " + juce::String(channel) + ". Touch another control, or stop learning.",
                            juce::dontSendNotification);
@@ -207,6 +219,7 @@ namespace
         AudioEngine& engine;
         juce::TextButton learn { "MIDI Learn" }, assigned { "MIDI" };
         juce::Label status;
+        juce::ComboBox writeMode;
         bool learning = false;
         double learnStarted = 0;
         std::map<te::AutomatableParameter*, float> values;

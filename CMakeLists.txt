@@ -151,6 +151,7 @@ target_sources(HachiStudioTests PRIVATE
     Source/Audio/AudioEngine.cpp
     Source/Audio/LinuxAudioDevices.cpp
     Source/Audio/Effects.cpp
+    Source/Audio/NoiseGenerator.cpp
     Source/Audio/EffectTypes.cpp
     Source/Audio/Presets.cpp
     Source/Audio/AutomationLanes.cpp

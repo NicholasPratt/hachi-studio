@@ -2,6 +2,7 @@
 
 #include "Widgets.h"
 #include "Shortcuts.h"
+#include "ZoomScrollBar.h"
 #include "../Project/Project.h"
 
 /**
@@ -9,15 +10,18 @@
 
     Mouse:
       click empty space        add a note (then drag to set its length)
-      drag a note              move it in time and pitch
+      drag a note              move it in time and pitch (a label shows where it is going)
       drag a note's right end  change its length
       double-click a note      delete it (or select it and press Delete)
       right-click a note       select it and open its edit menu
       right-drag               select notes in a rectangle (Shift adds to the selection)
       click a key              play that note on the track (drag to play others)
-      wheel                    scroll the keyboard; hold Cmd while dragging for free placement
+      wheel                    scroll up and down (Shift: along the clip); hold Cmd while dragging for free placement
+      Cmd-wheel or pinch       zoom in time; over the keyboard, Cmd-wheel makes the rows taller or shorter
+      scroll bars              as in the arrangement: drag an end to zoom, double-click to fit
 
-    The grid selector controls snapping and quantize. Each gesture is one undo step in the Edit's undo history.
+    The grid selector controls snapping and quantize. The key and scale shade the notes in the
+    scale, and Fold hides the rows of the others. Each gesture is one undo step in the Edit's undo history.
 */
 class PianoRoll : public juce::Component,
                   private juce::Timer
@@ -56,11 +60,29 @@ public:
     void mouseUp(const juce::MouseEvent&) override;
     void mouseDoubleClick(const juce::MouseEvent&) override;
     void mouseMove(const juce::MouseEvent&) override;
+    void mouseExit(const juce::MouseEvent&) override;
     void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    void mouseMagnify(const juce::MouseEvent&, float scale) override;
     bool keyPressed(const juce::KeyPress&) override;
 
-    static constexpr int kKeyboardWidth = 44, kHeaderHeight = 26, kRowHeight = 9, kExpressionHeight = 76;
-    static constexpr int kMinHeight = 200, kMaxHeight = kHeaderHeight + kExpressionHeight + 128 * kRowHeight;   // every note
+    /** Where things are drawn: a note's row (its top edge), a beat across the clip, a velocity or
+        controller value in the lane below the notes. */
+    float yForNote(int note) const;
+    float xForBeat(double beat) const;
+    float yForValue(int value) const;
+
+    /** The visible part of the clip, in the clip's content beats. */
+    juce::Range<double> viewBeats() const;
+    /** Shows these content beats (limited to the clip); the whole clip shows it all again. */
+    void setViewBeats(double start, double length);
+    int getRowHeight() const { return rowHeight; }
+    void setRowHeight(int height);
+
+    static constexpr int kKeyboardWidth = 64, kHeaderHeight = 26, kRulerHeight = 16, kExpressionHeight = 76;
+    static constexpr int kDefaultRowHeight = 12, kMinRowHeight = 5, kMaxRowHeight = 30;
+    static constexpr int kMinHeight = 200;
+    static constexpr int kMaxHeight = kHeaderHeight + kRulerHeight + kExpressionHeight + ZoomScrollBar::kHeight
+                                    + 128 * kDefaultRowHeight;   // every note
 
 private:
     te::MidiClip* clip() const { return project.getMidiClip(clipId); }
@@ -72,17 +94,21 @@ private:
     void pressKey(float y);   // plays the key at this height, releasing any other
     void releaseKey();
     int controllerNumber() const { return expression.getSelectedId() - 2; }
-    float yForValue(int value) const;
     int valueAtY(float y) const;
     void paintExpression(juce::Graphics&, te::MidiClip&);
+    void paintKeyboard(juce::Graphics&);
+    void paintRuler(juce::Graphics&, te::MidiClip&);
+    void paintDragLabel(juce::Graphics&);
     void expressionMouseDown(const juce::MouseEvent&);
     void editExpression(const juce::MouseEvent&);
     te::MidiControllerEvent* controllerAt(juce::Point<float>) const;
-    juce::Range<double> visibleBeats() const;   // content beats from the clip's start to its end
-    float xForBeat(double beat) const;
+    juce::Range<double> clipBeats() const;   // content beats from the clip's start to its end
     double beatAtX(float x) const;
     int noteAtY(float y) const;
-    float yForNote(int note) const;
+    int rowOf(int note) const;   // the row showing this note, or the one it would be next to
+    double songBeatOffset() const;   // song beat minus content beat
+    juce::String positionText(double contentBeat) const;   // bar.beat.sixteenth in the song
+    juce::String lengthText(double beats) const;
     double snap(double beat, const juce::ModifierKeys&) const;
     juce::Rectangle<float> noteBounds(const te::MidiNote&) const;
     te::MidiNote* noteAt(juce::Point<float>, bool& onRightEdge) const;
@@ -102,18 +128,44 @@ private:
     void pasteNotes(double beat);
     void quantizeNotes();
     void centreOnNotes();
+    void fitNotes();
+    void updateRows();   // after the key, Fold or the clip's notes change
+    void updateScrollBars();
+    void scrollRows(int top);
+    void zoomTime(float x, double factor);
+    void zoomRows(float y, double factor);
+    void keyChanged();   // the key or scale menu changed
+    void loadKey();      // shows the song's key
+    double minViewLength() const;
+    void setDragLabel(juce::String name, juce::String detail, juce::Point<float> at);
 
     AudioEngine& engine;
     Project& project;
     juce::int64 clipId = 0;
-    int topNote = 84;   // highest visible note
+
+    // Vertical layout: the notes shown, top to bottom (all 128, or with Fold only those in the
+    // scale and any the clip uses), the first one visible, and how tall each row is.
+    std::vector<int> rows;
+    int topRow = 127 - 84;
+    int rowHeight = kDefaultRowHeight;
+    int visibleRowCount() const;
+    // Horizontal: the whole clip, unless zoomed in on part of it.
+    bool zoomed = false;
+    double viewStart = 0, viewLength = 4;
+    ZoomScrollBar hScroll, vScroll { true };
+    static constexpr double kTicksPerBeat = 960;   // the horizontal bar's units
+
+    Scales::Key key;
+    int hoverNote = -1;
+    struct DragLabel { juce::String name, detail; juce::Point<float> at; };
+    std::optional<DragLabel> dragLabel;
 
     void updateDrumsButton();
-    juce::TextButton closeButton { "Close" }, drums { "Drum Editor" }, quantize { "Quantize" };
-    juce::ComboBox subdivision, expression;
+    juce::TextButton closeButton { "Close" }, drums { "Drum Editor" }, quantize { "Quantize" }, fold { "Fold" };
+    juce::ComboBox subdivision, expression, keyRoot, keyScale;
 
     // Drag state
-    enum class Drag { None, Move, Resize, Select, Velocity, Controller };
+    enum class Drag { None, Move, Resize, Select, Velocity, Controller, Keys };
     Drag drag = Drag::None;
     juce::ValueTree dragController;
     juce::ValueTree dragNote;   // the note's state: survives the MidiList rebuilding its objects
@@ -134,7 +186,8 @@ private:
     struct Key { int note, track, channel; juce::uint32 pressedAt; bool held; };
     std::vector<Key> keys;
     static constexpr juce::uint32 kMinKeyMs = 100;
-    int heldKey = -1;   // the one under the mouse, or -1
+    int heldKey = -1;   // the one under the mouse (or the note being dragged), or -1
+    void playKey(int note);   // also used to hear a note as it's added or dragged
     void timerCallback() override { releaseKeys(false); }
     void releaseKeys(bool now);   // sends the note-offs that are due, or all of them
     void sendKey(const Key&, bool on);

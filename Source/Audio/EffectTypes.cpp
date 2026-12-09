@@ -1,6 +1,7 @@
 // The list of Hachi Studio's own effects and instruments. A new one is added here, once.
 #include "Effects.h"
 #include "Dynamics.h"
+#include "NoiseGenerator.h"
 #include "EqDeEsser.h"
 #include "Drive.h"
 #include "ChorusEffect.h"
@@ -27,6 +28,7 @@ namespace
 std::vector<EffectPlugin::Type> EffectPlugin::getTypes()
 {
     return {
+        type<NoiseGenerator>("White, coloured and note-pitched Digi noise with a MIDI gate", Kind::Instrument),
         type<BusCrossover>("Splits channel sends by frequency: highs to Bus 1, lows to Bus 2"),
         type<StereoUtility>("Trim, route, invert and adjust stereo width"),
         type<TransientShaper>("Shape the attack and sustain of percussion and instruments"),
@@ -37,7 +39,7 @@ std::vector<EffectPlugin::Type> EffectPlugin::getTypes()
         type<DeEsserEffect>("Tames sibilance: the S and T sounds of a voice"),
         type<DriveEffect>("Pedal and tube drive with tone shaping, EQ and optional speaker cabinets"),
         type<DelayEffect>("Echoes, free or in time with the song"),
-        type<ChorusEffect>("CE-2, Juno and Dimension-style bucket-brigade chorus"),
+        type<ChorusEffect>("Bucket-brigade chorus, flanger and vibrato, analog phaser, tremolo and auto pan"),
         type<DoublerEffect>("Double-tracks a voice: late, detuned, drifting copies, spread wide"),
         type<ReverbEffect>("Rooms, halls, plates and cathedrals, with shimmer"),
         type<SpringReverb>("A vintage spring tank: the boing, drip and dub of an amp's reverb"),
@@ -55,6 +57,7 @@ std::vector<EffectPlugin::Type> EffectPlugin::getTypes()
 void EffectPlugin::registerTypes(te::PluginManager& pm)
 {
     pm.createBuiltInType<BusCrossover>();
+    pm.createBuiltInType<NoiseGenerator>();
     pm.createBuiltInType<StereoUtility>();
     pm.createBuiltInType<TransientShaper>();
     pm.createBuiltInType<GateEffect>();

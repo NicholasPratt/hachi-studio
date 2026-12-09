@@ -268,18 +268,35 @@ int AudioEngine::firstChannelOf(const te::WaveInputDevice& device)
     return (int) device.deviceDescription.getDeviceChannelRange().first;
 }
 
+namespace
+{
+    te::WaveInputDevice* findWaveInputForChannel(const std::vector<te::WaveInputDevice*>& devices, int channel)
+    {
+        for (auto* device : devices)
+        {
+            if (device->getDeviceType() != te::InputDevice::waveDevice || !device->isEnabled())
+                continue;
+            const auto range = device->deviceDescription.getDeviceChannelRange();
+            if ((juce::uint32) channel >= range.first && (juce::uint32) channel < range.second)
+                return device;
+        }
+        return nullptr;
+    }
+
+    auto inputInstanceReferences(te::Edit& edit)
+    {
+        const auto inputs = edit.getAllInputDevices();
+        std::vector<juce::WeakReference<te::InputDeviceInstance>> refs;
+        refs.reserve((size_t) inputs.size());
+        for (auto* input : inputs)
+            refs.emplace_back(input);
+        return refs;
+    }
+}
+
 te::WaveInputDevice* AudioEngine::inputForChannel(int channel) const
 {
-    // The enabled input that carries this channel: a mono input, or a pair containing it.
-    for (auto* device : engine.getDeviceManager().getWaveInputDevices())
-    {
-        if (device->getDeviceType() != te::InputDevice::waveDevice || !device->isEnabled())
-            continue;
-        const auto range = device->deviceDescription.getDeviceChannelRange();
-        if ((juce::uint32) channel >= range.first && (juce::uint32) channel < range.second)
-            return device;
-    }
-    return nullptr;
+    return findWaveInputForChannel(engine.getDeviceManager().getWaveInputDevices(), channel);
 }
 
 std::vector<AudioEngine::Input> AudioEngine::getInputs() const
@@ -390,6 +407,7 @@ void AudioEngine::attachEdit(te::Edit* newEdit, bool freshEdit)
 {
     chordPreview.stop();
     detachMeters();
+    disarmMidiWrites();
     edit = newEdit;
     analysedContext = nullptr;
     for (auto& s : strips)
@@ -658,8 +676,8 @@ void AudioEngine::pullAll()
         p.armed = false;
 
         // The input this track records from, if the Edit already has one assigned.
-        for (auto* instance : edit->getAllInputDevices())
-            if (instance->getTargets().contains(s.track->itemID))
+        for (const auto& ref : inputInstanceReferences(*edit))
+            if (auto* instance = ref.get(); instance != nullptr && instance->getTargets().contains(s.track->itemID) && ref != nullptr)
                 if (auto* device = dynamic_cast<te::WaveInputDevice*>(&instance->getInputDevice()))
                 {
                     p.inputType = (int) (device->deviceDescription.getNumChannels() > 1 ? InputType::Stereo : InputType::Mono);
@@ -696,6 +714,7 @@ void AudioEngine::sync()
     if (edit == nullptr || bouncing)
         return;
 
+    updateMidiWrites();
     for (int t = 0; t < kNumTracks; ++t)
         syncTrack(t);
     syncMaster();
@@ -1108,14 +1127,20 @@ void AudioEngine::syncTransportSettings()
 void AudioEngine::applyInputs()
 {
     inputsDirty = false;
+    // This getter dispatches pending hardware updates, which can replace the playback
+    // context and destroy all of its input instances. Call it before taking any instance refs.
+    const auto waveInputs = engine.getDeviceManager().getWaveInputDevices();
     edit->getTransport().ensureContextAllocated();
 
     for (int t = 0; t < kNumTracks; ++t)
         if (tracks[(size_t) t].midi.load())
             configureTrackMidiInput(t);
 
-    for (auto* instance : edit->getAllInputDevices())
+    for (const auto& ref : inputInstanceReferences(*edit))
     {
+        auto* instance = ref.get();
+        if (instance == nullptr)
+            continue;
         auto& device = instance->getInputDevice();
         const bool isWave = device.getDeviceType() == te::InputDevice::waveDevice;
         const bool isMidi = device.isMidi();
@@ -1134,7 +1159,7 @@ void AudioEngine::applyInputs()
                                    ? (own != nullptr ? &device == own
                                                      : device.getDeviceType() == te::InputDevice::physicalMidiDevice)
                                    : isWave && p.inputType.load() != (int) InputType::Mix
-                                         && inputForChannel(p.inputChannel.load()) == &device;
+                                         && findWaveInputForChannel(waveInputs, p.inputChannel.load()) == &device;
             if (!wants)
                 continue;
             wanted.add(t);
@@ -1143,8 +1168,11 @@ void AudioEngine::applyInputs()
             anyAuto = anyAuto || mode == MonitorMode::Auto;
         }
 
-        for (auto id : instance->getTargets())
+        const auto targets = instance->getTargets();   // May disable and remove a track-owned instance.
+        for (auto id : targets)
         {
+            if (ref == nullptr)
+                break;
             bool keep = false;
             for (int t : wanted)
                 keep = keep || strips[(size_t) t].track->itemID == id;
@@ -1154,15 +1182,19 @@ void AudioEngine::applyInputs()
 
         for (int t : wanted)
         {
+            if (ref == nullptr)
+                break;
             const auto id = strips[(size_t) t].track->itemID;
-            if (!instance->getTargets().contains(id))
+            if (!targets.contains(id))
                 [[maybe_unused]] auto r = instance->setTarget(id, false, nullptr);
-            instance->setRecordingEnabled(id, tracks[(size_t) t].armed.load());
+            if (ref != nullptr)
+                instance->setRecordingEnabled(id, tracks[(size_t) t].armed.load());
         }
 
-        device.setMonitorMode(anyOn ? te::InputDevice::MonitorMode::on
-                              : anyAuto ? te::InputDevice::MonitorMode::automatic
-                                        : te::InputDevice::MonitorMode::off);
+        if (ref != nullptr)
+            device.setMonitorMode(anyOn ? te::InputDevice::MonitorMode::on
+                                  : anyAuto ? te::InputDevice::MonitorMode::automatic
+                                            : te::InputDevice::MonitorMode::off);
     }
 }
 
@@ -1380,19 +1412,23 @@ std::vector<AudioEngine::MidiAssignment> AudioEngine::getMidiAssignments() const
         return out;
     for (const auto& v : edit->state.getChildWithName(kAssignments))
         out.push_back({ v[kParamProp].toString(), juce::jlimit(1, 16, (int) v[kChannelProp]),
-                        juce::jlimit(0, 127, (int) v[kControllerProp]) });
+                        juce::jlimit(0, 127, (int) v[kControllerProp]),
+                        (bool) v.getProperty("touchWrite", false) ? MidiWriteMode::Touch : MidiWriteMode::Latch });
     return out;
 }
 
 std::optional<AudioEngine::MidiAssignment> AudioEngine::getMidiAssignment(const juce::String& key) const
 {
-    for (auto& a : getMidiAssignments())
-        if (a.key == key)
-            return a;
+    if (edit != nullptr && key.isNotEmpty())
+        for (const auto& v : edit->state.getChildWithName(kAssignments))
+            if (v[kParamProp].toString() == key)
+                return MidiAssignment { key, juce::jlimit(1, 16, (int) v[kChannelProp]),
+                    juce::jlimit(0, 127, (int) v[kControllerProp]),
+                    (bool) v.getProperty("touchWrite", false) ? MidiWriteMode::Touch : MidiWriteMode::Latch };
     return std::nullopt;
 }
 
-void AudioEngine::assignMidi(const juce::String& key, int channel, int controller)
+void AudioEngine::assignMidi(const juce::String& key, int channel, int controller, MidiWriteMode writeMode)
 {
     if (edit == nullptr || key.isEmpty())
         return;
@@ -1410,6 +1446,7 @@ void AudioEngine::assignMidi(const juce::String& key, int channel, int controlle
     v.setProperty(kParamProp, key, nullptr);
     v.setProperty(kChannelProp, channel, nullptr);
     v.setProperty(kControllerProp, controller, nullptr);
+    v.setProperty("touchWrite", writeMode == MidiWriteMode::Touch, nullptr);
     list.appendChild(v, um);
     um->beginNewTransaction();
 }
@@ -1448,12 +1485,190 @@ void AudioEngine::handleAsyncUpdate()
         triggerAsyncUpdate();
 }
 
+std::optional<AudioEngine::MidiWritePreview> AudioEngine::getMidiWritePreview(const juce::String& key) const
+{
+    const auto it = midiWrites.find(key);
+    if (it == midiWrites.end() || it->second.points.empty())
+        return std::nullopt;
+    const auto& write = it->second;
+    return MidiWritePreview { write.start, write.lastPosition, write.points };
+}
+
+bool AudioEngine::isMidiLaneArmed(const juce::String& key) const
+{
+    return midiWrites.contains(key);
+}
+
+void AudioEngine::setMidiLaneArmed(int track, int lane, bool armed)
+{
+    const auto key = getLaneKey(track, lane);
+    if (const auto existing = midiWrites.find(key); existing != midiWrites.end())
+    {
+        if (!armed)
+        {
+            updateMidiWrites();
+            if (const auto current = midiWrites.find(key); current != midiWrites.end())
+            {
+                finishMidiWrite(current->second);
+                midiWrites.erase(current);
+            }
+        }
+        return;
+    }
+    if (armed)
+        if (const auto assignment = getMidiAssignment(key))
+        {
+            MidiWrite write;
+            write.track = track;
+            write.lane = lane;
+            write.assignment = *assignment;
+            midiWrites.emplace(key, std::move(write));
+            midiWriteWasRolling = getState() != State::Stopped;
+        }
+}
+
+void AudioEngine::finishMidiWrite(MidiWrite& write)
+{
+    if (write.param == nullptr)
+        return;
+    auto& param = *write.param;
+    param.resetRecordingStatus();
+    if (edit != nullptr && getLaneTarget(write.track, write.lane) == &param && !write.points.empty())
+    {
+        // Retain the last received value through the end of the pass.
+        const double end = std::max(write.start + 0.00002, write.lastPosition + 0.00001);
+        write.points.push_back({ end - write.start, write.points.back().value, 0.f });
+        auto& undo = edit->getUndoManager();
+        undo.beginNewTransaction("Record MIDI automation");
+        Automation::replaceRange(param, write.start, end, write.points, write.original, undo);
+        undo.beginNewTransaction();
+        edit->markAsChanged();
+    }
+    write.param = nullptr;
+    write.points.clear();
+}
+
+void AudioEngine::disarmMidiWrites()
+{
+    for (auto& [key, write] : midiWrites)
+        finishMidiWrite(write);
+    midiWrites.clear();
+    midiWriteWasRolling = false;
+}
+
+bool AudioEngine::updateMidiWrites()
+{
+    const bool rolling = getState() != State::Stopped;
+    if (!rolling && midiWriteWasRolling)
+        disarmMidiWrites();
+    midiWriteWasRolling = rolling;
+    if (edit == nullptr || midiWrites.empty())
+        return rolling;
+
+    const double position = std::max(0.0, edit->getTransport().getPosition().inSeconds());
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    for (auto it = midiWrites.begin(); it != midiWrites.end();)
+    {
+        auto& write = it->second;
+        const auto assigned = getMidiAssignment(it->first);
+        if (getLaneKey(write.track, write.lane) != it->first || !assigned
+            || (write.param != nullptr && getLaneTarget(write.track, write.lane) != write.param.get())
+            || assigned->channel != write.assignment.channel || assigned->controller != write.assignment.controller
+            || assigned->writeMode != write.assignment.writeMode)
+        {
+            finishMidiWrite(write);
+            it = midiWrites.erase(it);
+            continue;
+        }
+        if (rolling && write.param != nullptr)
+        {
+            if (position < write.lastPosition)
+            {
+                // End this pass at the wrap, then keep writing from the loop start.
+                const bool wraps = loopOn.load() && hasRange();
+                const auto param = write.param;
+                const float value = write.points.back().value;
+                if (wraps)
+                    write.lastPosition = toTime(punchOut.load()).inSeconds();
+                finishMidiWrite(write);
+                if (wraps && write.assignment.writeMode == MidiWriteMode::Latch)
+                {
+                    write.param = param;
+                    write.original = param->getCurrentBaseValue();
+                    write.start = toTime(punchIn.load()).inSeconds();
+                    write.lastPosition = position;
+                    write.points.push_back({ 0.0, value, 0.f });
+                    param->startRecordingStatus();
+                }
+            }
+            else
+            {
+                write.lastPosition = position;
+                if (write.assignment.writeMode == MidiWriteMode::Touch && now - write.lastMessageMs >= 350.0)
+                    finishMidiWrite(write);
+            }
+        }
+        ++it;
+    }
+    return rolling;
+}
+
 void AudioEngine::handleController(int channel, int controller, int value)
 {
-    for (auto& a : getMidiAssignments())
-        if (a.channel == channel && a.controller == controller)
-            if (auto* param = findParameter(a.key))
-                param->setNormalisedParameter(juce::jlimit(0.0f, 1.0f, (float) value / 127.0f), juce::sendNotification);
+    const bool rolling = updateMidiWrites();
+    const float normalised = juce::jlimit(0.0f, 1.0f, (float) value / 127.0f);
+    for (const auto& assignment : getMidiAssignments())
+    {
+        if (assignment.channel != channel || assignment.controller != controller)
+            continue;
+        auto* param = findParameter(assignment.key);
+        if (param == nullptr)
+            continue;
+        if (const auto it = midiWrites.find(assignment.key); rolling && it != midiWrites.end())
+        {
+            auto& write = it->second;
+            const double position = std::max(0.0, edit->getTransport().getPosition().inSeconds());
+            if (write.param == nullptr)
+            {
+                write.param = param;
+                write.original = param->getCurrentBaseValue();
+                write.start = position;
+                param->startRecordingStatus();
+            }
+            write.lastPosition = position;
+            write.lastMessageMs = juce::Time::getMillisecondCounterHiRes();
+            param->setNormalisedParameter(normalised, juce::sendNotification);
+            const auto point = Automation::RangePoint { position - write.start, param->getCurrentBaseValue(), 0.f };
+            if (!write.points.empty())
+            {
+                const auto previous = write.points.back();
+                if (point.offset <= previous.offset + 0.000001)
+                {
+                    write.points.back().value = point.value;
+                    continue;
+                }
+                if (point.value == previous.value)
+                    continue;
+                // Preserve the held value across pauses between gestures.
+                if (point.offset - previous.offset > 0.05)
+                    write.points.push_back({ point.offset - 0.01, previous.value, 0.f });
+            }
+            write.points.push_back(point);
+        }
+        else
+        {
+            // During Read, the lane's existing automation owns the control.
+            if (rolling && param->hasAutomationPoints())
+            {
+                bool hasLane = false;
+                for (int track = 0; track < kNumTracks && !hasLane; ++track)
+                    hasLane = findLane(track, assignment.key) >= 0;
+                if (hasLane)
+                    continue;
+            }
+            param->setNormalisedParameter(normalised, juce::sendNotification);
+        }
+    }
 }
 
 //==============================================================================
@@ -2011,7 +2226,12 @@ juce::int64 AudioEngine::getPosition() const
 void AudioEngine::setPosition(juce::int64 newPosition)
 {
     if (edit != nullptr)
+    {
+        updateMidiWrites();
+        for (auto& [key, write] : midiWrites)
+            finishMidiWrite(write);
         edit->getTransport().setPosition(toTime(std::max<juce::int64>(0, newPosition)));
+    }
 }
 
 void AudioEngine::setRangeMode(RangeMode mode)
@@ -2036,6 +2256,9 @@ void AudioEngine::stop()
     if (edit == nullptr)
         return;
     const bool wasRolling = getState() != State::Stopped;
+    if (wasRolling)
+        updateMidiWrites();
+    disarmMidiWrites();
     loopRecord = LoopRecord::Off;
     loopWatcher.stopTimer();
     edit->getTransport().stop(false, false);

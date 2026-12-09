@@ -107,6 +107,9 @@ public:
     /** Every file reference of Hachi Studio's effects in an Edit. */
     static std::vector<FileReference> findFileReferences(te::Edit&);
 
+    /** The on-disk preset folder can retain its original name after an effect is renamed. */
+    virtual juce::String getPresetFolderName() const { return getName(); }
+
     // Presets (see Presets.h). A preset keeps every control, the properties named by
     // getPresetProperties(), and copies of the files named by getFileReferences().
 
@@ -265,6 +268,9 @@ public:
     BusLayout getBusses() const override { return BusLayout::singlePassThrough(); }
     int getNumOutputChannelsGivenInputs(int channels) override { return channels; }
     te::AutomatableParameter* getAuxSendCrossover() const override { return cutoff; }
+    void observeCrossoverOutput(int, choc::buffer::ChannelArrayView<float>) override;
+    std::array<float, 2> takePeaks(int output);
+    std::atomic<bool> meterActive { false };
 
     void initialise(const te::PluginInitialisationInfo&) override {}
     void deinitialise() override {}
@@ -272,6 +278,7 @@ public:
 
 private:
     te::AutomatableParameter* cutoff;
+    std::array<std::array<std::atomic<float>, 2>, 3> peaks {};
 };
 
 class GateEffect : public KeyedEffect

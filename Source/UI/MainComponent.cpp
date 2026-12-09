@@ -169,6 +169,14 @@ MainComponent::MainComponent()
     arrange->setInputs(engine.getInputs());
     setSize(1320, 820);
     startTimerHz(30);
+
+    const auto args = juce::JUCEApplicationBase::getCommandLineParameterArray();
+    if (!args.contains("--snapshot") && !args.contains("--diagnose"))
+        juce::MessageManager::callAsync([safe = juce::Component::SafePointer<MainComponent>(this)]
+        {
+            if (safe != nullptr)
+                safe->offerRecovery();
+        });
 }
 
 MainComponent::~MainComponent()
@@ -296,6 +304,7 @@ void MainComponent::timerCallback()
     }
     mixer->tickSpectra();   // also switches the analysers off while the mixer is hidden
 
+    autosaveIfDue();
     transport->tick(project.canRecall(arrange->getSelectedTrack()));
     transport->setDrumPatternsAvailable(selectedDrumSampler() != nullptr);
     transport->setBounceAvailable(engine.getState() == AudioEngine::State::Stopped && !project.getArrangement().isEmpty());
@@ -701,8 +710,8 @@ void MainComponent::perform(int command, Context context)
         case cmdUndo:     if (stopped) project.undo(); break;
         case cmdRedo:     if (stopped) project.redo(); break;
         case cmdCut:      copySelection(); deleteSelection(); break;
-        case cmdCopy:     copySelection(); break;
-        case cmdPaste:    paste(); break;
+        case cmdCopy:     if (!arrange->getLanes().copyAutomationRange()) copySelection(); break;
+        case cmdPaste:    if (!arrange->getLanes().pasteAutomationRange()) paste(); break;
         case cmdDuplicate: duplicateSelection(); break;
         case cmdSplit:    splitSelection(); break;
         case cmdJoin:     if (context == Context::Arrangement) arrange->getLanes().joinSelection(); break;
@@ -836,12 +845,15 @@ juce::PopupMenu MainComponent::getMenuForIndex(int index, const juce::String&)
             m.addSeparator();
             m.addItem(item(cmdCut, editingNotes ? "Cut Notes" : editingSong ? "Cut Chord or Lyric" : "Cut",
                            hasSelection && (canWriteText || canWriteProject)));
-            m.addItem(item(cmdCopy, editingNotes ? "Copy Notes" : editingSong ? "Copy Chord or Lyric" : "Copy", hasSelection));
+            const bool canCopyRange = editingClips && !editingText && arrange->getLanes().canCopyAutomationRange();
+            const bool canPasteRange = editingClips && !editingText && arrange->getLanes().canPasteAutomationRange();
+            m.addItem(item(cmdCopy, canCopyRange ? "Copy Automation Range" : editingNotes ? "Copy Notes"
+                                      : editingSong ? "Copy Chord or Lyric" : "Copy", canCopyRange || hasSelection));
             const bool canPaste = editingText ? canWriteText
                 : editingNotes ? pianoRoll->canPasteNotesAtCursor()
                 : editingSong ? ruler.canPasteSongText()
-                : editingClips && !clipboard.empty();
-            m.addItem(item(cmdPaste, editingNotes ? "Paste Notes" : editingSong ? "Paste at Lane Cursor"
+                : editingClips && (canPasteRange || !clipboard.empty());
+            m.addItem(item(cmdPaste, canPasteRange ? "Paste Automation at Playhead" : editingNotes ? "Paste Notes" : editingSong ? "Paste at Lane Cursor"
                                       : editingClips ? "Paste at Playhead" : "Paste",
                            canPaste && (canWriteText || canWriteProject)));
             if (editingClips)
@@ -920,6 +932,94 @@ void MainComponent::showShortcutHelp()
 }
 
 //==============================================================================
+namespace
+{
+    // Where the last recovery copy was written, so the next launch can find it after a crash.
+    const juce::String autosaveSetting { "autosave" };
+}
+
+void MainComponent::autosaveIfDue()
+{
+    const auto now = juce::Time::getMillisecondCounter();
+    if (!project.isDirty())
+    {
+        autosaveDue = now + kAutosaveMs;   // a minute after the first change
+        return;
+    }
+    // Not while playing or recording (writing could interrupt the audio), nor during other file work.
+    if ((juce::int32) (now - autosaveDue) < 0 || engine.getState() != AudioEngine::State::Stopped || Busy::isBusy())
+        return;
+    autosaveDue = now + kAutosaveMs;
+
+    juce::String error;
+    if (!project.autosave(error))
+    {
+        if (!std::exchange(autosaveFailed, true))
+            showError("Autosave failed", error + "\n\nSave the song to keep your changes.");
+        return;
+    }
+    autosaveFailed = false;
+    auto& props = engine.getTracktion().getPropertyStorage().getPropertiesFile();
+    const auto path = project.getAutosaveFile().getFullPathName();
+    if (props.getValue(autosaveSetting) != path)
+    {
+        props.setValue(autosaveSetting, path);
+        props.saveIfNeeded();   // now: it's for after a crash
+    }
+}
+
+void MainComponent::offerRecovery()
+{
+    auto& props = engine.getTracktion().getPropertyStorage().getPropertiesFile();
+    const auto path = props.getValue(autosaveSetting);
+    const juce::File file = path.isNotEmpty() && juce::File::isAbsolutePath(path) ? juce::File(path) : juce::File();
+    if (file == juce::File() || !file.existsAsFile() || file == project.getAutosaveFile())
+        return;
+
+    const auto folder = file.getParentDirectory();
+    const bool untitledSong = Project::isUntitledFolder(folder);
+    const auto saved = folder.getChildFile(Project::kProjectFileName);
+    if (!untitledSong && saved.getLastModificationTime() > file.getLastModificationTime())
+    {
+        file.deleteFile();   // the song was saved after this copy was made
+        return;
+    }
+
+    const auto song = untitledSong ? juce::String("an untitled song") : "\"" + folder.getFileName() + "\"";
+    auto options = juce::MessageBoxOptions()
+                       .withIconType(juce::MessageBoxIconType::QuestionIcon)
+                       .withTitle("Recover unsaved changes?")
+                       .withMessage("Hachi Studio closed before the changes to " + song + " were saved. They were autosaved at "
+                                    + file.getLastModificationTime().toString(true, true, false) + ".")
+                       .withButton("Recover", 1)
+                       .withButton("Discard", 0)
+                       .withAssociatedComponent(this);
+    juce::AlertWindow::showAsync(options, [safe = juce::Component::SafePointer<MainComponent>(this), file, untitledSong](int result)
+    {
+        if (safe == nullptr)
+            return;
+        if (result != 1)
+        {
+            file.deleteFile();
+            return;
+        }
+        juce::String error;
+        bool recovered = false;
+        Busy::runHere("Recovering...", [&] { recovered = safe->project.recover(file, error); });
+        if (!recovered)
+        {
+            safe->showError("Couldn't recover the song", error);
+            return;
+        }
+        if (error.isNotEmpty())
+            safe->showError("Song recovered with problems", error);
+        if (!untitledSong)
+            safe->library->songUsed(file.getParentDirectory());
+        safe->menuItemsChanged();
+        safe->arrange->zoomToFit();
+    });
+}
+
 void MainComponent::confirmDiscard(std::function<void()> proceed)
 {
     if (!project.isDirty())

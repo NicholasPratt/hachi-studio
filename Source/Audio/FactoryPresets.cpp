@@ -80,14 +80,27 @@ namespace
             { "hachiDelay", "Tape Space", { { "sync", "On" }, { "division", "1/4 T" }, { "feedback", 0.6 }, { "lowCut", 250.0 }, { "highCut", 2500.0 }, { "mix", 0.3 } } },
             { "hachiDelay", "Dub Throw", { { "sync", "On" }, { "division", "1/4 D" }, { "feedback", 0.8 }, { "lowCut", 300.0 }, { "highCut", 3000.0 }, { "pingPong", "On" }, { "mix", 0.45 } } },
 
-            // Chorus
-            { "hachiChorus", "Juno I", { { "mode", "Juno I" } } },
-            { "hachiChorus", "Juno II", { { "mode", "Juno II" } } },
-            { "hachiChorus", "Juno I+II Warble", { { "mode", "Juno I+II" } } },
-            { "hachiChorus", "CE-2 Guitar", { { "mode", "CE-2" }, { "rate", 0.9 }, { "depth", 0.55 }, { "mix", 0.5 } } },
-            { "hachiChorus", "CE-2 Slow Shimmer", { { "mode", "CE-2" }, { "rate", 0.3 }, { "depth", 0.8 }, { "mix", 0.5 } } },
-            { "hachiChorus", "Dimension Subtle", { { "mode", "Dimension 1" } } },
-            { "hachiChorus", "Dimension Wide", { { "mode", "Dimension 4" } } },
+            // Modulation
+            { "hachiChorus", "Juno I", { { "mode", "Juno I" } }, {}, false, "Chorus" },
+            { "hachiChorus", "Juno II", { { "mode", "Juno II" } }, {}, false, "Chorus" },
+            { "hachiChorus", "Juno I+II Warble", { { "mode", "Juno I+II" } }, {}, false, "Chorus" },
+            { "hachiChorus", "CE-2 Guitar", { { "mode", "CE-2" }, { "rate", 0.9 }, { "depth", 0.55 }, { "mix", 0.5 } }, {}, false, "Chorus" },
+            { "hachiChorus", "CE-2 Slow Shimmer", { { "mode", "CE-2" }, { "rate", 0.3 }, { "depth", 0.8 }, { "mix", 0.5 } }, {}, false, "Chorus" },
+            { "hachiChorus", "Dimension Subtle", { { "mode", "Dimension 1" } }, {}, false, "Chorus" },
+            { "hachiChorus", "Dimension Wide", { { "mode", "Dimension 4" } }, {}, false, "Chorus" },
+
+            { "hachiChorus", "Slow Jet", { { "mode", "BBD Flanger" }, { "rate", 0.22 }, { "depth", 0.94 }, { "manual", 0.35 }, { "feedback", 0.75 }, { "stereoPhase", 80.0 }, { "wave", "Triangle" } }, {}, false, "Flanger" },
+            { "hachiChorus", "Inverted Comb", { { "mode", "BBD Flanger" }, { "rate", 0.37 }, { "depth", 0.78 }, { "manual", 0.22 }, { "feedback", -0.68 }, { "stereoPhase", 0.0 } }, {}, false, "Flanger" },
+            { "hachiChorus", "Clean Pedal Flange", { { "mode", "BBD Flanger" }, { "rate", 0.55 }, { "depth", 0.48 }, { "manual", 0.48 }, { "feedback", 0.28 }, { "mix", 0.68 } }, {}, false, "Flanger" },
+            { "hachiChorus", "Four-Stage Swirl", { { "mode", "Analog Phaser" }, { "rate", 0.42 }, { "depth", 0.76 }, { "manual", 0.38 }, { "feedback", 0.26 }, { "stereoPhase", 0.0 } }, {}, false, "Phaser" },
+            { "hachiChorus", "Eight-Stage Orbit", { { "mode", "Analog Phaser" }, { "rate", 0.24 }, { "depth", 0.92 }, { "manual", 0.54 }, { "feedback", 0.58 }, { "stereoPhase", 155.0 }, { "stages", "8" } }, {}, false, "Phaser" },
+            { "hachiChorus", "Electric Piano Sweep", { { "mode", "Analog Phaser" }, { "rate", 0.85 }, { "depth", 0.63 }, { "manual", 0.26 }, { "feedback", -0.29 }, { "stereoPhase", 65.0 }, { "mix", 0.76 } }, {}, false, "Phaser" },
+            { "hachiChorus", "Slow Tape Drift", { { "mode", "BBD Vibrato" }, { "rate", 0.33 }, { "depth", 0.38 }, { "stereoPhase", 30.0 } }, {}, false, "Vibrato" },
+            { "hachiChorus", "Pitch Wobble", { { "mode", "BBD Vibrato" }, { "rate", 3.6 }, { "depth", 0.7 }, { "stereoPhase", 110.0 } }, {}, false, "Vibrato" },
+            { "hachiChorus", "Amp Tremolo", { { "mode", "Tremolo" }, { "rate", 4.8 }, { "depth", 0.72 }, { "stereoPhase", 0.0 } }, {}, false, "Tremolo" },
+            { "hachiChorus", "Stereo Flutter", { { "mode", "Tremolo" }, { "rate", 6.2 }, { "depth", 0.92 }, { "stereoPhase", 155.0 }, { "wave", "Triangle" } }, {}, false, "Tremolo" },
+            { "hachiChorus", "Slow Stereo Sway", { { "mode", "Auto Pan" }, { "rate", 0.31 }, { "depth", 0.56 } }, {}, false, "Auto Pan" },
+            { "hachiChorus", "Hard Left Right", { { "mode", "Auto Pan" }, { "rate", 3.2 }, { "depth", 1.0 }, { "wave", "Triangle" } }, {}, false, "Auto Pan" },
 
             // Reverb
             { "hachiReverb", "Small Room", { { "space", "Room" }, { "preDelay", 5.0 }, { "size", 40.0 }, { "decay", 0.6 }, { "early", 0.5 }, { "mix", 0.2 } } },

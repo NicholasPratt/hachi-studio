@@ -62,6 +62,10 @@ public:
     int laneAtY(int track, float y) const;
 
     const std::set<juce::int64>& getSelection() const { return selection; }
+    bool canCopyAutomationRange() const;
+    bool canPasteAutomationRange() const;
+    bool copyAutomationRange();
+    bool pasteAutomationRange();
     void selectAll();
     void clearSelection() { selection.clear(); repaint(); }
     void setSelection(std::set<juce::int64> ids) { selection = std::move(ids); repaint(); }
@@ -129,6 +133,17 @@ private:
     void paintNotes(juce::Graphics&, const Clip&, juce::Rectangle<float> area, juce::Colour);
 
     // Automation lanes
+    struct AutomationRange
+    {
+        juce::ValueTree editState;
+        juce::String key;
+        int track = -1, lane = -1;
+        juce::int64 anchor = 0, cursor = 0;
+    } automationRange, copiedAutomationRange;
+    std::vector<Automation::RangePoint> copiedAutomation;
+    bool selectingAutomationRange = false;
+    te::AutomatableParameter* automationRangeTarget() const;
+    juce::Rectangle<float> midiWriteButton(int track) const;
     juce::Rectangle<float> laneRow(int track) const;    // the whole row
     juce::Rectangle<float> laneArea(int track) const;   // where the curve is drawn
     float yForValue(const Automation::Shape&, float value, juce::Rectangle<float> area) const;

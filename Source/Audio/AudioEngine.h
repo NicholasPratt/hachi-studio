@@ -2,6 +2,7 @@
 
 #include <tracktion_engine/tracktion_engine.h>
 #include "Parameters.h"
+#include "AutomationLanes.h"
 #include "MidiOut.h"
 #include "ChordPreview.h"
 #include "MasterAnalysis.h"
@@ -251,15 +252,25 @@ public:
     // MIDI assign: a controller (CC) on any MIDI input moves a parameter: a plugin's, or a
     // mixer control. Saved with the project; each change is an undo step. A controller moves
     // one parameter, and a parameter follows one controller.
+    enum class MidiWriteMode { Latch, Touch };
     struct MidiAssignment
     {
         juce::String key;     // the parameter, as parameterKey() gives it
         int channel = 1;      // 1..16
         int controller = 0;   // CC number, 0..127
+        MidiWriteMode writeMode = MidiWriteMode::Latch;
     };
     std::vector<MidiAssignment> getMidiAssignments() const;
     std::optional<MidiAssignment> getMidiAssignment(const juce::String& key) const;
-    void assignMidi(const juce::String& key, int channel, int controller);
+    void assignMidi(const juce::String& key, int channel, int controller, MidiWriteMode = MidiWriteMode::Latch);
+    struct MidiWritePreview
+    {
+        double start, end;
+        const std::vector<Automation::RangePoint>& points;
+    };
+    std::optional<MidiWritePreview> getMidiWritePreview(const juce::String& key) const;
+    bool isMidiLaneArmed(const juce::String& key) const;
+    void setMidiLaneArmed(int track, int lane, bool armed);
     void removeMidiAssignment(const juce::String& key);
     /** A stable name for a parameter, kept across undo and reloading: plugin id + "/" + parameter id. */
     static juce::String parameterKey(te::AutomatableParameter&);
@@ -394,6 +405,20 @@ private:
 
     // Controllers from the MIDI threads, applied on the message thread.
     void handleAsyncUpdate() override;
+    struct MidiWrite
+    {
+        int track = -1, lane = -1;
+        MidiAssignment assignment;
+        te::AutomatableParameter::Ptr param;
+        std::vector<Automation::RangePoint> points;
+        double start = 0, lastPosition = 0, lastMessageMs = 0;
+        float original = 0.f;
+    };
+    std::map<juce::String, MidiWrite> midiWrites;
+    bool midiWriteWasRolling = false;
+    bool updateMidiWrites();
+    void finishMidiWrite(MidiWrite&);
+    void disarmMidiWrites();
     void queueController(int channel, int controller, int value);
     rigtorp::MPMCQueue<std::array<int, 3>> controllerQueue { 4096 };
 

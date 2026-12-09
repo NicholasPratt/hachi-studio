@@ -4,6 +4,7 @@
 #include "../Audio/ExportAnalysis.h"
 #include "../Model/Arrangement.h"
 #include "../Model/DrumPattern.h"
+#include "../Model/Scales.h"
 #include <functional>
 #include <map>
 #include <optional>
@@ -128,6 +129,9 @@ public:
     /** Who the song is by, saved with it. Like the lyric draft, changing it isn't an undo step. */
     juce::String getArtist() const { return edit->state[artistID].toString(); }
     void setArtist(const juce::String&);
+    /** The song's key and scale, as the piano roll shows it. Saved with the song, not an undo step. */
+    Scales::Key getKey() const;
+    void setKey(Scales::Key);
     juce::File getAudioFolder() const { return folder.getChildFile("Audio"); }
 
     void newProject();
@@ -136,6 +140,20 @@ public:
     /** Renames a saved song: its folder, where it is. Unsaved changes stay unsaved, and undo still works. */
     bool rename(const juce::String& newName, juce::String& error);
     bool load(const juce::File& folderOrFile, juce::String& error);
+
+    // Autosave: a recovery copy of unsaved changes, kept beside the song (for an untitled song,
+    // in its untitled folder, which holds its recordings) until it's saved or its changes are
+    // thrown away. Only a crash or a power cut leaves one behind, for recover() to open.
+    /** Writes the recovery copy if there are unsaved changes it doesn't have yet. */
+    bool autosave(juce::String& error);
+    /** Deletes the recovery copy, if there is one. */
+    void discardAutosave();
+    /** Where the recovery copy is, or a nonexistent file if there isn't one. */
+    juce::File getAutosaveFile() const { return autosaveFile; }
+    /** Opens a recovery copy left behind: the song as it was, with its changes still unsaved. */
+    bool recover(const juce::File& autosave, juce::String& error);
+    /** Whether this song folder is one an untitled song was kept in. */
+    static bool isUntitledFolder(const juce::File& songFolder);
 
     struct ExportSettings
     {
@@ -199,7 +217,9 @@ public:
     void markDirty();
 
     static constexpr const char* kProjectFileName = "project.hachi";
+    static constexpr const char* kAutosaveFileName = "project.hachi.autosave";
     static inline const juce::Identifier artistID { "hachiArtist" };   // on the Edit itself
+    static inline const juce::Identifier keyRootID { "hachiKeyRoot" }, keyScaleID { "hachiKeyScale" };   // likewise
 
 private:
     void writeDrumPattern(int slot, DrumPattern);   // inside an undo transaction
@@ -209,6 +229,10 @@ private:
     bool renderExport(const juce::File& file, const ExportSettings&, std::optional<int> stem, juce::String& error, ExportMonitor*);
     bool canPlaceMidiRegion(int track, te::TimeRange, bool allowEmptyAudioTrack) const;
     void setEdit(std::unique_ptr<te::Edit> newEdit, bool fresh);
+    /** Opens this Edit file as the song in projectFolder. */
+    bool openEdit(const juce::File& file, const juce::File& projectFolder, bool asUntitled, juce::String& error);
+    juce::File autosaveFile;
+    juce::String autosaved;   // what the recovery copy holds, so an unchanged song isn't written again
     void rebuild();
     void writeToEdit(const Arrangement& target);
     bool importLegacy(const juce::XmlElement& xml, const juce::File& projectFolder, juce::String& error);

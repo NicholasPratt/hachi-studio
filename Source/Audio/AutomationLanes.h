@@ -44,4 +44,8 @@ namespace Automation
     void setStateFrom(te::AutomatableParameter&, double time, float value, juce::UndoManager*);
     /** Moves the change at a block boundary (block index > 0), keeping it between its neighbours. */
     void moveBoundary(te::AutomatableParameter&, int block, double time, juce::UndoManager*);
+    struct RangePoint { double offset; float value, curve; };
+    std::vector<RangePoint> copyRange(te::AutomatableParameter&, double start, double end);
+    void replaceRange(te::AutomatableParameter&, double start, double end,
+                      const std::vector<RangePoint>&, float fallback, juce::UndoManager&);
 }

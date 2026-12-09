@@ -113,6 +113,7 @@ Project::Project(AudioEngine& e) : engine(e)
 
 Project::~Project()
 {
+    discardAutosave();   // closing normally: the changes were saved, or thrown away on purpose
     engine.removeChangeListener(this);
     cancelPendingUpdate();
     if (edit != nullptr)
@@ -148,6 +149,7 @@ juce::int64 Project::fileLength(const juce::File& f) const
 //==============================================================================
 void Project::setEdit(std::unique_ptr<te::Edit> newEdit, bool fresh)
 {
+    discardAutosave();   // the song being closed: its changes were saved, or thrown away on purpose
     engine.stop();
     settingUp = true;
 
@@ -1108,6 +1110,66 @@ bool Project::save(juce::String& error)
         return false;
     }
     dirty = false;
+    discardAutosave();
+    if (onChanged)
+        onChanged();
+    return true;
+}
+
+//==============================================================================
+bool Project::isUntitledFolder(const juce::File& songFolder)
+{
+    return songFolder.getParentDirectory() == projectsRoot().getChildFile(".untitled");
+}
+
+bool Project::autosave(juce::String& error)
+{
+    if (!dirty)
+        return true;
+    edit->flushState();   // plugins' settings into the Edit, as saving does
+    const auto text = edit->state.toXmlString();
+    if (text == autosaved && autosaveFile.existsAsFile())
+        return true;
+
+    // Written beside the song file, so its clips' relative paths work from it too.
+    if (!folder.createDirectory())
+    {
+        error = "Couldn't create " + folder.getFullPathName();
+        return false;
+    }
+    if (!editFile().existsAsFile() && !prepareFolder(error))   // relative clip paths need the song file
+        return false;
+    const auto file = folder.getChildFile(kAutosaveFileName);
+    const auto temp = file.getSiblingFile(juce::String(kAutosaveFileName) + ".tmp");
+    if (!temp.replaceWithText(text) || !temp.moveFileTo(file))
+    {
+        temp.deleteFile();
+        error = "Couldn't write " + file.getFullPathName();
+        return false;
+    }
+    if (autosaveFile != file)
+        discardAutosave();   // the song moved (Save As): the old copy is out of date
+    autosaveFile = file;
+    autosaved = text;
+    return true;
+}
+
+void Project::discardAutosave()
+{
+    if (autosaveFile != juce::File())
+        autosaveFile.deleteFile();
+    autosaveFile = juce::File();
+    autosaved.clear();
+}
+
+bool Project::recover(const juce::File& file, juce::String& error)
+{
+    const auto songFolder = file.getParentDirectory();
+    if (!openEdit(file, songFolder, isUntitledFolder(songFolder), error))   // may warn of missing audio
+        return false;
+    autosaveFile = file;   // kept until the recovered song is saved, or its changes thrown away
+    autosaved = edit->state.toXmlString();
+    dirty = true;
     if (onChanged)
         onChanged();
     return true;
@@ -1220,6 +1282,35 @@ void Project::setArtist(const juce::String& name)
         edit->state.removeProperty(artistID, nullptr);
     else
         edit->state.setProperty(artistID, text, nullptr);
+}
+
+Scales::Key Project::getKey() const
+{
+    Scales::Key key;
+    const auto name = edit->state[keyScaleID].toString();
+    for (size_t i = 0; i < Scales::all.size(); ++i)
+        if (name == Scales::all[i].name)
+            key.scale = static_cast<int>(i);
+    key.root = juce::jlimit(0, 11, static_cast<int>(edit->state[keyRootID]));
+    return key;
+}
+
+void Project::setKey(Scales::Key key)
+{
+    if (!key.isSet())
+        key = {};
+    if (key == getKey())
+        return;
+    if (key.isSet())
+    {
+        edit->state.setProperty(keyRootID, key.root, nullptr);
+        edit->state.setProperty(keyScaleID, juce::String(Scales::all[static_cast<size_t>(key.scale)].name), nullptr);
+    }
+    else
+    {
+        edit->state.removeProperty(keyRootID, nullptr);
+        edit->state.removeProperty(keyScaleID, nullptr);
+    }
 }
 
 juce::String Project::timelineLyricText() const
@@ -1671,6 +1762,16 @@ bool Project::load(const juce::File& folderOrFile, juce::String& error)
         file = converted;
     }
 
+    return openEdit(file, projectFolder, false, error);
+}
+
+bool Project::openEdit(const juce::File& file, const juce::File& projectFolder, bool asUntitled, juce::String& error)
+{
+    if (auto xml = juce::XmlDocument::parse(file); xml == nullptr || !xml->hasTagName(te::IDs::EDIT.toString()))
+    {
+        error = "No Hachi Studio song found in " + file.getFullPathName();
+        return false;
+    }
     auto loaded = te::loadEditFromFile(engine.getTracktion(), file);
     if (loaded == nullptr)
     {
@@ -1681,7 +1782,7 @@ bool Project::load(const juce::File& folderOrFile, juce::String& error)
     loaded->editFileRetriever = [editFileForProject] { return editFileForProject; };
 
     folder = projectFolder;
-    untitled = false;
+    untitled = asUntitled;
     setEdit(std::move(loaded), false);
 
     juce::StringArray missing;

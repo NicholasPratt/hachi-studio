@@ -281,6 +281,29 @@ BusCrossover::BusCrossover(te::PluginCreationInfo info) : EffectPlugin(info)
                      "Bus 1 High / Bus 2 Low");
 }
 
+void BusCrossover::observeCrossoverOutput(int output, choc::buffer::ChannelArrayView<float> audio)
+{
+    if (!meterActive.load(std::memory_order_relaxed) || audio.getNumFrames() == 0 || audio.getNumChannels() == 0)
+        return;
+
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        const auto channel = (choc::buffer::ChannelCount) ch % audio.getNumChannels();
+        const auto* samples = audio.getChannel(channel).data.data;
+        const auto range = juce::FloatVectorOperations::findMinAndMax(samples, (int) audio.getNumFrames());
+        const auto peak = juce::jmax(std::abs(range.getStart()), std::abs(range.getEnd()));
+        auto& pending = peaks[(size_t) output][(size_t) ch];
+        auto current = pending.load(std::memory_order_relaxed);
+        while (peak > current && !pending.compare_exchange_weak(current, peak, std::memory_order_relaxed)) {}
+    }
+}
+
+std::array<float, 2> BusCrossover::takePeaks(int output)
+{
+    auto& meter = peaks[(size_t) output];
+    return { meter[0].exchange(0.f, std::memory_order_relaxed), meter[1].exchange(0.f, std::memory_order_relaxed) };
+}
+
 const char* GateEffect::xmlTypeName = "hachiGate";
 
 GateEffect::GateEffect(te::PluginCreationInfo info) : KeyedEffect(info)

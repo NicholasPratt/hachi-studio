@@ -133,11 +133,18 @@ private:
     void showMidiSettings();
     void projectChanged();
     void showError(const juce::String& title, const juce::String& message);
+    /** Writes the song's recovery copy every so often while it has unsaved changes. */
+    void autosaveIfDue();
+    /** At startup: offers to open the recovery copy a crash or power cut left behind. */
+    void offerRecovery();
 
     AudioEngine engine { std::make_unique<PluginWindowBehaviour>() };
     Project project { engine };
     std::unique_ptr<SongLibrary> library;
     juce::uint32 lastLibraryRefresh = 0;
+    static constexpr juce::uint32 kAutosaveMs = 60 * 1000;
+    juce::uint32 autosaveDue = 0;   // when unsaved changes are next written to the recovery copy
+    bool autosaveFailed = false;    // said so once; quiet until it works again
 
     std::unique_ptr<ArrangeView> arrange;
     std::unique_ptr<TransportBar> transport;

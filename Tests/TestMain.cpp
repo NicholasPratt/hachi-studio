@@ -29,6 +29,7 @@
 #include "../Source/Audio/ReverbEffect.h"
 #include "../Source/Audio/Arpeggiator.h"
 #include "../Source/Audio/AnalogSynth.h"
+#include "../Source/Audio/NoiseGenerator.h"
 #include "../Source/Audio/DrumSampler.h"
 #include "../Source/Audio/KeySampler.h"
 #include "../Source/Audio/PitchCorrect.h"
@@ -477,6 +478,32 @@ public:
             }
             expectWithinAbsoluteError(engine.getTrack(5).volumeDb.load(), -12.0f, 0.05f, "volume reopened");
             expectWithinAbsoluteError(engine.getTrack(5).lowCut.load(), 120.0f, 0.5f, "low cut reopened");
+
+            beginTest("Autosave keeps unsaved changes beside the song until it's saved, for recovery after a crash");
+            const auto copy = saved.getChildFile(Project::kAutosaveFileName);
+            expect(project.autosave(error) && !copy.existsAsFile(), "nothing unsaved, nothing written");
+            project.setArtist("Autosaved Artist");
+            expect(project.isDirty());
+            expect(project.autosave(error), error);
+            expect(copy.existsAsFile() && project.getAutosaveFile() == copy);
+            expect(project.save(error), error);
+            expect(!copy.existsAsFile(), "saving removes it");
+
+            project.setArtist("Crashed Artist");
+            expect(project.autosave(error), error);
+            const auto kept = dir.getChildFile("kept.autosave");   // as a crash would leave it
+            expect(copy.copyFileTo(kept));
+            project.newProject();
+            expect(!copy.existsAsFile(), "closing the song without saving throws the copy away");
+            expect(kept.moveFileTo(copy));
+            expect(project.recover(copy, error), error);
+            expectEquals(project.getArtist(), juce::String("Crashed Artist"), "the unsaved change is back");
+            expect(project.isDirty() && !project.isUntitled() && project.getFolder() == saved, "still unsaved, in its folder");
+            expectEquals((int) project.getArrangement().tracks[5].size(), 2, "with its clips");
+            expect(project.getAutosaveFile() == copy, "and the copy stays until it's saved");
+            expect(project.save(error), error);
+            expect(!copy.existsAsFile());
+            error = {};
 
             beginTest("Projects saved before Tracktion import with their clips and mixer");
             auto legacy = dir.getChildFile("Old");
@@ -1204,6 +1231,76 @@ public:
                 expectWithinAbsoluteError(reopened->pads[1].sends[1]->getCurrentValue(), -12.0f, 0.001f);
             }
         }
+        beginTest("Crossover editor mirrors strip routing and meters the three live outputs");
+        {
+            auto& devices = engine.getTracktion().getDeviceManager();
+            auto& io = devices.getHostedAudioDeviceInterface();
+            te::HostedAudioDeviceInterface::Parameters settings;
+            settings.sampleRate = 48000;
+            settings.blockSize = 128;
+            io.initialise(settings);
+            io.prepareToPlay(settings.sampleRate, settings.blockSize);
+            devices.dispatchPendingUpdates();
+            project.newProject();
+            engine.setBusReverbEnabled(false);
+            expect(project.importAudio(source, 0, 0, error), error);
+            auto* crossover = dynamic_cast<BusCrossover*>(engine.addEffect(0, BusCrossover::xmlTypeName, error));
+            expect(crossover != nullptr, error);
+            if (crossover != nullptr)
+            {
+                const auto previousFactory = EffectPlugin::editorFactory;
+                EffectEditor::install(&engine, &project);
+                auto editor = crossover->createEditor();
+                expect(editor != nullptr);
+                if (editor != nullptr)
+                {
+                    juce::TextButton* main = nullptr;
+                    juce::Array<juce::Slider*> sends;
+                    for (auto* child : editor->getChildren())
+                    {
+                        if (auto* button = dynamic_cast<juce::TextButton*>(child)) main = button;
+                        if (auto* slider = dynamic_cast<juce::Slider*>(child)) sends.add(slider);
+                    }
+                    expect(main != nullptr && sends.size() == 2);
+                    if (main != nullptr && sends.size() == 2)
+                    {
+                        main->onClick();
+                        expect(!engine.hasTrackRoute(0, Route::Main));
+                        main->onClick();
+                        expect(engine.hasTrackRoute(0, Route::Main));
+                        sends[0]->setValue(1.0, juce::sendNotificationSync);
+                        sends[1]->setValue(0.5, juce::sendNotificationSync);
+                        engine.syncNow();
+                        expect(engine.hasTrackRoute(0, Route::Bus1) && engine.hasTrackRoute(0, Route::Bus2));
+                        expectWithinAbsoluteError(engine.getTrack(0).sendLevels[1].load(), 0.5f, 0.001f);
+                        juce::MessageManager::getInstance()->runDispatchLoopUntil(150);
+                        project.getEdit().dispatchPendingUpdatesSynchronously();
+                        engine.setPosition(0);
+                        engine.play();
+                        juce::AudioBuffer<float> block(2, settings.blockSize);
+                        juce::MidiBuffer midi;
+                        for (int i = 0; i < 100; ++i)
+                        {
+                            block.clear();
+                            io.processBlock(block, midi);
+                        }
+                        const auto mainPeak = crossover->takePeaks(0);
+                        const auto highPeak = crossover->takePeaks(1);
+                        const auto lowPeak = crossover->takePeaks(2);
+                        expect(mainPeak[0] > 0.12f && mainPeak[1] > 0.06f, "Main receives the full stereo channel");
+                        expect(highPeak[0] > 0.f && highPeak[0] < lowPeak[0] * 0.3f, "the high send rejects the low test tone");
+                        expectWithinAbsoluteError(lowPeak[0], mainPeak[0] * 0.5f, 0.025f, "Bus 2 meter follows its send gain");
+                        expect(editor->createComponentSnapshot(editor->getLocalBounds()).isValid());
+                        engine.stop();
+                    }
+                }
+                editor.reset();
+                expect(!crossover->meterActive.load());
+                EffectEditor::install(nullptr, nullptr);
+                EffectPlugin::editorFactory = previousFactory;
+            }
+        }
+
         untitledFolder.deleteRecursively();
         directory.deleteRecursively();
     }
@@ -1219,6 +1316,44 @@ public:
 
     void runTest() override
     {
+        beginTest("Refreshing routes during a pending audio device rebuild uses the new instances");
+        {
+            AudioEngine engine;
+            auto& devices = engine.getTracktion().getDeviceManager();
+            auto& hosted = devices.getHostedAudioDeviceInterface();
+            te::HostedAudioDeviceInterface::Parameters settings;
+            settings.inputChannels = 2;
+            hosted.initialise(settings);
+            hosted.prepareToPlay(settings.sampleRate, settings.blockSize);
+            devices.dispatchPendingUpdates();
+
+            Project project(engine);
+            auto inputs = devices.getWaveInputDevices();
+            expect(inputs.size() >= 2);
+            if (inputs.size() < 2)
+                return;
+
+            auto* first = project.getEdit().getCurrentInstanceForInputDevice(inputs[0]);
+            expect(first != nullptr);
+            if (first == nullptr)
+                return;
+            const auto previous = te::makeWeakRef(first);
+
+            devices.setDeviceEnabled(*inputs[1], false);
+            expect(previous != nullptr, "the rebuild is still pending");
+            engine.getTrack(0).inputChannel = 0;
+            engine.getTrack(0).armed = true;
+            engine.syncNow();
+
+            expect(previous == nullptr, "routing processed the pending rebuild");
+            const auto current = devices.getWaveInputDevices();
+            auto* replacement = current.empty() ? nullptr : project.getEdit().getCurrentInstanceForInputDevice(current.front());
+            expect(replacement != nullptr);
+            if (replacement != nullptr)
+                expect(replacement->isRecordingEnabled(engine.getAudioTrack(0)->itemID),
+                       "the new instance is routed and armed");
+        }
+
         bool wasPaired = false;
         {
             AudioEngine engine;
@@ -1513,9 +1648,8 @@ public:
             Project project(engine);
             const auto untitledFolder = project.getFolder();
             juce::String error;
-            expect(project.importAudio(wav, 0, 0, error), error);
-
             beginTest("A track lists its mixer controls for automation");
+            expect(project.importAudio(wav, 0, 0, error), error);
             auto targets = engine.getAutomationTargets(0);
             expect(targets.size() >= 7);
             const AudioEngine::AutomationTarget* volume = nullptr;
@@ -1555,6 +1689,34 @@ public:
             {
                 expect(false, "export produced a readable WAV");
             }
+
+            beginTest("Copy and paste replace only the selected destination range and undo together");
+            const auto time = [](double seconds) { return te::TimePosition::fromSeconds(seconds); };
+            const auto copied = Automation::copyRange(*param, 0.25, 0.75);
+            um->beginNewTransaction("Paste automation range");
+            Automation::replaceRange(*param, 1.25, 1.75, copied, unity, *um);
+            um->beginNewTransaction();
+            expectWithinAbsoluteError(curve.getValueAt(time(1.20), unity), silent, 0.001f);
+            expectWithinAbsoluteError(curve.getValueAt(time(1.25), silent), unity, 0.001f);
+            expectWithinAbsoluteError(curve.getValueAt(time(1.50), silent), unity, 0.001f);
+            expectWithinAbsoluteError(curve.getValueAt(time(1.75), unity), silent, 0.001f);
+            expectWithinAbsoluteError(curve.getValueAt(time(1.80), unity), silent, 0.001f);
+            expect(project.undo());
+            expectEquals(curve.getNumPoints(), 3);
+
+            beginTest("Pasting into a curved segment preserves the automation outside the destination");
+            um->beginNewTransaction("Curve fixture");
+            curve.setPointValue(1, silent, um);
+            curve.setCurveValue(0, 0.65f, um);
+            um->beginNewTransaction();
+            const auto before = curve.getValueAt(time(0.15), unity);
+            const auto after = curve.getValueAt(time(0.8), unity);
+            Automation::replaceRange(*param, 0.25, 0.75, copied, unity, *um);
+            um->beginNewTransaction();
+            expectWithinAbsoluteError(curve.getValueAt(time(0.15), unity), before, 0.001f);
+            expectWithinAbsoluteError(curve.getValueAt(time(0.8), unity), after, 0.001f);
+            expect(project.undo());
+            expect(project.undo());
 
             beginTest("Automation survives save and reopen, under the same key");
             auto saved = dir.getChildFile("Automated");
@@ -1843,6 +2005,7 @@ public:
             Project project(engine);
             juce::String error;
 
+            beginTest("An assigned controller moves its parameter");
             auto targets = engine.getAutomationTargets(3);
             te::AutomatableParameter* lowCut = nullptr;
             te::AutomatableParameter* pan = nullptr;
@@ -1856,7 +2019,6 @@ public:
                 return;
             const auto lowCutKey = AudioEngine::parameterKey(*lowCut), panKey = AudioEngine::parameterKey(*pan);
 
-            beginTest("An assigned controller moves its parameter");
             expect(engine.findParameter(lowCutKey) == lowCut, "found by key on any track");
             engine.assignMidi(lowCutKey, 1, 74);
             engine.handleController(1, 74, 127);
@@ -1878,14 +2040,58 @@ public:
             expect(project.undo());
             expectEquals(engine.getMidiAssignment(panKey)->controller, 74, "back on CC 74");
 
+            beginTest("Write begins on the first CC during playback and returns to Read on Stop");
+            engine.setLane(3, 0, panKey);
+            engine.setMidiLaneArmed(3, 0, true);
+            expect(engine.isMidiLaneArmed(panKey));
+            engine.handleController(1, 74, 64);
+            expect(!pan->hasAutomationPoints(), "a CC while stopped creates no automation");
+            engine.setPosition(engine.toSamples(te::TimePosition::fromSeconds(0.25)));
+            engine.play();
+            expect(engine.getState() == AudioEngine::State::Playing);
+            expect(!engine.getMidiWritePreview(panKey));
+            engine.handleController(1, 74, 127);
+            expect(engine.getMidiWritePreview(panKey).has_value());
+            project.getEdit().getTransport().setPosition(te::TimePosition::fromSeconds(0.75));
+            engine.syncNow();
+            engine.stop();
+            expect(!engine.isMidiLaneArmed(panKey));
+            expect(pan->hasAutomationPoints());
+            expectWithinAbsoluteError(pan->getCurve().getValueAt(te::TimePosition::fromSeconds(0.5), 0.f),
+                                      pan->getValueRange().getEnd(), 0.001f);
+            expect(project.undo());
+            expect(!pan->hasAutomationPoints());
+
+            beginTest("Touch finishes after idle and stays armed for the next gesture");
+            engine.assignMidi(panKey, 1, 74, AudioEngine::MidiWriteMode::Touch);
+            engine.setMidiLaneArmed(3, 0, true);
+            engine.setPosition(engine.toSamples(te::TimePosition::fromSeconds(0.25)));
+            engine.play();
+            engine.handleController(1, 74, 0);
+            expect(engine.getMidiWritePreview(panKey).has_value());
+            project.getEdit().getTransport().setPosition(te::TimePosition::fromSeconds(0.5));
+            juce::Thread::sleep(360);
+            engine.syncNow();
+            expect(!engine.getMidiWritePreview(panKey), "the current gesture is committed");
+            expect(engine.isMidiLaneArmed(panKey), "the lane stays in Write");
+            engine.handleController(1, 74, 127);
+            expect(engine.getMidiWritePreview(panKey).has_value(), "the next CC starts a pass");
+            engine.setMidiLaneArmed(3, 0, false);
+            expect(!engine.getMidiWritePreview(panKey));
+            expect(!engine.isMidiLaneArmed(panKey));
+            engine.stop();
+            engine.assignMidi(panKey, 1, 74);
+
             beginTest("Assignments are saved with the project");
-            engine.assignMidi(lowCutKey, 5, 20);
+            engine.assignMidi(lowCutKey, 5, 20, AudioEngine::MidiWriteMode::Touch);
             auto folder = dir.getChildFile("Assigned");
             expect(project.saveAs(folder, error), error);
             project.newProject();
             expect(engine.getMidiAssignments().empty(), "a new project has none");
             expect(project.load(folder, error), error);
             expectEquals((int) engine.getMidiAssignments().size(), 2);
+            expect(engine.getMidiAssignment(lowCutKey)->writeMode == AudioEngine::MidiWriteMode::Touch);
+            expect(engine.getMidiAssignment(panKey)->writeMode == AudioEngine::MidiWriteMode::Latch);
             auto* reloaded = engine.findParameter(lowCutKey);
             expect(reloaded != nullptr, "the key still finds the parameter");
             engine.handleController(5, 20, 127);
@@ -3519,14 +3725,8 @@ public:
         const auto clipID = [](const auto& clip) { return static_cast<juce::int64>(clip.itemID.getRawID()); };
         roll.setClip(clipID(*source));
 
-        const auto pointAt = [](double n, float y)
-        {
-            return juce::Point<float>(PianoRoll::kKeyboardWidth + static_cast<float>(n) * (width - PianoRoll::kKeyboardWidth) / 8.0f, y);
-        };
-        const int rows = (height - PianoRoll::kHeaderHeight - PianoRoll::kExpressionHeight) / PianoRoll::kRowHeight;
-        const auto pitches = source->getSequence().getNoteNumberRange();
-        const int top = (pitches.getStart() + pitches.getEnd()) / 2 + rows / 2;
-        const auto y = [top](int pitch) { return static_cast<float>(PianoRoll::kHeaderHeight + (top - pitch) * PianoRoll::kRowHeight + 4); };
+        const auto pointAt = [&roll](double n, float y) { return juce::Point<float>(roll.xForBeat(n), y); };
+        const auto y = [&roll](int pitch) { return roll.yForNote(pitch) + 4.0f; };
         const auto now = juce::Time::getCurrentTime();
         auto mouse = [&](auto position, auto origin, int buttons, bool dragged = false)
         {
@@ -3577,10 +3777,7 @@ public:
         expectWithinAbsoluteError(notes.getNote(1)->getStartBeat().inBeats(), 2.37, 1e-6);
 
         beginTest("Dragging a velocity bar changes the selected notes by the same amount");
-        auto valueY = [](int value)
-        {
-            return height - 6 - static_cast<float>(value) * (PianoRoll::kExpressionHeight - 12) / 127;
-        };
+        auto valueY = [&roll](int value) { return roll.yForValue(value); };
         const auto velocity = pointAt(2, valueY(73)), louder = velocity.translated(0, -5);
         roll.mouseDown(mouse(velocity, velocity, juce::ModifierKeys::leftButtonModifier));
         roll.mouseDrag(mouse(louder, velocity, juce::ModifierKeys::leftButtonModifier, true));
@@ -3632,6 +3829,48 @@ public:
         }
         expect(project.undo());
         expectEquals(notes.getNumNotes(), 2);
+
+        beginTest("With a scale chosen, the arrows move notes along it, and Fold shows only its rows");
+        project.setKey({ 0, 0 });   // C major
+        roll.refresh();
+        roll.keyPressed(juce::KeyPress('A', command, 0));
+        expect(roll.keyPressed(juce::KeyPress(juce::KeyPress::upKey, {}, 0)));
+        expectEquals(notes.getNote(0)->getNoteNumber(), 62, "C up a step is D");
+        expectEquals(notes.getNote(1)->getNoteNumber(), 65, "E up a step is F");
+        expect(project.undo());
+        expect(project.getKey() == Scales::Key { 0, 0 }, "the key is the song's");
+        juce::TextButton* fold = nullptr;
+        for (auto* child : roll.getChildren())
+            if (auto* button = dynamic_cast<juce::TextButton*>(child); button != nullptr && button->getButtonText() == "Fold")
+                fold = button;
+        expect(fold != nullptr && fold->isEnabled());
+        if (fold != nullptr)
+        {
+            fold->setToggleState(true, juce::sendNotificationSync);
+            expectWithinAbsoluteError(roll.yForNote(62) - roll.yForNote(64), (float) roll.getRowHeight(), 0.01f, "D is right below E");
+            expectWithinAbsoluteError(roll.yForNote(64) - roll.yForNote(65), (float) roll.getRowHeight(), 0.01f, "with no row for D#");
+            fold->setToggleState(false, juce::sendNotificationSync);
+            expectWithinAbsoluteError(roll.yForNote(62) - roll.yForNote(64), 2.0f * (float) roll.getRowHeight(), 0.01f);
+        }
+        project.setKey({});
+        roll.refresh();
+        expect(!project.getKey().isSet());
+
+        beginTest("The piano roll zooms in on part of the clip, and back out to all of it");
+        const auto whole = roll.viewBeats();
+        roll.setViewBeats(whole.getStart() + 2.0, 2.0);
+        expectWithinAbsoluteError(roll.viewBeats().getStart(), whole.getStart() + 2.0, 1e-9);
+        expectWithinAbsoluteError(roll.viewBeats().getLength(), 2.0, 1e-9);
+        expectWithinAbsoluteError((double) roll.xForBeat(whole.getStart() + 2.0), (double) PianoRoll::kKeyboardWidth, 0.01);
+        roll.setViewBeats(whole.getStart() + 7.0, 2.0);
+        expectWithinAbsoluteError(roll.viewBeats().getEnd(), whole.getEnd(), 1e-9, "no further than the clip's end");
+        roll.setViewBeats(0.0, 100.0);
+        expect(roll.viewBeats() == whole);
+        const int rowHeight = roll.getRowHeight();
+        roll.setRowHeight(rowHeight * 2);
+        expectEquals(roll.getRowHeight(), rowHeight * 2);
+        roll.setRowHeight(1000);
+        expectEquals(roll.getRowHeight(), (int) PianoRoll::kMaxRowHeight);
 
         testKeyboard();
     }
@@ -3690,10 +3929,9 @@ public:
             roll.setSize(980, 406);
             roll.setVisible(true);
             roll.setClip((juce::int64) midiClip->itemID.getRawID());
-            const int rows = (406 - PianoRoll::kHeaderHeight - PianoRoll::kExpressionHeight) / PianoRoll::kRowHeight;
             auto mouse = [&](int pitch, int buttons)
             {
-                const juce::Point<float> p(20.0f, (float) (PianoRoll::kHeaderHeight + (60 + rows / 2 - pitch) * PianoRoll::kRowHeight + 4));
+                const juce::Point<float> p(20.0f, roll.yForNote(pitch) + 4.0f);
                 const auto now = juce::Time::getCurrentTime();
                 return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), p, juce::ModifierKeys(buttons),
                                         0, 0, 0, 0, 0, &roll, &roll, now, p, now, 1, false);
@@ -4774,6 +5012,65 @@ public:
                 expect(diff < 1.0e-6f, "Mix 0: dry");
             }
 
+            beginTest("Modulation factory presets select and render all five new modes");
+            {
+                Standalone<ChorusEffect> mod(fresh);
+                expectEquals(mod.effect->getName(), juce::String("Modulation"));
+                expectEquals(Presets::folderFor(*mod.effect).getFileName(), juce::String("Chorus"));
+                const auto legacy = Presets::find(*mod.effect, "CE-2 Guitar", true);
+                expect(legacy.has_value());
+                if (legacy)
+                {
+                    juce::String error;
+                    expect(Presets::apply(*mod.effect, *legacy, error), error);
+                    expectEquals(juce::roundToInt(mod->mode->getCurrentValue()), (int) ChorusEffect::CE2);
+                    expectWithinAbsoluteError(mod->rate->getCurrentValue(), 0.9f, 0.001f);
+                }
+
+                int newPresets = 0;
+                std::set<int> modes;
+                for (const auto& preset : Presets::list(*mod.effect))
+                {
+                    if (!preset.factory || preset.tree["category"].toString().isEmpty()
+                        || preset.tree["category"].toString() == "Chorus")
+                        continue;
+                    ++newPresets;
+                    juce::String error;
+                    expect(Presets::apply(*mod.effect, preset, error), preset.name + " " + error);
+                    modes.insert(juce::roundToInt(mod->mode->getCurrentValue()));
+                    mod.plugin->reset();
+                    const auto input = sine(660.0, 1.0f, 0.3f);
+                    auto output = input;
+                    render(*mod.plugin, output);
+                    float difference = 0.0f;
+                    bool finite = true;
+                    for (int ch = 0; ch < output.getNumChannels(); ++ch)
+                        for (int i = 0; i < output.getNumSamples(); ++i)
+                        {
+                            const auto sample = output.getSample(ch, i);
+                            finite = finite && std::isfinite(sample) && std::abs(sample) < 2.0f;
+                            difference = std::max(difference, std::abs(sample - input.getSample(ch, i)));
+                        }
+                    expect(finite, preset.name + " remains bounded");
+                    expect(difference > 0.02f, preset.name + " changes the signal");
+                }
+                expectEquals(newPresets, 12);
+                expect(modes == std::set<int> { ChorusEffect::Flanger, ChorusEffect::Phaser, ChorusEffect::Vibrato,
+                                                ChorusEffect::Tremolo, ChorusEffect::AutoPan });
+
+                for (const auto mode : modes)
+                {
+                    set(mod->mode, (float) mode);
+                    set(mod->mix, 0.0f);
+                    mod.plugin->reset();
+                    const auto input = sine(440.0, 0.25, 0.3f, 1);
+                    auto output = input;
+                    render(*mod.plugin, output);
+                    expect(std::equal(input.getReadPointer(0), input.getReadPointer(0) + input.getNumSamples(),
+                                      output.getReadPointer(0)), "Mix 0 passes mono input through unchanged");
+                }
+            }
+
             beginTest("Doubler: the double comes in late and detuned, wide in stereo; Mix 0 is dry; 1 voice is mono");
             {
                 Standalone<DoublerEffect> d(fresh);
@@ -5494,6 +5791,92 @@ public:
                 writer->writeFromAudioSampleBuffer(tone, 0, tone.getNumSamples());
                 return f;
             };
+
+            beginTest("Noise Generator produces coloured noise and plays only held notes when gated");
+            {
+                Standalone<NoiseGenerator> noise(fresh);
+                expect(noise->midiGate->getCurrentValue() > 0.5f);
+                set(noise->midiGate, 0.f);
+                for (const auto flavour : { NoiseGenerator::White, NoiseGenerator::Pink,
+                                           NoiseGenerator::Brown, NoiseGenerator::Blue, NoiseGenerator::Digi })
+                {
+                    set(noise->flavour, (float) flavour);
+                    noise.plugin->reset();
+                    juce::AudioBuffer<float> signal(2, 2048);
+                    signal.clear();
+                    render(*noise.plugin, signal);
+                    expect(signal.getRMSLevel(0, 512, 1024) > 1.0e-4f);
+                }
+
+                set(noise->flavour, (float) NoiseGenerator::Digi);
+                set(noise->midiGate, 1.f);
+                noise.plugin->reset();
+                juce::AudioBuffer<float> signal(2, 2048);
+                for (int ch = 0; ch < 2; ++ch)
+                    std::fill_n(signal.getWritePointer(ch), 2048, 0.125f);
+                te::MidiMessageArray midi;
+                midi.addMidiMessage(juce::MidiMessage::noteOn(1, 69, (juce::uint8) 100), 256.0 / kRate, {});
+                midi.addMidiMessage(juce::MidiMessage::noteOn(1, 81, (juce::uint8) 100), 512.0 / kRate, {});
+                midi.addMidiMessage(juce::MidiMessage::noteOff(1, 81), 896.0 / kRate, {});
+                midi.addMidiMessage(juce::MidiMessage::noteOff(1, 69), 1500.0 / kRate, {});
+                const te::TimeRange duration(te::TimePosition(), te::TimeDuration::fromSeconds(2048.0 / kRate));
+                const te::PluginRenderContext fc(&signal, 0, 2048, &midi, 0.0, duration, true, false, false, false);
+                noise.plugin->applyToBuffer(fc);
+                expectEquals(midi.size(), 4, "MIDI passes through");
+                expectWithinAbsoluteError(signal.getRMSLevel(0, 0, 256), 0.f, 0.00001f, "silent before key down");
+                expectWithinAbsoluteError(signal.getRMSLevel(0, 1800, 200), 0.f, 0.00001f, "silent after release");
+
+                const auto periodicError = [&](int start, int lag)
+                {
+                    float difference = 0.f;
+                    for (int i = start; i < start + 160; ++i)
+                        difference += std::abs(signal.getSample(0, i) - signal.getSample(0, i + lag));
+                    return difference;
+                };
+                expect(periodicError(600, 55) < periodicError(600, 70) * 0.3f, "upper A has the shorter period");
+                expect(periodicError(1000, 109) < periodicError(1000, 55) * 0.3f,
+                       "releasing the upper key returns to the held lower A");
+            }
+
+            beginTest("A MIDI clip plays gated Digi noise through the instrument slot");
+            {
+                AudioEngine noiseEngine;
+                Project song(noiseEngine);
+                noiseEngine.setTrackMidi(0, true);
+                juce::String error;
+                auto* noise = dynamic_cast<NoiseGenerator*>(noiseEngine.setInstrument(0, NoiseGenerator::xmlTypeName, error));
+                expect(noiseEngine.getInstrument(0) == noise);
+                expect(noiseEngine.getInserts(0).empty());
+                auto* clip = song.addMidiBar(0, 0);
+                expect(noise != nullptr && clip != nullptr, error);
+                if (noise != nullptr && clip != nullptr)
+                {
+                    set(noise->flavour, (float) NoiseGenerator::Digi);
+                    set(noise->midiGate, 1.f);
+                    clip->getSequence().addNote(69, te::BeatPosition::fromBeats(1.0),
+                                               te::BeatDuration::fromBeats(1.0), 100, 0,
+                                               &song.getEdit().getUndoManager());
+                    const auto file = dir.getChildFile("gated-noise.wav");
+                    expect(song.exportMix(file, error), error);
+                    std::unique_ptr<juce::AudioFormatReader> reader(
+                        juce::WavAudioFormat().createReaderFor(file.createInputStream().release(), true));
+                    expect(reader != nullptr);
+                    if (reader != nullptr)
+                    {
+                        const int count = (int) (0.05 * reader->sampleRate);
+                        juce::AudioBuffer<float> audio(2, count);
+                        const auto levelAtBeat = [&](double beat)
+                        {
+                            const auto time = song.getEdit().tempoSequence.toTime(te::BeatPosition::fromBeats(beat));
+                            reader->read(&audio, 0, count, juce::roundToInt(time.inSeconds() * reader->sampleRate), true, true);
+                            return audio.getMagnitude(0, count);
+                        };
+                        expect(levelAtBeat(0.25) < 0.00001f && levelAtBeat(2.25) < 0.00001f);
+                        expect(levelAtBeat(1.25) > 0.005f);
+                    }
+                }
+                song.getFolder().deleteRecursively();
+            }
 
             beginTest("MIDI panic: a held note on Hachi Studio's instruments lets go");
             {

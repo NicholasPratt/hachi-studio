@@ -4,6 +4,7 @@
 #include "../Audio/AnalogSynth.h"
 #include "../Model/TrackPalette.h"
 #include "Theme.h"
+#include "Widgets.h"
 #include "AutomationMenus.h"
 
 namespace
@@ -1027,6 +1028,193 @@ private:
 };
 }
 
+namespace
+{
+class BusCrossoverEditor final : public te::Plugin::EditorComponent, private juce::Timer
+{
+public:
+    BusCrossoverEditor(BusCrossover& effect, AudioEngine& audio, Project* song, int channel)
+        : crossover(effect), engine(audio), project(song), track(channel), cutoff(effect, effect.getControls().front())
+    {
+        setSize(700, 310);
+        addAndMakeVisible(cutoff);
+        addAndMakeVisible(main);
+        main.setTooltip("Send this channel directly to Main");
+        main.setColour(juce::TextButton::buttonOnColourId, inks[0]);
+        main.setColour(juce::TextButton::textColourOnId, Theme::bg);
+        main.onClick = [this]
+        {
+            engine.setTrackRoute(track, AudioEngine::Route::Main, !engine.hasTrackRoute(track, AudioEngine::Route::Main));
+            refresh();
+        };
+
+        for (size_t bus = 0; bus < sends.size(); ++bus)
+        {
+            auto& knob = sends[bus];
+            knob.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+            knob.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+            knob.setRange(0.0, 1.0, 0.01);
+            knob.setDoubleClickReturnValue(true, 0.0);
+            knob.setScrollWheelEnabled(false);
+            knob.setColour(juce::Slider::rotarySliderFillColourId, inks[bus + 1]);
+            knob.setTooltip("Post-fader send to Bus " + juce::String((int) bus + 1) + " (off at zero)");
+            knob.onValueChange = [this, bus]
+            {
+                const float value = (float) sends[bus].getValue();
+                engine.getTrack(track).sendLevels[bus] = value;
+                repaint();
+            };
+            knob.onDragEnd = [this] { if (project != nullptr) project->markDirty(); };
+            addAndMakeVisible(knob);
+        }
+
+        for (size_t i = 0; i < meters.size(); ++i)
+        {
+            meters[i].signalColour = inks[i];
+            addAndMakeVisible(meters[i]);
+        }
+
+        for (int i = 0; i < 3; ++i)
+            crossover.takePeaks(i);
+        crossover.meterActive.store(true, std::memory_order_relaxed);
+        refresh();
+        startTimerHz(25);
+    }
+
+    ~BusCrossoverEditor() override
+    {
+        stopTimer();
+        crossover.meterActive.store(false, std::memory_order_relaxed);
+    }
+
+    bool allowWindowResizing() override { return false; }
+    juce::ComponentBoundsConstrainer* getBoundsConstrainer() override { return nullptr; }
+
+    void resized() override
+    {
+        cutoff.setBounds(191, 141, 97, 104);
+        main.setBounds(347, rows[0] - 14, 112, 28);
+        for (size_t i = 0; i < sends.size(); ++i)
+            sends[i].setBounds(372, rows[i + 1] - 27, 62, 54);
+        for (size_t i = 0; i < meters.size(); ++i)
+            meters[i].setBounds(543, rows[i] - 8, 122, 16);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(Theme::bg);
+        const bool enabled = crossover.isEnabled();
+        const int splitY = 187;
+
+        label(g, "Channel", { 23, splitY - 35, 92, 20 }, Theme::text);
+        label(g, "Post-fader", { 23, splitY + 8, 92, 20 }, Theme::textDim, false);
+        line(g, Theme::textDim, { { 24, splitY }, { 124, splitY } }, true);
+        line(g, routeInk(0), { { 124, splitY }, { 124, rows[0] }, { 347, rows[0] } }, true);
+        line(g, Theme::textDim, { { 124, splitY }, { 177, splitY } }, true);
+
+        g.setColour(Theme::panelLight);
+        g.fillRoundedRectangle(177.f, 113.f, 125.f, 142.f, 8.f);
+        g.setColour(Theme::outline);
+        g.drawRoundedRectangle(177.f, 113.f, 125.f, 142.f, 8.f, 1.f);
+        label(g, enabled ? "Crossover" : "Crossover bypassed", { 182, 117, 115, 20 },
+              enabled ? Theme::text : Theme::textDim, true, juce::Justification::centred);
+
+        for (size_t bus = 0; bus < sends.size(); ++bus)
+        {
+            const size_t route = bus + 1;
+            const float y = (float) rows[route];
+            line(g, routeInk(route), { { 302, splitY }, { 327, splitY }, { 327, y }, { 370, y } }, true);
+            line(g, routeInk(route), { { 437, y }, { 543, y } }, true);
+            label(g, enabled ? (bus == 0 ? "Highs" : "Lows") : "Full range",
+                  { 328, (int) y - 28, 57, 16 }, routeInk(route), false);
+            const auto gain = sends[bus].getValue();
+            const auto text = gain > 0.0 ? juce::String(juce::Decibels::gainToDecibels(gain), 1) + " dB" : juce::String("Off");
+            label(g, text, { 367, (int) y + 27, 72, 18 }, Theme::textDim, false, juce::Justification::centred);
+        }
+
+        line(g, routeInk(0), { { 459, rows[0] }, { 543, rows[0] } }, true);
+        label(g, "Full range", { 202, rows[0] - 24, 90, 17 }, routeInk(0), false);
+        for (size_t i = 0; i < rows.size(); ++i)
+            label(g, i == 0 ? "Main" : "Bus " + juce::String((int) i),
+                  { 543, rows[i] - 33, 122, 19 }, routeInk(i));
+
+        g.setColour(Theme::textDim);
+        g.fillEllipse(120.f, (float) splitY - 4.f, 8.f, 8.f);
+        g.fillEllipse(323.f, (float) splitY - 4.f, 8.f, 8.f);
+    }
+
+private:
+    static void label(juce::Graphics& g, const juce::String& text, juce::Rectangle<int> area, juce::Colour colour,
+                      bool bold = true, juce::Justification alignment = juce::Justification::centredLeft)
+    {
+        g.setFont(Theme::font(bold ? 12.f : 10.f, bold));
+        g.setColour(colour);
+        g.drawFittedText(text, area, alignment, 1);
+    }
+
+    static void line(juce::Graphics& g, juce::Colour colour, std::initializer_list<juce::Point<float>> points, bool arrow)
+    {
+        juce::Path path;
+        auto point = points.begin();
+        path.startNewSubPath(*point++);
+        for (; point != points.end(); ++point)
+            path.lineTo(*point);
+        g.setColour(colour);
+        g.strokePath(path, juce::PathStrokeType(1.6f, juce::PathStrokeType::curved));
+        if (arrow)
+        {
+            const auto tip = path.getCurrentPosition();
+            juce::Path head;
+            head.addTriangle(tip.x, tip.y, tip.x - 7.f, tip.y - 3.5f, tip.x - 7.f, tip.y + 3.5f);
+            g.fillPath(head);
+        }
+    }
+
+    juce::Colour routeInk(size_t route) const
+    {
+        return routed[route] ? inks[route] : inks[route].withAlpha(0.40f);
+    }
+
+    void refresh()
+    {
+        const bool routingAvailable = engine.getState() != AudioEngine::State::Recording;
+        const auto& params = engine.getTrack(track);
+        routed[0] = engine.hasTrackRoute(track, AudioEngine::Route::Main);
+        main.setToggleState(routed[0], juce::dontSendNotification);
+        main.setEnabled(routingAvailable);
+        cutoff.update();
+        for (size_t bus = 0; bus < sends.size(); ++bus)
+        {
+            const float value = params.sendLevels[bus].load();
+            if (!sends[bus].isMouseButtonDown())
+                sends[bus].setValue(value, juce::dontSendNotification);
+            sends[bus].setEnabled(routingAvailable || value > 0.0f);
+            routed[bus + 1] = value > 0.0f;
+        }
+        for (size_t i = 0; i < meters.size(); ++i)
+        {
+            const auto reading = crossover.takePeaks((int) i);
+            meters[i].setPeaks(reading[0], reading[1]);
+        }
+        repaint();
+    }
+
+    void timerCallback() override { refresh(); }
+
+    BusCrossover& crossover;
+    AudioEngine& engine;
+    Project* project;
+    const int track;
+    ControlView cutoff;
+    juce::TextButton main { "Main" };
+    std::array<juce::Slider, 2> sends;
+    std::array<LevelMeter, 3> meters { LevelMeter(false), LevelMeter(false), LevelMeter(false) };
+    std::array<bool, 3> routed {};
+    static constexpr std::array<int, 3> rows { 58, 138, 236 };
+    const std::array<juce::Colour, 3> inks { Theme::accent, juce::Colour(kTrackPalette[0]), juce::Colour(kTrackPalette[1]) };
+};
+}
+
 void EffectEditor::install(AudioEngine* engine, Project* project)
 {
     menuEngine = engine;
@@ -1035,6 +1223,10 @@ void EffectEditor::install(AudioEngine* engine, Project* project)
     {
         if (auto custom = createSamplerEditor(e, engine, project))
             return custom;
+        if (auto* crossover = dynamic_cast<BusCrossover*>(&e); crossover != nullptr && engine != nullptr && crossover->getOwnerTrack() != nullptr)
+            for (int track = 0; track < kNumTracks; ++track)
+                if (engine->getAudioTrack(track) == crossover->getOwnerTrack())
+                    return std::make_unique<BusCrossoverEditor>(*crossover, *engine, project, track);
         if (auto* synth = dynamic_cast<AnalogSynth*>(&e))
             return std::make_unique<AnalogSynthEditor>(*synth);
         if (auto* eq = dynamic_cast<EqEffect*>(&e))

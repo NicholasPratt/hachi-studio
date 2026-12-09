@@ -215,7 +215,7 @@ void Presets::setRootFolder(const juce::File& folder) { rootOverride() = folder;
 
 juce::File Presets::folderFor(const EffectPlugin& effect)
 {
-    return getRootFolder().getChildFile(cleanName(effect.getName()));
+    return getRootFolder().getChildFile(cleanName(effect.getPresetFolderName()));
 }
 
 juce::String Presets::cleanName(const juce::String& name)

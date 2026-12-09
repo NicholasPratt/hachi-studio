@@ -1,3 +1,70 @@
+diff --git a/modules/tracktion_graph/tracktion_graph/tracktion_TestNodes.h b/modules/tracktion_graph/tracktion_graph/tracktion_TestNodes.h
+index 9a282a658e0..f8dabee5d82 100644
+--- a/modules/tracktion_graph/tracktion_graph/tracktion_TestNodes.h
++++ b/modules/tracktion_graph/tracktion_graph/tracktion_TestNodes.h
+@@ -372,12 +372,14 @@ static inline std::unique_ptr<Node> makeGainNode (std::unique_ptr<Node> input, f
+
+ //==============================================================================
+ //==============================================================================
++using AudioObserver = std::function<void (choc::buffer::ChannelArrayView<float>)>;
++
+ class GainNode final : public Node
+ {
+ public:
+     /** Creates a GainNode that doesn't own its input. */
+-    GainNode (Node* inputNode, std::function<float()> gainFunc, size_t nodeHashToUse = 0)
+-        : input (inputNode), gainFunction (std::move (gainFunc)), nodeHash (nodeHashToUse)
++    GainNode (Node* inputNode, std::function<float()> gainFunc, size_t nodeHashToUse = 0, AudioObserver observe = {})
++        : input (inputNode), gainFunction (std::move (gainFunc)), nodeHash (nodeHashToUse), observer (std::move (observe))
+     {
+         assert (input != nullptr);
+         assert (gainFunction);
+@@ -446,6 +448,8 @@ public:
+         }
+
+         lastGain = gain;
++        if (observer)
++            observer (pc.buffers.audio);
+     }
+
+ private:
+@@ -454,6 +458,7 @@ private:
+     std::function<float()> gainFunction;
+     float lastGain = 0.0f;
+     size_t nodeHash = 0;
++    AudioObserver observer;
+ };
+
+ //==============================================================================
+@@ -482,6 +487,8 @@ public:
+         return gainFunction;
+     }
+
++    AudioObserver outputObserver;
++
+     NodeProperties getNodeProperties() override
+     {
+         auto props = input->getNodeProperties();
+@@ -722,14 +729,15 @@ private:
+             // For each of the sends create a live gain node
+             for (int i = (int) sends.size(); --i >= 0;)
+             {
+-                auto gainFunction = sends[(size_t) i]->getGainFunction();
++                auto* send = sends[(size_t) i];
++                auto gainFunction = send->getGainFunction();
+
+                 if (! gainFunction)
+                     continue;
+
+-                ownedNodes.push_back (makeNode<GainNode> (std::move (sends[(size_t) i]), std::move (gainFunction), returnNodeID));
+-				sends.erase (std::find (sends.begin(), sends.end(), sends[(size_t) i]));
+-			}
++                ownedNodes.push_back (makeNode<GainNode> (send, std::move (gainFunction), returnNodeID, send->outputObserver));
++                sends.erase (sends.begin() + i);
++            }
+
+             if (ownedNodes.empty() && sends.size() == 1)
+             {
 diff --git a/modules/tracktion_engine/audio_files/tracktion_AudioFifo.h b/modules/tracktion_engine/audio_files/tracktion_AudioFifo.h
 index db6dd236777..11520936f5b 100644
 --- a/modules/tracktion_engine/audio_files/tracktion_AudioFifo.h
@@ -21,6 +88,19 @@ index db6dd236777..11520936f5b 100644
          return true;
      }
 
+diff --git a/modules/tracktion_engine/model/automation/tracktion_AutomatableParameter.cpp b/modules/tracktion_engine/model/automation/tracktion_AutomatableParameter.cpp
+index 41afe849974..0d12b1c032b 100644
+--- a/modules/tracktion_engine/model/automation/tracktion_AutomatableParameter.cpp
++++ b/modules/tracktion_engine/model/automation/tracktion_AutomatableParameter.cpp
+@@ -1453,7 +1453,7 @@ void AutomatableParameter::setParameterValue (float value, bool isFollowingCurve
+                     }
+                     else
+                     {
+-                        if (numPoints == 1)
++                        if (numPoints == 1 && ! isRecording)
+                             curve.movePoint (*this, 0, curve.getPointTime (0), value, false, &ed.getUndoManager());
+                     }
+                 }
 diff --git a/modules/tracktion_engine/playback/devices/tracktion_InputDevice.h b/modules/tracktion_engine/playback/devices/tracktion_InputDevice.h
 index b10abc63619..6f8fded0d5f 100644
 --- a/modules/tracktion_engine/playback/devices/tracktion_InputDevice.h
@@ -463,7 +543,7 @@ index 48805df96cc..0806f6b70cb 100644
  }
 
 diff --git a/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp b/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp
-index e46f6c79169..03bf941ad8f 100644
+index e46f6c79169..80db260d362 100644
 --- a/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp
 +++ b/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp
 @@ -1297,6 +1297,40 @@ std::unique_ptr<tracktion::graph::Node> createSidechainInputNodeForPlugin (Plugi
@@ -549,7 +629,7 @@ index e46f6c79169..03bf941ad8f 100644
      // If input has more channels than the plugin handles, wrap output in passthrough mode
      // so extra channels pass through unprocessed
      if (incomingChannels > effectivePluginChannels
-@@ -1443,9 +1512,140 @@ std::unique_ptr<tracktion::graph::Node> createNodeForRackInstance (RackInstance&
+@@ -1443,9 +1512,175 @@ std::unique_ptr<tracktion::graph::Node> createNodeForRackInstance (RackInstance&
                                       [dryGain = rackInstance.dryGain] { return dryGain->getCurrentValue(); });
  }
 
@@ -676,6 +756,41 @@ index e46f6c79169..03bf941ad8f 100644
 +    std::unique_ptr<Node> input, send;
 +};
 +
++class CrossoverMainMeterNode final : public Node
++{
++public:
++    CrossoverMainMeterNode (std::unique_ptr<Node> source, Plugin& plugin)
++        : input (std::move (source)), crossover (&plugin)
++    {
++        setOptimisations ({ graph::ClearBuffers::no, graph::AllocateAudioBuffer::no });
++    }
++
++    NodeProperties getNodeProperties() override
++    {
++        auto props = input->getNodeProperties();
++        hash_combine (props.nodeID, crossover->itemID.getRawID());
++        return props;
++    }
++
++    std::vector<Node*> getDirectInputNodes() override { return { input.get() }; }
++    bool isReadyToProcess() override { return input->hasProcessed(); }
++
++    void process (ProcessContext& pc) override
++    {
++        auto source = input->getProcessedOutput();
++        crossover->observeCrossoverOutput (0, source.audio);
++        setAudioOutput (input.get(), source.audio);
++        if (input->numOutputNodes == 1)
++            pc.buffers.midi.swapWith (source.midi);
++        else
++            pc.buffers.midi.copyFrom (source.midi);
++    }
++
++private:
++    std::unique_ptr<Node> input;
++    Plugin::Ptr crossover;
++};
++
  std::unique_ptr<tracktion::graph::Node> createPluginNodeForList (PluginList& list, const TrackMuteState* trackMuteState, std::unique_ptr<Node> node,
                                                                   tracktion::graph::PlayHeadState& playHeadState, const CreateNodeParams& params)
  {
@@ -690,7 +805,7 @@ index e46f6c79169..03bf941ad8f 100644
      for (auto p : list)
      {
          if (! params.forRendering && p->isFrozen())
-@@ -1457,12 +1657,27 @@ std::unique_ptr<tracktion::graph::Node> createPluginNodeForList (PluginList& lis
+@@ -1457,12 +1692,33 @@ std::unique_ptr<tracktion::graph::Node> createPluginNodeForList (PluginList& lis
          }
          else if (auto sendPlugin = dynamic_cast<AuxSendPlugin*> (p))
          {
@@ -702,7 +817,7 @@ index e46f6c79169..03bf941ad8f 100644
 +            const int bus = sendPlugin->getBusNumber();
 +            const auto makeSend = [&] (std::unique_ptr<Node> source)
 +            {
-+                return makeNode<AuxSendNode> (std::move (source), bus,
++                return std::make_unique<AuxSendNode> (std::move (source), bus,
                                                SampleRateAndBlockSize { params.sampleRate, params.blockSize },
 -                                              *sendPlugin,
 -                                              playHeadState, trackMuteState,
@@ -713,7 +828,13 @@ index e46f6c79169..03bf941ad8f 100644
 +            if (sendCrossover != nullptr && (bus == 0 || bus == 1))
 +            {
 +                auto filtered = makeNode<AuxSendCrossoverNode> (*node, *sendCrossover, bus);
-+                node = makeNode<AuxSendCrossoverOutputNode> (std::move (node), makeSend (std::move (filtered)));
++                auto send = makeSend (std::move (filtered));
++                if (! params.forRendering)
++                    send->outputObserver = [plugin = Plugin::Ptr (sendCrossover), bus] (auto audio)
++                    {
++                        plugin->observeCrossoverOutput (bus + 1, audio);
++                    };
++                node = makeNode<AuxSendCrossoverOutputNode> (std::move (node), std::move (send));
 +            }
 +            else
 +            {
@@ -722,7 +843,21 @@ index e46f6c79169..03bf941ad8f 100644
          }
          else if (auto returnPlugin = dynamic_cast<AuxReturnPlugin*> (p))
          {
-@@ -1989,6 +2204,65 @@ std::unique_ptr<tracktion::graph::Node> createMasterFadeInOutNode (Edit& edit,
+@@ -1684,6 +1940,13 @@ std::unique_ptr<tracktion::graph::Node> createNodeForAudioTrack (AudioTrack& at,
+
+     if (! params.forRendering)
+     {
++        for (auto* plugin : at.pluginList)
++            if (plugin->getAuxSendCrossover() != nullptr && ! plugin->isFrozen())
++            {
++                node = makeNode<CrossoverMainMeterNode> (std::move (node), *plugin);
++                break;
++            }
++
+         if (at.getWaveInputDevice().isEnabled())
+             node = makeNode<SendNode> (std::move (node), getWaveInputDeviceBusID (at.itemID));
+
+@@ -1989,6 +2252,65 @@ std::unique_ptr<tracktion::graph::Node> createMasterFadeInOutNode (Edit& edit,
  }
 
  //==============================================================================
@@ -788,7 +923,7 @@ index e46f6c79169..03bf941ad8f 100644
  std::unique_ptr<tracktion::graph::Node> createNodeForEdit (EditPlaybackContext& epc, std::atomic<double>& audibleTimeToUpdate, const CreateNodeParams& params)
  {
      Edit& edit = epc.edit;
-@@ -2174,6 +2448,8 @@ std::unique_ptr<tracktion::graph::Node> createNodeForEdit (EditPlaybackContext&
+@@ -2174,6 +2496,8 @@ std::unique_ptr<tracktion::graph::Node> createNodeForEdit (EditPlaybackContext&
                                                                           ChannelMap::conversion (incomingChannels, deviceChannels));
          }
 
@@ -1008,10 +1143,10 @@ index 9b10781ba3c..9a7eae3b943 100644
      auto pi = getAudioPluginInstance();
 
 diff --git a/modules/tracktion_engine/plugins/tracktion_Plugin.h b/modules/tracktion_engine/plugins/tracktion_Plugin.h
-index 3712e3e6e85..c659048b232 100644
+index 3712e3e6e85..48edb8db4c2 100644
 --- a/modules/tracktion_engine/plugins/tracktion_Plugin.h
 +++ b/modules/tracktion_engine/plugins/tracktion_Plugin.h
-@@ -346,6 +346,14 @@ public:
+@@ -346,6 +346,17 @@ public:
      */
      virtual BusLayout getBusses() const = 0;
 
@@ -1022,6 +1157,9 @@ index 3712e3e6e85..c659048b232 100644
 +
 +    /** Crossover frequency for the owning channel's first two aux sends. */
 +    virtual AutomatableParameter* getAuxSendCrossover() const { return nullptr; }
++
++    /** Observe the channel output (0) or a post-gain aux send (1 or 2) during playback. */
++    virtual void observeCrossoverOutput (int, choc::buffer::ChannelArrayView<float>) {}
 +
      /** Returns true if this plugin should be fed audio from upstream in the chain.
          The default derives from the bus layout: a non-synth that declares at least
