@@ -29,7 +29,7 @@ public:
     std::function<void()> onClicked;
     /** The height of the clip row beside this header (and of its automation lane). */
     void setRowHeight(int h) { if (rowHeight != h) { rowHeight = h; resized(); } }
-    std::function<void()> onShowMidiSettings;
+    std::function<void()> onShowMidiSettings, onOpenExternal;
 
 private:
     void edited();
@@ -39,6 +39,7 @@ private:
     void toggleLanes();
     void styleAutomationButton();
     void setMidi(bool);
+    void leaveExternalTrack(bool midi);
     void updateKind();
 
     AudioEngine& engine;
@@ -56,7 +57,7 @@ private:
     juce::String shownInstrument, shownRouting;
     // Instrument menu items for the MIDI routing (the plugin list uses ids far above these).
     enum { kAllInputs = 1000, kFirstInput, kMissingInput = 1999, kAnyChannel = 2000, kNoOutput = 3000, kFirstOutput,
-           kMissingOutput = 3998, kBothPlay = 3999, kMidiSettings = 4000, kFirstBuiltIn = 5000 };
+           kMissingOutput = 3998, kBothPlay = 3999, kMidiSettings = 4000, kFirstBuiltIn = 5000, kExternalPart = 6000 };
     juce::Slider volume, pan;
     LevelMeter meter { false };
 

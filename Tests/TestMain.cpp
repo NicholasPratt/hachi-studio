@@ -28,6 +28,8 @@
 #include "../Source/Audio/EqDeEsser.h"
 #include "../Source/Audio/ReverbEffect.h"
 #include "../Source/Audio/Arpeggiator.h"
+#include "../Source/Audio/MidiControl.h"
+#include "../Source/Audio/PluginModulation.h"
 #include "../Source/Audio/AnalogSynth.h"
 #include "../Source/Audio/NoiseGenerator.h"
 #include "../Source/Audio/DrumSampler.h"
@@ -1990,6 +1992,255 @@ public:
         expect(input->isChannelAllowed(4), "any channel again");
     }
 };
+
+class ExternalMidiTests : public juce::UnitTest
+{
+public:
+    ExternalMidiTests() : juce::UnitTest("External MIDI parts", "hachi") {}
+
+    void runTest() override
+    {
+        AudioEngine engine;
+        auto& devices = engine.getTracktion().getDeviceManager();
+        auto& io = devices.getHostedAudioDeviceInterface();
+        te::HostedAudioDeviceInterface::Parameters audioSettings;
+        audioSettings.sampleRate = 48000;
+        audioSettings.blockSize = 128;
+        audioSettings.useMidiDevices = true;
+        io.initialise(audioSettings);
+        io.prepareToPlay(audioSettings.sampleRate, audioSettings.blockSize);
+        devices.dispatchPendingUpdates();
+        Project project(engine);
+        constexpr int track = 2;
+        auto* host = engine.getAudioTrack(track);
+
+        beginTest("One arrangement lane can edit independent clips at the same time");
+        engine.setExternalTrack(track, true);
+        expect(engine.isExternalTrack(track));
+        expect(engine.isTrackMidi(track));
+        expect(engine.getAudioTrack(track) == host);
+        expect(engine.getExternalPartTrack(track, 16) != nullptr);
+
+        auto* first = project.addMidiBar(track, 0);
+        expect(first != nullptr);
+        if (first == nullptr)
+            return;
+        const auto firstId = (juce::int64) first->itemID.getRawID();
+        first->getSequence().addNote(60, {}, te::BeatDuration::fromBeats(1), 90, 0, nullptr);
+        expectEquals(first->getMidiChannel().getChannelNumber(), 1);
+
+        engine.setExternalChannel(track, 6);
+        project.refreshExternalParts();
+        expect(project.getArrangement().tracks[(size_t) track].empty());
+        auto* second = project.addMidiBar(track, 0);
+        expect(second != nullptr);
+        if (second == nullptr)
+            return;
+        second->getSequence().addNote(65, {}, te::BeatDuration::fromBeats(1), 95, 0, nullptr);
+        const auto secondId = (juce::int64) second->itemID.getRawID();
+        expectEquals(second->getMidiChannel().getChannelNumber(), 6);
+        auto* partOne = engine.getExternalPartTrack(track, 1);
+        auto* partSix = engine.getExternalPartTrack(track, 6);
+        expect(partOne != nullptr && partOne->getClips().contains(first)
+               && partOne->getOutput().getDestinationTrack() == host);
+        expect(partSix != nullptr && partSix->getClips().contains(second)
+               && partSix->getOutput().getDestinationTrack() == host);
+        expect(project.getArrangement().findClip(firstId) == nullptr);
+        expect(project.getArrangement().findClip(secondId) != nullptr);
+
+        engine.setExternalChannel(track, 1);
+        project.refreshExternalParts();
+        expect(project.getArrangement().findClip(firstId) != nullptr);
+        expect(project.getArrangement().findClip(secondId) == nullptr);
+        expectEquals(first->getSequence().getNumNotes(), 1);
+        expectEquals(second->getSequence().getNumNotes(), 1);
+
+        beginTest("The external piano roll switches clips and opens both part pages");
+        {
+            PianoRoll roll(engine, project);
+            roll.setSize(940, 312);
+            roll.setExternalTrack(track);
+            expectEquals(roll.getClipId(), firstId);
+
+            juce::ComboBox* selector = nullptr;
+            juce::TextButton* mixer = nullptr;
+            juce::TextButton* patches = nullptr;
+            for (auto* child : roll.getChildren())
+            {
+                if (auto* box = dynamic_cast<juce::ComboBox*>(child); box != nullptr && box->getText() == "MIDI 1")
+                    selector = box;
+                if (auto* button = dynamic_cast<juce::TextButton*>(child))
+                {
+                    if (button->getButtonText() == "MIDI Mixer") mixer = button;
+                    if (button->getButtonText() == "Patches") patches = button;
+                }
+            }
+            expect(selector != nullptr && mixer != nullptr && patches != nullptr);
+            if (selector != nullptr)
+            {
+                selector->setSelectedId(6, juce::sendNotificationSync);
+                expectEquals(roll.getClipId(), secondId);
+                selector->setSelectedId(1, juce::sendNotificationSync);
+                expectEquals(roll.getClipId(), firstId);
+            }
+            if (mixer != nullptr && patches != nullptr)
+            {
+                mixer->onClick();
+                expect(roll.createComponentSnapshot(roll.getLocalBounds()).isValid());
+                patches->onClick();
+                expect(roll.createComponentSnapshot(roll.getLocalBounds()).isValid());
+            }
+        }
+
+        beginTest("Selected-channel recording remaps, incoming-channel mode arms separate input targets");
+        auto settings = engine.getExternalPart(track, 6);
+        settings.armed = true;
+        settings.replace = true;
+        settings.controls.sendPatch = true;
+        settings.controls.msb = 3;
+        settings.controls.lsb = 11;
+        settings.controls.program = 42;
+        settings.controls.volume = 82;
+        engine.setExternalPart(track, 6, settings);
+        engine.setExternalChannel(track, 6);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(300);
+        engine.syncNow();
+        const auto getInput = [&](int channel) -> te::MidiInputDevice*
+        {
+            for (const auto& device : devices.getMidiInDevices())
+                if (device->getName() == "Hachi Studio External 3 Channel " + juce::String(channel))
+                    return device.get();
+            return nullptr;
+        };
+        const auto verifyTarget = [&]
+        {
+            auto* lane = engine.getExternalPartTrack(track, 6);
+            for (auto* input : project.getEdit().getAllInputDevices())
+                if (&input->getInputDevice() == getInput(6) && input->getTargets().contains(lane->itemID))
+                    return input->isRecordingEnabled(lane->itemID);
+            return false;
+        };
+        if (auto* input = getInput(6))
+        {
+            expectEquals(input->getChannelToUse().getChannelNumber(), 6);
+            expect(input->isChannelAllowed(1) && input->isChannelAllowed(6));
+            expect(input->replaceExistingClips && !input->mergeRecordings);
+            expect(verifyTarget());
+        }
+        else
+            expect(false, "Part 6 has its own input");
+
+        engine.setRecordsByIncomingChannel(track, true);
+        engine.setExternalChannel(track, 1);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(300);
+        engine.syncNow();
+        if (auto* input = getInput(6))
+        {
+            expect(!input->isChannelAllowed(1) && input->isChannelAllowed(6));
+            expect(verifyTarget(), "The armed part remains active when the visible part changes");
+        }
+        else
+            expect(false, "Part 6 remains available");
+
+        beginTest("Two armed parts record simultaneous MIDI on their own channels");
+        const auto dir = juce::File::createTempFile("hachi-external-midi");
+        juce::String error;
+        auto oneSettings = engine.getExternalPart(track, 1);
+        oneSettings.armed = true;
+        engine.setExternalPart(track, 1, oneSettings);
+        engine.countInOn = false;
+        const auto start = 2 * engine.getSamplesPerBar();
+        engine.setPosition(start);
+        auto* partOneInput = getInput(1);
+        auto* partSixInput = getInput(6);
+        expect(partOneInput != nullptr && partSixInput != nullptr);
+        if (partOneInput != nullptr && partSixInput != nullptr && engine.record(dir.getChildFile("Audio"), error))
+        {
+            juce::AudioBuffer<float> audio(2, audioSettings.blockSize);
+            juce::MidiBuffer midi;
+            const auto process = [&](int blocks)
+            {
+                for (int i = 0; i < blocks; ++i)
+                {
+                    audio.clear();
+                    io.processBlock(audio, midi);
+                }
+            };
+            const auto note = [](te::MidiInputDevice& input, int channel, int number, bool on)
+            {
+                input.handleIncomingMidiMessage(on ? juce::MidiMessage::noteOn(channel, number, (juce::uint8) 100)
+                                                   : juce::MidiMessage::noteOff(channel, number), input.getMPESourceID());
+            };
+            process(32);
+            note(*partOneInput, 1, 72, true);
+            note(*partSixInput, 6, 78, true);
+            note(*partSixInput, 1, 80, true);
+            process(96);
+            note(*partOneInput, 1, 72, false);
+            note(*partSixInput, 6, 78, false);
+            note(*partSixInput, 1, 80, false);
+            process(32);
+            engine.stop();
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(120);
+            for (const auto& [channel, pitch] : std::array { std::pair { 1, 72 }, std::pair { 6, 78 } })
+            {
+                auto* lane = engine.getExternalPartTrack(track, channel);
+                te::MidiClip* recorded = nullptr;
+                for (auto* clip : lane->getClips())
+                    if (clip->getPosition().getStart() >= engine.toTime(start - audioSettings.blockSize))
+                        recorded = dynamic_cast<te::MidiClip*>(clip);
+                expect(recorded != nullptr, "Part " + juce::String(channel) + " recorded a clip");
+                if (recorded != nullptr)
+                {
+                    expectEquals(recorded->getMidiChannel().getChannelNumber(), channel);
+                    const auto& notes = recorded->getSequence().getNotes();
+                    expectEquals(notes.size(), 1);
+                    if (!notes.isEmpty())
+                        expectEquals(notes[0]->getNoteNumber(), pitch);
+                }
+            }
+        }
+        else
+            expect(false, error);
+
+        beginTest("Part notes and mixer settings survive a project save and reopen");
+        expect(project.saveAs(dir, error), error);
+        expect(project.load(dir, error), error);
+        expect(engine.isExternalTrack(track));
+        expect(engine.recordsByIncomingChannel(track));
+        expectEquals(engine.getExternalPart(track, 6).controls.program, 42);
+        expectEquals(engine.getExternalPart(track, 6).controls.volume, 82);
+        expect(project.getMidiClip(firstId) != nullptr && project.getMidiClip(secondId) != nullptr);
+        beginTest("Populated external tracks convert to MIDI or audio with undoable clip removal");
+        engine.setExternalChannel(track, 1);
+        const auto midiPlan = engine.planExternalConversion(track, true);
+        expectEquals(midiPlan.keepChannel, 1);
+        expect(midiPlan.keptClips > 0 && midiPlan.discardedClips > 0);
+        expect(!engine.convertExternalTrack(track, true, false), "Clip removal requires confirmation");
+        expect(engine.convertExternalTrack(track, true, true));
+        project.refreshExternalParts();
+        expect(engine.isTrackMidi(track) && !engine.isExternalTrack(track));
+        expect(project.getArrangement().findClip(firstId) != nullptr);
+        expect(project.getMidiClip(secondId) == nullptr);
+        expect(project.undo());
+        expect(engine.isExternalTrack(track));
+        expect(project.getMidiClip(firstId) != nullptr && project.getMidiClip(secondId) != nullptr);
+
+        const auto audioPlan = engine.planExternalConversion(track, false);
+        expectEquals(audioPlan.discardedClips, midiPlan.keptClips + midiPlan.discardedClips);
+        expect(!engine.convertExternalTrack(track, false, false), "Clip removal requires confirmation");
+        expect(engine.convertExternalTrack(track, false, true));
+        project.refreshExternalParts();
+        expect(!engine.isTrackMidi(track) && !engine.isExternalTrack(track));
+        expect(project.getMidiClip(firstId) == nullptr && project.getMidiClip(secondId) == nullptr);
+        expect(project.undo());
+        expect(engine.isExternalTrack(track));
+        expect(project.getMidiClip(firstId) != nullptr && project.getMidiClip(secondId) != nullptr);
+        dir.deleteRecursively();
+    }
+};
+
+static ExternalMidiTests externalMidiTests;
 
 class MidiAssignTests : public juce::UnitTest
 {
@@ -4064,6 +4315,162 @@ public:
     }
 };
 
+class PluginModulationTests : public juce::UnitTest
+{
+public:
+    PluginModulationTests() : juce::UnitTest("Plugin modulation", "hachi") {}
+
+    void runTest() override
+    {
+        beginTest("A synced bipolar LFO is heard in the export");
+        const auto dir = juce::File::createTempFile("hachi-plugin-modulation");
+        dir.createDirectory();
+        {
+            AudioEngine engine;
+            Project project(engine);
+            auto& edit = project.getEdit();
+            const double rate = engine.getSampleRate();
+            const auto input = writeWav(dir.getChildFile("tone.wav"), rate, (int) rate, 0.5f);
+            juce::String error;
+            expect(project.importAudio(input, 0, 0, error), error);
+
+            auto plugin = engine.getAudioTrack(0)->getVolumePlugin();
+            expect(PluginModulation::apply(*plugin, *plugin->volParam, te::LFOModifier::waveSquare,
+                                           true, 1.f, te::ModifierCommon::quarter, 0.7f));
+            auto assignment = PluginModulation::find(*plugin);
+            expect(assignment.parameter == plugin->volParam);
+            if (assignment.source != nullptr)
+            {
+                expectEquals((int) assignment.source->bipolar.get(), 1);
+                expectEquals((int) assignment.source->syncType.get(), (int) te::ModifierCommon::transport);
+            }
+
+            const auto output = dir.getChildFile("modulated.wav");
+            expect(project.exportMix(output, error), error);
+            auto reader = std::unique_ptr<juce::AudioFormatReader>(
+                juce::WavAudioFormat().createReaderFor(output.createInputStream().release(), true));
+            expect(reader != nullptr);
+            if (reader != nullptr && reader->lengthInSamples >= (int) (0.45 * rate))
+            {
+                juce::AudioBuffer<float> audio(2, (int) reader->lengthInSamples);
+                reader->read(&audio, 0, audio.getNumSamples(), 0, true, true);
+                const int window = (int) (0.06 * rate);
+                const float early = audio.getMagnitude(0, (int) (0.08 * rate), window);
+                const float late = audio.getMagnitude(0, (int) (0.34 * rate), window);
+                expect(std::abs(early - late) > 0.15f, "the two halves of the LFO cycle have different gain");
+            }
+
+            beginTest("Retargeting reuses the LFO and is undoable");
+            expect(PluginModulation::apply(*plugin, *plugin->panParam, te::LFOModifier::waveTriangle,
+                                           false, 2.5f, te::ModifierCommon::hertz, 0.25f));
+            auto retargeted = PluginModulation::find(*plugin);
+            expect(retargeted.parameter == plugin->panParam);
+            expect(retargeted.source == assignment.source);
+            if (retargeted.source != nullptr)
+            {
+                expectWithinAbsoluteError(retargeted.source->rate.get(), 2.5f, 0.001f);
+                expectEquals((int) retargeted.source->bipolar.get(), 0);
+            }
+            expect(edit.getUndoManager().undo());
+            expect(PluginModulation::find(*plugin).parameter == plugin->volParam);
+
+            beginTest("Master inserts have an LFO and removing an insert removes its LFO");
+            auto* filter = engine.addEffect(AudioEngine::kMasterBus, FilterEffect::xmlTypeName, error);
+            expect(filter != nullptr, error);
+            if (filter != nullptr && !filter->getAutomatableParameters().isEmpty())
+            {
+                auto* target = filter->getAutomatableParameters()[0];
+                expect(PluginModulation::apply(*filter, *target, te::LFOModifier::waveSine,
+                                               true, 1.f, te::ModifierCommon::hertz, 0.25f));
+                auto* modifiers = PluginModulation::getModifierList(*filter);
+                const int count = modifiers != nullptr ? modifiers->getModifiers().size() : 0;
+                expect(count > 0);
+                engine.removeInsert(*filter);
+                if (modifiers != nullptr)
+                    expectEquals(modifiers->getModifiers().size(), count - 1);
+                expect(edit.getUndoManager().undo());
+                expectEquals((int) engine.getInserts(AudioEngine::kMasterBus).size(), 1);
+            }
+        }
+        dir.deleteRecursively();
+    }
+};
+
+static PluginModulationTests pluginModulationTests;
+
+class MidiPatchListTests : public juce::UnitTest
+{
+public:
+    MidiPatchListTests() : juce::UnitTest("MIDI patch lists", "hachi") {}
+
+    void runTest() override
+    {
+        constexpr auto json = R"({"version":1,"instrument":"Example Keyboard","patches":[
+            {"name":"Studio Piano","msb":0,"lsb":0,"program":0,"group":"Pianos"},
+            {"name":"Warm Pad","msb":2,"lsb":5,"program":127}
+        ]})";
+        beginTest("Validate patch names and raw MIDI addresses");
+        MidiControlEffect::PatchList list;
+        const auto parsed = MidiControlEffect::parsePatchList(json, list);
+        expect(parsed.wasOk(), parsed.getErrorMessage());
+        expectEquals((int) list.patches.size(), 2);
+        if (list.patches.size() != 2)
+            return;
+        expect(list.patches[1].address == MidiControlEffect::PatchAddress { 2, 5, 127 });
+        expectEquals(list.patches[0].group, juce::String("Pianos"));
+        const auto parse = [&](juce::String text) { return MidiControlEffect::parsePatchList(text, list); };
+        expect(parse(juce::String(json).replace("127", "128")).failed());
+        expect(parse(juce::String(json).replace("\"program\":127", "\"program\":\"127\"")).failed());
+        expect(parse(juce::String(json).replace("\"msb\":2,\"lsb\":5,\"program\":127",
+                                              "\"msb\":0,\"lsb\":0,\"program\":0")).failed());
+        expectEquals((int) list.patches.size(), 2, "Invalid input leaves the existing list intact");
+
+        beginTest("Import, recall and select a named patch");
+        AudioEngine engine;
+        Project project(engine);
+        engine.setTrackMidi(0, true);
+        juce::String error;
+        auto* control = dynamic_cast<MidiControlEffect*>(engine.addEffect(0, MidiControlEffect::xmlTypeName, error));
+        expect(control != nullptr, error);
+        if (control == nullptr)
+            return;
+
+        const auto file = juce::File::createTempFile(".json");
+        expect(file.replaceWithText(json));
+        const auto loaded = control->loadPatchList(file);
+        expect(loaded.wasOk(), loaded.getErrorMessage());
+        const auto imported = control->getPatchListText();
+        expect(imported.isNotEmpty());
+        expect(file.replaceWithText("{}"));
+        expect(control->loadPatchList(file).failed());
+        file.deleteFile();
+
+        control->selectPatch(list.patches[1].address);
+        expect(control->getPatchAddress() == list.patches[1].address);
+        auto saved = juce::ValueTree::fromXml(control->state.toXmlString());
+        expect(saved.isValid());
+        control->clearPatchList();
+        expect(control->getPatchListText().isEmpty());
+        control->restorePluginStateFromValueTree(saved);
+        expectEquals(control->getPatchListText(), imported);
+
+        te::MidiMessageArray midi;
+        juce::AudioBuffer<float> audio(2, 512);
+        const te::TimeRange range(te::TimePosition(), te::TimeDuration::fromSeconds(512.0 / 48000.0));
+        const te::PluginRenderContext context(&audio, 0, 512, &midi, 0.0, range, true, false, false, false);
+        control->applyToBuffer(context);
+        expectEquals(midi.size(), 48);
+        if (midi.size() >= 3)
+        {
+            expect(midi[0].isControllerOfType(0) && midi[0].getControllerValue() == 2);
+            expect(midi[1].isControllerOfType(32) && midi[1].getControllerValue() == 5);
+            expect(midi[2].isProgramChange() && midi[2].getProgramChangeNumber() == 127);
+        }
+    }
+};
+
+static MidiPatchListTests midiPatchListTests;
+
 /** Hachi Studio's own effects: in the insert slots like any plugin, and what each one does to sound. */
 class EffectTests : public juce::UnitTest
 {
@@ -4380,6 +4787,54 @@ public:
                 expectWithinAbsoluteError(b.getSample(1, 4800), 0.0f, 1.0e-3f);
                 expectWithinAbsoluteError(b.getSample(1, 9600), 0.5f, 1.0e-3f, "then the right");
                 expectWithinAbsoluteError(b.getSample(0, 9600), 0.0f, 1.0e-3f);
+            }
+
+            beginTest("Delay blends normal and pitched echoes and can snap the shifted pitch to a scale");
+            {
+                Standalone<DelayEffect> d(fresh);
+                set(d->sync, 0.f);
+                set(d->time, 250.f);
+                set(d->feedback, 0.f);
+                set(d->lowCut, 20.f);
+                set(d->highCut, 20000.f);
+                set(d->mix, 1.f);
+
+                const auto play = [&](double hz)
+                {
+                    d.plugin->reset();
+                    auto audio = sine(hz, 1.2);
+                    render(*d.plugin, audio);
+                    return audio;
+                };
+
+                set(d->pitchSemitones, 12.f);
+                set(d->pitchMix, 0.5f);
+                const auto blended = play(440.0);
+                const float normal = levelAt(blended, 440.0, 0.45, 1.1);
+                const float octave = levelAt(blended, 880.0, 0.45, 1.1);
+                expect(normal > -16.f && octave > -22.f,
+                       "Both repeat pitches are present (normal " + juce::String(normal, 1)
+                           + " dB, octave " + juce::String(octave, 1) + " dB)");
+                expect(rms(blended, 0, 0.0, 0.225) < 0.005f, "The shifter stays on the delayed branch");
+
+                set(d->pitchMix, 1.f);
+                set(d->pitchUnit, 0.f);
+                set(d->pitchCents, -50.f);
+                const auto cents = play(440.0);
+                const double expected = 440.0 * std::exp2(-0.5 / 12.0);
+                expectNear(frequency(cents, 0.45, 1.1, expected), expected, 0.006, "50 cents down");
+                expect(levelAt(cents, expected, 0.45, 1.1) > levelAt(cents, 440.0, 0.45, 1.1) + 15.f,
+                       "100% Pitch Mix leaves the shifted branch");
+
+                set(d->pitchUnit, 1.f);
+                set(d->pitchSemitones, 1.f);
+                set(d->scaleSnap, 1.f);
+                set(d->pitchKey, 0.f);
+                set(d->pitchScale, 1.f);
+                const auto snapped = play(450.0);
+                const double b4 = 440.0 * std::exp2(2.0 / 12.0);
+                expectNear(frequency(snapped, 0.45, 1.1, b4), b4, 0.006,
+                           "The shifted target lands on B in C major");
             }
 
             beginTest("Auto Pan: sweeps left and right, and locks to the song position");
@@ -5567,6 +6022,65 @@ public:
                 engine.setTrackMidi(7, false);
             }
 
+            beginTest("MIDI Control sends setup before notes and preserves held pitches through edits");
+            {
+                Standalone<MidiControlEffect> control(fresh);
+                const auto configure = [&](const juce::String& name, float value)
+                {
+                    for (const auto& entry : control->getControls())
+                        if (entry.param->paramID == name)
+                        {
+                            set(entry.param, value);
+                            return;
+                        }
+                    expect(false, "Missing MIDI Control parameter " + name);
+                };
+                configure("channel", 2);
+                configure("transpose", 12);
+                configure("scale", 1);
+                configure("bankEnabled", 1);
+                configure("bankMsb", 4);
+                configure("bankLsb", 7);
+                configure("program", 12);
+                configure("ccEnabled", 1);
+                configure("ccType1", 8);  // CC 7: channel volume
+                configure("ccValue1", 16383);
+                configure("ccType2", 121); // pitch wheel
+
+                te::MidiMessageArray midi;
+                juce::AudioBuffer<float> audio(2, 512);
+                const te::TimeRange range(te::TimePosition(), te::TimeDuration::fromSeconds(512 / kRate));
+                const te::PluginRenderContext context(&audio, 0, 512, &midi, 0.0, range, true, false, false, false);
+                midi.addMidiMessage(juce::MidiMessage::noteOn(2, 61, (juce::uint8) 100), 0);
+                midi.addMidiMessage(juce::MidiMessage::noteOn(1, 61, (juce::uint8) 100), 0);
+                control->applyToBuffer(context);
+                expectEquals(midi.size(), 7);
+                if (midi.size() == 7)
+                {
+                    expect(midi[0].isControllerOfType(0) && midi[0].getControllerValue() == 4);
+                    expect(midi[1].isControllerOfType(32) && midi[1].getControllerValue() == 7);
+                    expect(midi[2].isProgramChange() && midi[2].getProgramChangeNumber() == 12);
+                    expect(midi[3].isControllerOfType(7) && midi[3].getControllerValue() == 127);
+                    expect(midi[4].isPitchWheel() && midi[4].getPitchWheelValue() == 8192);
+                    expect(midi[5].isNoteOn() && midi[5].getChannel() == 2 && midi[5].getNoteNumber() == 72);
+                    expect(midi[6].isNoteOn() && midi[6].getChannel() == 1 && midi[6].getNoteNumber() == 61);
+                }
+
+                configure("transpose", -12);
+                midi.clear();
+                midi.addMidiMessage(juce::MidiMessage::noteOff(2, 61), 0);
+                control->applyToBuffer(context);
+                expectEquals(midi.size(), 1);
+                if (midi.size() == 1)
+                    expect(midi[0].isNoteOff() && midi[0].getNoteNumber() == 72);
+
+                midi.clear();
+                control->midiPanic();
+                control->applyToBuffer(context);
+                expect(midi.isAllNotesOff);
+                expectEquals(midi.size(), 32);
+            }
+
             beginTest("Analog Synth: plays in tune, releases, is silent between notes, and goes mono");
             {
                 Standalone<AnalogSynth> syn(fresh);
@@ -6289,12 +6803,18 @@ public:
                 engine.setTrackMidi(2, true);
                 expect(engine.setInstrument(2, "hachiAnalogSynth", err) != nullptr, err);
                 te::Plugin::Ptr filter = engine.addEffect(2, FilterEffect::xmlTypeName, err);
-                te::Plugin::Ptr arp;
+                int midiCount = 0;
                 for (auto& type : EffectPlugin::getTypes())
                     if (type.kind == EffectPlugin::Kind::MidiEffect)
-                        arp = engine.addEffect(2, type.xmlType, err);
-                expect(arp != nullptr && filter != nullptr, err);
-                expect(!engine.canMoveInsert(2, 0, 1) && !engine.canMoveInsert(2, 1, 0), "a MIDI effect can't pass the instrument");
+                    {
+                        expect(engine.addEffect(2, type.xmlType, err) != nullptr, err);
+                        ++midiCount;
+                    }
+                expect(midiCount > 1 && filter != nullptr, err);
+                expect(engine.canMoveInsert(2, 0, 1), "MIDI effects can be reordered");
+                expect(!engine.canMoveInsert(2, midiCount - 1, midiCount)
+                           && !engine.canMoveInsert(2, midiCount, midiCount - 1),
+                       "a MIDI effect can't pass the instrument");
             }
 
             beginTest("Sidechain in the real mix: a muted key track ducks another track");

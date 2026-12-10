@@ -1,4 +1,6 @@
 #include "Effects.h"
+#include "PitchCorrect.h"
+#include <numeric>
 
 JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE("-Wshadow", "-Wshadow-field-in-constructor", "-Wsign-conversion", "-Wconversion",
                                     "-Wfloat-conversion", "-Wimplicit-float-conversion", "-Wshorten-64-to-32",
@@ -393,6 +395,88 @@ void GateEffect::applyToBuffer(const te::PluginRenderContext& fc)
 
 //==============================================================================
 // Delay
+namespace
+{
+    constexpr double delayPitchWindow = 0.080;
+    constexpr double delayPitchHop = 0.020;
+}
+
+struct DelayEffect::ShiftedRepeats
+{
+    static constexpr int chunkSize = 512, detectionWindow = 512;
+
+    signalsmith::stretch::SignalsmithStretch<float> shifter;
+    juce::AudioBuffer<float> input { 2, chunkSize }, output { 2, chunkSize };
+    std::array<float, chunkSize> gain {};
+    juce::SmoothedValue<float> blend;
+    EffectSvf low[2], high[2];
+    int latency = 0;
+    bool running = false;
+    float appliedShift = 0.0f;
+
+    std::array<float, 2 * detectionWindow> detection {};
+    int decimation = 1, decimationCount = 0, write = 0, filled = 0, newSamples = 0;
+    float sampleSum = 0;
+    double detectedPitch = 0.0;
+    int scaleNote = -1;
+
+    void resetTracking()
+    {
+        decimationCount = write = filled = newSamples = 0;
+        sampleSum = 0;
+        detectedPitch = 0.0;
+        scaleNote = -1;
+    }
+
+    void track(float sample)
+    {
+        sampleSum += sample;
+        if (++decimationCount < decimation)
+            return;
+
+        detection[(size_t) write] = detection[(size_t) (write + detectionWindow)] = sampleSum / (float) decimation;
+        write = (write + 1) % detectionWindow;
+        filled = juce::jmin(detectionWindow, filled + 1);
+        ++newSamples;
+        decimationCount = 0;
+        sampleSum = 0;
+    }
+
+    float shiftForScale(float interval, const std::array<bool, 12>& notes, double sampleRate)
+    {
+        if (newSamples >= 64 && filled == detectionWindow)
+        {
+            newSamples = 0;
+            const auto* samples = detection.data() + write;
+            const float sum = std::inner_product(samples, samples + detectionWindow, samples, 0.0f);
+            detectedPitch = sum > detectionWindow * 1.0e-6f
+                ? PitchCorrectEffect::detectPitch(samples, detectionWindow, sampleRate / decimation, 60.0, 1200.0)
+                : 0.0;
+        }
+        if (detectedPitch <= 0.0)
+        {
+            scaleNote = -1;
+            return interval;
+        }
+        const double midi = 69.0 + 12.0 * std::log2(detectedPitch / 440.0);
+        scaleNote = PitchCorrectEffect::nearestNote(midi + interval, notes, scaleNote);
+        return scaleNote >= 0 ? (float) (scaleNote - midi) : interval;
+    }
+
+    void reset()
+    {
+        shifter.reset();
+        running = false;
+        appliedShift = 0.0f;
+        resetTracking();
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            low[ch].reset();
+            high[ch].reset();
+        }
+    }
+};
+
 const char* DelayEffect::xmlTypeName = "hachiDelay";
 
 DelayEffect::DelayEffect(te::PluginCreationInfo info) : EffectPlugin(info)
@@ -406,6 +490,17 @@ DelayEffect::DelayEffect(te::PluginCreationInfo info) : EffectPlugin(info)
     highCut  = addKnob("highCut", "High Cut", skewed(1000.0f, 20000.0f, 5000.0f, 10.0f), 8000.0f,
                        [](float v) { return v > 19990.0f ? juce::String("Off") : hzText(v); }, "Repeats");
     pingPong = addToggle("pingPong", "Ping-Pong", false, "Repeats");
+    pitchUnit = addChoice("pitchUnit", "Range", { "Cents", "Semitones" }, 1, "Pitch Shift");
+    pitchCents = addKnob("pitchCents", "Cents", { -100.f, 100.f, 1.f }, 10.f,
+                        [](float v) { return signedText(v, 0, " ct"); }, "Pitch Shift");
+    pitchSemitones = addKnob("pitchSemitones", "Semitones", { -12.f, 12.f, 1.f }, 12.f,
+                            [](float v) { return signedText(v, 0, " st"); }, "Pitch Shift");
+    pitchMix = addKnob("pitchMix", "Pitch Mix", { 0.f, 1.f, 0.01f }, 0.f, percentText, "Pitch Shift");
+
+    scaleSnap = addToggle("scaleSnap", "Scale Snap", false, "Pitch Scale");
+    pitchKey = addChoice("pitchKey", "Key", { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" },
+                         0, "Pitch Scale");
+    pitchScale = addChoice("pitchScale", "Scale", PitchCorrectEffect::scaleNames(), 1, "Pitch Scale", 2);
     mix      = addKnob("mix", "Mix", { 0.0f, 1.0f, 0.01f }, 0.3f, percentText, "Output");
 }
 
@@ -415,7 +510,15 @@ bool DelayEffect::isControlActive(const te::AutomatableParameter& p) const
 {
     if (&p == time) return !isOn(*sync);
     if (&p == division) return isOn(*sync);
+    if (&p == pitchCents) return choiceOf(*pitchUnit) == 0;
+    if (&p == pitchSemitones) return choiceOf(*pitchUnit) == 1;
+    if (&p == pitchKey || &p == pitchScale) return isOn(*scaleSnap);
     return true;
+}
+
+float DelayEffect::getPitchShift() const
+{
+    return choiceOf(*pitchUnit) == 0 ? pitchCents->getCurrentValue() / 100.f : pitchSemitones->getCurrentValue();
 }
 
 double DelayEffect::getDelaySeconds() const
@@ -429,25 +532,45 @@ double DelayEffect::getTailLength() const
 {
     const double delay = getDelaySeconds();
     const double fb = feedback->getCurrentValue();
-    if (fb < 0.01)
-        return delay;
-    const double repeats = std::log(0.001) / std::log(fb);   // until the echoes are 60 dB down
-    return juce::jmin(30.0, delay * (repeats + 1.0));
+    const double repeats = fb < 0.01 ? 0.0 : std::log(0.001) / std::log(fb);   // until the echoes are 60 dB down
+    const double pitchTail = pitchMix->getCurrentValue() > 0.f && (getPitchShift() != 0.f || isOn(*scaleSnap))
+        ? 2.0 * (delayPitchWindow + delayPitchHop) : 0.0;
+    return juce::jmin(30.0, delay * (repeats + 1.0) + pitchTail);
 }
 
 void DelayEffect::initialise(const te::PluginInitialisationInfo& info)
 {
     buffer.setSize(2, (int) std::ceil(kMaxSeconds * info.sampleRate) + 8);
+    if (shifted == nullptr)
+        shifted = std::make_unique<ShiftedRepeats>();
+    shifted->shifter.configure(2, (int) (info.sampleRate * delayPitchWindow),
+                               (int) (info.sampleRate * delayPitchHop), true);
+    shifted->latency = shifted->shifter.inputLatency() + shifted->shifter.outputLatency();
+    shifted->decimation = juce::jmax(1, juce::roundToInt(info.sampleRate / 12000.0));
+    shifted->blend.reset(info.sampleRate, 0.01);
+    // Initialise the shared scale tables before processing on the audio thread.
+    PitchCorrectEffect::scaleNotes(0, 0);
     reset();
 }
 
-void DelayEffect::deinitialise() { buffer.setSize(0, 0); }
+void DelayEffect::deinitialise()
+{
+    buffer.setSize(0, 0);
+    shifted.reset();
+}
 
 void DelayEffect::reset()
 {
     buffer.clear();
     writePos = 0;
     smoothedDelay = -1;
+    if (shifted != nullptr)
+    {
+        shifted->reset();
+        shifted->appliedShift = getPitchShift();
+        shifted->blend.setCurrentAndTargetValue(getPitchShift() != 0.f || isOn(*scaleSnap)
+                                                ? pitchMix->getCurrentValue() : 0.f);
+    }
     for (auto* filters : { lowCutFilter, highCutFilter })
         for (int ch = 0; ch < 2; ++ch)
             filters[ch].reset();
@@ -491,37 +614,94 @@ void DelayEffect::applyToBuffer(const te::PluginRenderContext& fc)
         return ((c3 * t + c2) * t + c1) * t + y1;
     };
 
-    for (int i = 0; i < fc.bufferNumSamples; ++i)
+    auto& pitch = *shifted;
+    const float interval = getPitchShift();
+    const bool snap = isOn(*scaleSnap);
+    const float pitchAmount = interval != 0.f || snap ? pitchMix->getCurrentValue() : 0.f;
+    pitch.blend.setTargetValue(pitchAmount);
+    const bool processPitch = pitchAmount > 0.f || pitch.blend.isSmoothing();
+    if (!processPitch && pitch.running)
+        pitch.reset();
+    pitch.running = processPitch;
+    if (!snap && pitch.filled != 0)
+        pitch.resetTracking();
+    const auto notes = snap ? PitchCorrectEffect::scaleNotes(choiceOf(*pitchKey), choiceOf(*pitchScale))
+                            : std::array<bool, 12> {};
+    const int chunkSize = processPitch ? ShiftedRepeats::chunkSize : fc.bufferNumSamples;
+    for (int start = 0; start < fc.bufferNumSamples; start += chunkSize)
     {
-        smoothedDelay = target + (smoothedDelay - target) * glide;
-        const double pos = writePos - smoothedDelay;
-
-        float echo[2];
-        for (int ch = 0; ch < 2; ++ch)
+        const int count = juce::jmin(chunkSize, fc.bufferNumSamples - start);
+        auto* shiftL = pitch.input.getWritePointer(0);
+        auto* shiftR = pitch.input.getWritePointer(1);
+        for (int i = 0; i < count; ++i)
         {
-            float e = read(ch, pos);
-            if (useLowCut) e = lowCutFilter[ch].process(e, EffectSvf::HighPass);
-            if (useHighCut) e = highCutFilter[ch].process(e, EffectSvf::LowPass);
-            echo[ch] = e;
+            smoothedDelay = target + (smoothedDelay - target) * glide;
+            const double pos = writePos - smoothedDelay;
+
+            float echo[2];
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                float e = read(ch, pos);
+                if (useLowCut) e = lowCutFilter[ch].process(e, EffectSvf::HighPass);
+                if (useHighCut) e = highCutFilter[ch].process(e, EffectSvf::LowPass);
+                echo[ch] = e;
+            }
+
+            float normal = 1.0f;
+            if (processPitch)
+            {
+                // Read ahead by the shifter's latency. At very short times, keep the tap behind the write head.
+                const double pitchPos = writePos - juce::jmax(3.0, smoothedDelay - pitch.latency);
+                shiftL[i] = read(0, pitchPos);
+                shiftR[i] = read(1, pitchPos);
+                if (snap)
+                    pitch.track(0.5f * (shiftL[i] + shiftR[i]));
+                pitch.gain[(size_t) i] = pitch.blend.getNextValue();
+                normal -= pitch.gain[(size_t) i];
+            }
+
+            const int sample = start + i;
+            const float inL = io.l[sample], inR = io.r[sample];
+            if (cross)
+            {
+                lines[0][writePos] = 0.5f * (inL + inR) + fb * echo[1];
+                lines[1][writePos] = fb * echo[0];
+            }
+            else
+            {
+                lines[0][writePos] = inL + fb * echo[0];
+                lines[1][writePos] = inR + fb * echo[1];
+            }
+            if (++writePos >= length)
+                writePos = 0;
+
+            io.l[sample] = dry * inL + wet * normal * echo[0];
+            if (io.stereo)
+                io.r[sample] = dry * inR + wet * normal * echo[1];
         }
 
-        const float inL = io.l[i], inR = io.r[i];
-        if (cross)
-        {
-            lines[0][writePos] = 0.5f * (inL + inR) + fb * echo[1];
-            lines[1][writePos] = fb * echo[0];
-        }
-        else
-        {
-            lines[0][writePos] = inL + fb * echo[0];
-            lines[1][writePos] = inR + fb * echo[1];
-        }
-        if (++writePos >= length)
-            writePos = 0;
+        if (!processPitch)
+            continue;
 
-        io.l[i] = dry * inL + wet * echo[0];
-        if (io.stereo)
-            io.r[i] = dry * inR + wet * echo[1];
+        if (pitchAmount > 0.f)
+            pitch.appliedShift = snap ? pitch.shiftForScale(interval, notes, sampleRate) : interval;
+        pitch.shifter.setTransposeSemitones(pitch.appliedShift, (float) (8000.0 / sampleRate));
+        float* in[] = { shiftL, shiftR };
+        float* out[] = { pitch.output.getWritePointer(0), pitch.output.getWritePointer(1) };
+        pitch.shifter.process(in, count, out, count);
+        for (int ch = 0; ch < (io.stereo ? 2 : 1); ++ch)
+        {
+            pitch.low[ch].set(sampleRate, lowCut->getCurrentValue(), 0.707);
+            pitch.high[ch].set(sampleRate, highCut->getCurrentValue(), 0.707);
+            auto* channel = ch == 0 ? io.l : io.r;
+            for (int i = 0; i < count; ++i)
+            {
+                float sample = out[ch][i];
+                if (useLowCut) sample = pitch.low[ch].process(sample, EffectSvf::HighPass);
+                if (useHighCut) sample = pitch.high[ch].process(sample, EffectSvf::LowPass);
+                channel[start + i] += wet * pitch.gain[(size_t) i] * sample;
+            }
+        }
     }
 }
 

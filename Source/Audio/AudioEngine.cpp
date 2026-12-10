@@ -1,3 +1,4 @@
+#include "PluginModulation.h"
 #include "AudioEngine.h"
 #include "../Model/TrackPalette.h"
 #include "RecordingThumbnail.h"
@@ -740,6 +741,11 @@ void AudioEngine::setTrackMidi(int index, bool midi)
     auto& params = getTrack(index);
     if (getState() == State::Recording || params.midi.load() == midi)
         return;
+    if (isExternalTrack(index))
+    {
+        convertExternalTrack(index, midi, false);
+        return;
+    }
     if (!midi)
         removeInstrument(index);
     params.armed = false;
@@ -1124,6 +1130,23 @@ void AudioEngine::syncTransportSettings()
     }
 }
 
+namespace
+{
+    const juce::Identifier kMidiInProperty { "hachiMidiIn" };
+    const juce::Identifier kMidiChannelProperty { "hachiMidiChannel" };
+    const juce::Identifier externalTrackID { "hachiExternalMidi" }, externalChannelID { "hachiExternalChannel" };
+    const juce::Identifier externalOwnerID { "hachiExternalOwner" }, incomingChannelID { "hachiExternalIncomingChannel" };
+
+    juce::String externalMidiInputName(int track, int channel)
+    {
+        return "Hachi Studio External " + juce::String(track + 1) + " Channel " + juce::String(channel);
+    }
+
+
+    /** Each MIDI track records from its own virtual input, which picks the device and channel. */
+    juce::String trackMidiInputName(int track) { return "Hachi Studio Track " + juce::String(track + 1); }
+}
+
 void AudioEngine::applyInputs()
 {
     inputsDirty = false;
@@ -1132,9 +1155,78 @@ void AudioEngine::applyInputs()
     const auto waveInputs = engine.getDeviceManager().getWaveInputDevices();
     edit->getTransport().ensureContextAllocated();
 
+    struct Destination { te::AudioTrack* lane; bool armed; MonitorMode monitor; };
+    std::map<te::InputDevice*, Destination> externalInputs;
+    auto& dm = engine.getDeviceManager();
+    juce::StringArray newDevices;
+    const auto devices = dm.getMidiInDevices();
     for (int t = 0; t < kNumTracks; ++t)
-        if (tracks[(size_t) t].midi.load())
-            configureTrackMidiInput(t);
+    {
+        if (!isExternalTrack(t))
+        {
+            if (isTrackMidi(t))
+                configureTrackMidiInput(t);
+            continue;
+        }
+
+        for (int ch = 1; ch <= kExternalParts; ++ch)
+            if (externalPartReceivesInput(t, ch))
+            {
+                const auto name = externalMidiInputName(t, ch);
+                if (std::none_of(devices.begin(), devices.end(), [&](const auto& d) { return d->getName() == name; }))
+                {
+                    if (dm.createVirtualMidiDevice(name).wasOk())
+                        newDevices.add(name);
+                }
+            }
+    }
+
+    if (!newDevices.isEmpty())
+    {
+        dm.dispatchPendingUpdates();
+        edit->getTransport().ensureContextAllocated();
+    }
+
+    const auto midiDevices = dm.getMidiInDevices();
+    for (int t = 0; t < kNumTracks; ++t)
+        if (isExternalTrack(t))
+        {
+            const auto monitor = (MonitorMode) tracks[(size_t) t].monitor.load();
+            const bool byChannel = recordsByIncomingChannel(t);
+            for (int ch = 1; ch <= kExternalParts; ++ch)
+            {
+                if (!externalPartReceivesInput(t, ch))
+                    continue;
+                auto* lane = getExternalPartTrack(t, ch);
+                if (lane == nullptr)
+                    continue;
+                const auto name = externalMidiInputName(t, ch);
+                const auto entry = std::find_if(midiDevices.begin(), midiDevices.end(),
+                                                [&](const auto& device) { return device->getName() == name; });
+                if (entry == midiDevices.end())
+                    continue;
+                auto* device = dynamic_cast<te::VirtualMidiInputDevice*>(entry->get());
+                if (device == nullptr)
+                    continue;
+                if (!device->isEnabled())
+                    device->setEnabled(true);
+                const auto settings = getExternalPart(t, ch);
+                juce::StringArray sources;
+                for (const auto& source : midiDevices)
+                    if (source->getDeviceType() == te::InputDevice::physicalMidiDevice
+                        && (settings.source.isEmpty() || source->getName() == settings.source))
+                        sources.add(source->getDeviceID());
+                if (device->getMIDIInputSourceDevices() != sources)
+                    device->setMIDIInputSourceDevices(sources);
+                device->setChannelToUse(ch);
+                device->recordToNoteAutomation = false;
+                for (int inputChannel = 1; inputChannel <= kExternalParts; ++inputChannel)
+                    device->setChannelAllowed(inputChannel, !byChannel || inputChannel == ch);
+                device->mergeRecordings = !settings.replace;
+                device->replaceExistingClips = settings.replace;
+                externalInputs.emplace(device, Destination { lane, settings.armed, monitor });
+            }
+        }
 
     for (const auto& ref : inputInstanceReferences(*edit))
     {
@@ -1147,48 +1239,46 @@ void AudioEngine::applyInputs()
         if (!isWave && !isMidi)
             continue;
 
-        juce::Array<int> wanted;
-        bool anyOn = false, anyAuto = false;
+        std::vector<Destination> wanted;
+        if (auto it = externalInputs.find(&device); it != externalInputs.end())
+            wanted.push_back(it->second);
+
         for (int t = 0; t < kNumTracks; ++t)
         {
             auto& p = tracks[(size_t) t];
-            // A MIDI track takes its own virtual input (or, until Tracktion has made that, every
-            // hardware MIDI input); an audio track takes the input carrying its channel.
+            if (isExternalTrack(t))
+                continue;
             auto* own = p.midi.load() ? trackMidiInput(t) : nullptr;
             const bool wants = p.midi.load()
                                    ? (own != nullptr ? &device == own
                                                      : device.getDeviceType() == te::InputDevice::physicalMidiDevice)
                                    : isWave && p.inputType.load() != (int) InputType::Mix
                                          && findWaveInputForChannel(waveInputs, p.inputChannel.load()) == &device;
-            if (!wants)
-                continue;
-            wanted.add(t);
-            const auto mode = (MonitorMode) p.monitor.load();
-            anyOn = anyOn || mode == MonitorMode::On;
-            anyAuto = anyAuto || mode == MonitorMode::Auto;
+            if (wants)
+                wanted.push_back({ strips[(size_t) t].track, p.armed.load(), (MonitorMode) p.monitor.load() });
         }
 
-        const auto targets = instance->getTargets();   // May disable and remove a track-owned instance.
+        const auto targets = instance->getTargets();
         for (auto id : targets)
         {
             if (ref == nullptr)
                 break;
-            bool keep = false;
-            for (int t : wanted)
-                keep = keep || strips[(size_t) t].track->itemID == id;
-            if (!keep)
+            if (std::none_of(wanted.begin(), wanted.end(), [&](const Destination& d) { return d.lane->itemID == id; }))
                 [[maybe_unused]] auto r = instance->removeTarget(id, nullptr);
         }
 
-        for (int t : wanted)
+        bool anyOn = false, anyAuto = false;
+        for (const auto& destination : wanted)
         {
             if (ref == nullptr)
                 break;
-            const auto id = strips[(size_t) t].track->itemID;
+            anyOn = anyOn || destination.monitor == MonitorMode::On;
+            anyAuto = anyAuto || destination.monitor == MonitorMode::Auto;
+            const auto id = destination.lane->itemID;
             if (!targets.contains(id))
                 [[maybe_unused]] auto r = instance->setTarget(id, false, nullptr);
             if (ref != nullptr)
-                instance->setRecordingEnabled(id, tracks[(size_t) t].armed.load());
+                instance->setRecordingEnabled(id, destination.armed);
         }
 
         if (ref != nullptr)
@@ -1318,7 +1408,10 @@ te::Plugin* AudioEngine::placeInstrument(int track, te::Plugin::Ptr plugin)
 {
     edit->getUndoManager().beginNewTransaction("Set instrument " + plugin->getName());
     if (auto* old = getInstrument(track))
+    {
+        PluginModulation::remove(*old);
         old->deleteFromParent();
+    }
     // After the MIDI effects and the MIDI Out plugin, if there is one: they see the notes first.
     auto& list = strips[(size_t) track].track->pluginList;
     auto* midiOut = getMidiOutPlugin(track);
@@ -1673,14 +1766,6 @@ void AudioEngine::handleController(int channel, int controller, int value)
 
 //==============================================================================
 // MIDI devices
-namespace
-{
-    const juce::Identifier kMidiInProperty { "hachiMidiIn" };
-    const juce::Identifier kMidiChannelProperty { "hachiMidiChannel" };
-
-    /** Each MIDI track records from its own virtual input, which picks the device and channel. */
-    juce::String trackMidiInputName(int track) { return "Hachi Studio Track " + juce::String(track + 1); }
-}
 
 std::vector<std::shared_ptr<te::MidiInputDevice>> AudioEngine::physicalMidiInputs() const
 {
@@ -1856,6 +1941,330 @@ MidiOutPlugin* AudioEngine::getMidiOutPlugin(int track) const
     return nullptr;
 }
 
+bool AudioEngine::isExternalTrack(int track) const
+{
+    auto* lane = juce::isPositiveAndBelow(track, kNumTracks) ? getAudioTrack(track) : nullptr;
+    return lane != nullptr && (bool) lane->state.getProperty(externalTrackID, false);
+}
+
+te::AudioTrack* AudioEngine::getExternalPartTrack(int track, int channel) const
+{
+    if (edit != nullptr)
+        for (auto* lane : te::getAudioTracks(*edit))
+            if ((int) lane->state.getProperty(externalOwnerID, -1) == track
+                && (int) lane->state.getProperty(externalChannelID, 0) == channel)
+                return lane;
+    return nullptr;
+}
+
+te::AudioTrack* AudioEngine::getSequenceTrack(int track) const
+{
+    if (isExternalTrack(track))
+        return getExternalPartTrack(track, getExternalChannel(track));
+    return getAudioTrack(track);
+}
+
+bool AudioEngine::canSetExternalTrack(int track, bool external) const
+{
+    if (edit == nullptr || !juce::isPositiveAndBelow(track, kNumTracks) || getState() != State::Stopped)
+        return false;
+    if (external)
+    {
+        const auto clips = getAudioTrack(track)->getClips();
+        return std::all_of(clips.begin(), clips.end(), [](te::Clip* clip)
+        {
+            return dynamic_cast<te::MidiClip*>(clip) != nullptr;
+        });
+    }
+    return isExternalTrack(track);
+}
+
+void AudioEngine::setExternalTrack(int track, bool external)
+{
+    if (isExternalTrack(track) == external || !canSetExternalTrack(track, external))
+        return;
+
+    if (!external)
+    {
+        convertExternalTrack(track, true, false);
+        return;
+    }
+
+    auto* lane = getAudioTrack(track);
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Make External Instrument track");
+    for (int ch = 1; ch <= kExternalParts; ++ch)
+    {
+        if (getExternalPartTrack(track, ch) != nullptr)
+            continue;
+        auto part = edit->insertNewAudioTrack(te::TrackInsertPoint::getEndOfTracks(*edit), nullptr, false);
+        if (part == nullptr)
+        {
+            undo.undoCurrentTransactionOnly();
+            return;
+        }
+        part->state.setProperty(externalOwnerID, track, &undo);
+        part->state.setProperty(externalChannelID, ch, &undo);
+        part->setName("External " + juce::String(track + 1) + " / MIDI " + juce::String(ch));
+        part->getOutput().setOutputToTrack(lane);
+    }
+    const auto clips = lane->getClips();
+    for (auto* clip : clips)
+        if (auto* midi = dynamic_cast<te::MidiClip*>(clip))
+        {
+            const int channel = juce::jlimit(1, kExternalParts, midi->getMidiChannel().getChannelNumber());
+            midi->moveTo(*getExternalPartTrack(track, channel));
+            midi->setMidiChannel(te::MidiChannel::fromChannelOrZero(channel));
+            midi->setMPEMode(false);
+        }
+    auto& params = getTrack(track);
+    params.armed = false;
+    params.monitor = (int) MonitorMode::On;
+    params.midi = true;
+    lane->state.setProperty(kMidiTrackProperty, true, &undo);
+    lane->state.setProperty(externalTrackID, true, &undo);
+    if (getMidiOutPlugin(track) == nullptr)
+    {
+        auto out = edit->getPluginCache().createNewPlugin(MidiOutPlugin::create());
+        lane->pluginList.insertPlugin(out, midiEffectsEnd(track), nullptr);
+    }
+    undo.beginNewTransaction();
+    refreshExternalRouting();
+    sendChangeMessage();
+}
+
+AudioEngine::ExternalConversion AudioEngine::planExternalConversion(int track, bool midi) const
+{
+    ExternalConversion plan;
+    if (!isExternalTrack(track))
+        return plan;
+
+    const int selected = getExternalChannel(track);
+    int occupiedParts = 0, soleChannel = 0, selectedClips = 0;
+    for (int ch = 1; ch <= kExternalParts; ++ch)
+        if (auto* part = getExternalPartTrack(track, ch))
+        {
+            const int count = part->getClips().size();
+            if (count > 0)
+            {
+                ++occupiedParts;
+                soleChannel = ch;
+                plan.discardedClips += count;
+            }
+            if (ch == selected)
+                selectedClips = count;
+        }
+
+    if (midi && occupiedParts > 0)
+    {
+        plan.keepChannel = occupiedParts == 1 ? soleChannel : selected;
+        plan.keptClips = occupiedParts == 1 ? plan.discardedClips : selectedClips;
+        plan.discardedClips -= plan.keptClips;
+    }
+    return plan;
+}
+
+bool AudioEngine::convertExternalTrack(int track, bool midi, bool allowDiscard)
+{
+    if (!canSetExternalTrack(track, false))
+        return false;
+    const auto plan = planExternalConversion(track, midi);
+    if (plan.discardedClips > 0 && !allowDiscard)
+        return false;
+
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction(midi ? "Make MIDI track" : "Make audio track");
+    auto* lane = getAudioTrack(track);
+    for (int ch = 1; ch <= kExternalParts; ++ch)
+        if (auto* part = getExternalPartTrack(track, ch))
+        {
+            const auto clips = part->getClips();
+            for (auto* clip : clips)
+            {
+                if (ch != plan.keepChannel)
+                    clip->removeFromParent();
+                else if (!clip->moveTo(*lane))
+                {
+                    undo.undoCurrentTransactionOnly();
+                    return false;
+                }
+            }
+        }
+
+    if (!midi)
+    {
+        if (auto* instrument = getInstrument(track))
+        {
+            PluginModulation::remove(*instrument);
+            instrument->deleteFromParent();
+        }
+        if (auto* out = getMidiOutPlugin(track))
+            out->deleteFromParent();
+    }
+
+    auto& params = getTrack(track);
+    params.armed = false;
+    params.monitor = (int) (midi ? MonitorMode::Auto : MonitorMode::Off);
+    params.midi = midi;
+    lane->state.setProperty(kMidiTrackProperty, midi, &undo);
+    lane->state.setProperty(externalTrackID, false, &undo);
+    undo.beginNewTransaction();
+    refreshExternalRouting();
+    sendChangeMessage();
+    return true;
+}
+
+int AudioEngine::getExternalChannel(int track) const
+{
+    auto* lane = getAudioTrack(track);
+    return lane != nullptr ? juce::jlimit(1, kExternalParts, (int) lane->state.getProperty(externalChannelID, 1)) : 1;
+}
+
+void AudioEngine::setExternalChannel(int track, int channel)
+{
+    if (!isExternalTrack(track) || !juce::isPositiveAndBelow(channel - 1, kExternalParts)
+        || getExternalChannel(track) == channel || getState() == State::Recording)
+        return;
+    const int previous = getExternalChannel(track);
+    getAudioTrack(track)->state.setProperty(externalChannelID, channel, nullptr);
+    if (!recordsByIncomingChannel(track))
+    {
+        if (auto* out = getMidiOutPlugin(track))
+            out->releasePart(previous);
+        inputsDirty = true;
+        sync();
+    }
+    sendChangeMessage();
+}
+
+bool AudioEngine::recordsByIncomingChannel(int track) const
+{
+    auto* lane = getAudioTrack(track);
+    return lane != nullptr && (bool) lane->state.getProperty(incomingChannelID, false);
+}
+
+void AudioEngine::setRecordsByIncomingChannel(int track, bool enabled)
+{
+    if (!isExternalTrack(track) || getState() == State::Recording || recordsByIncomingChannel(track) == enabled)
+        return;
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Change external MIDI routing");
+    getAudioTrack(track)->state.setProperty(incomingChannelID, enabled, &undo);
+    undo.beginNewTransaction();
+    if (auto* out = getMidiOutPlugin(track))
+        for (int ch = 1; ch <= kExternalParts; ++ch)
+            out->releasePart(ch);
+    inputsDirty = true;
+    sync();
+}
+
+AudioEngine::ExternalPart AudioEngine::getExternalPart(int track, int channel) const
+{
+    ExternalPart part;
+    if (auto* lane = getExternalPartTrack(track, channel))
+    {
+        const auto& state = lane->state;
+        const auto byte = [&](const char* name, int fallback) { return juce::jlimit(0, 127, (int) state.getProperty(name, fallback)); };
+        part.source = state["inputSource"].toString();
+        part.armed = (bool) state["recordArm"];
+        part.replace = (bool) state["replacePart"];
+        part.solo = (bool) state["soloPart"];
+        part.controls.muted = (bool) state["mutePart"];
+        part.controls.sendPatch = (bool) state["sendPartPatch"];
+        part.controls.msb = byte("partMsb", 0);
+        part.controls.lsb = byte("partLsb", 0);
+        part.controls.program = byte("partProgram", 0);
+        part.controls.volume = byte("partVolume", 100);
+        part.controls.pan = byte("partPan", 64);
+        part.controls.expression = byte("partExpression", 127);
+    }
+    return part;
+}
+
+void AudioEngine::setExternalPart(int track, int channel, const ExternalPart& part)
+{
+    auto* lane = getExternalPartTrack(track, channel);
+    if (!isExternalTrack(track) || lane == nullptr)
+        return;
+    const auto before = getExternalPart(track, channel);
+    const bool inputChanged = part.source != before.source || part.armed != before.armed || part.replace != before.replace;
+    if (inputChanged && getState() == State::Recording)
+        return;
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Edit MIDI part " + juce::String(channel));
+    auto state = lane->state;
+    const auto set = [&](const char* key, const juce::var& value, const juce::var& fallback)
+    {
+        if (state.getProperty(key, fallback) != value)
+            state.setProperty(key, value, &undo);
+    };
+    set("inputSource", part.source, juce::String());
+    set("recordArm", part.armed, false);
+    set("replacePart", part.replace, false);
+    set("soloPart", part.solo, false);
+    set("mutePart", part.controls.muted, false);
+    set("sendPartPatch", part.controls.sendPatch, false);
+    set("partMsb", part.controls.msb, 0);
+    set("partLsb", part.controls.lsb, 0);
+    set("partProgram", part.controls.program, 0);
+    set("partVolume", part.controls.volume, 100);
+    set("partPan", part.controls.pan, 64);
+    set("partExpression", part.controls.expression, 127);
+    undo.beginNewTransaction();
+    if (inputChanged)
+    {
+        if (part.source != before.source)
+            if (auto* out = getMidiOutPlugin(track))
+                out->releasePart(channel);
+        inputsDirty = true;
+        sync();
+    }
+    if (part.controls.sendPatch != before.controls.sendPatch || part.controls.msb != before.controls.msb
+        || part.controls.lsb != before.controls.lsb || part.controls.program != before.controls.program
+        || part.controls.volume != before.controls.volume || part.controls.pan != before.controls.pan
+        || part.controls.expression != before.controls.expression || part.controls.muted != before.controls.muted
+        || part.solo != before.solo)
+        updateExternalOutput(track);
+}
+
+bool AudioEngine::externalPartReceivesInput(int track, int channel) const
+{
+    return getExternalChannel(track) == channel || recordsByIncomingChannel(track);
+}
+
+void AudioEngine::updateExternalOutput(int track)
+{
+    if (auto* out = getMidiOutPlugin(track))
+    {
+        if (!isExternalTrack(track))
+        {
+            out->setParts(nullptr);
+            return;
+        }
+        std::array<MidiOutPlugin::Part, kExternalParts> controls;
+        std::array<bool, kExternalParts> solos {};
+        for (int ch = 1; ch <= kExternalParts; ++ch)
+        {
+            const auto part = getExternalPart(track, ch);
+            controls[(size_t) ch - 1] = part.controls;
+            solos[(size_t) ch - 1] = part.solo;
+        }
+        if (std::any_of(solos.begin(), solos.end(), [](bool solo) { return solo; }))
+            for (size_t i = 0; i < solos.size(); ++i)
+                controls[i].muted = controls[i].muted || !solos[i];
+        out->setParts(&controls);
+    }
+}
+
+void AudioEngine::refreshExternalRouting()
+{
+    if (edit == nullptr)
+        return;
+    connectMidiOutPlugins();
+    inputsDirty = true;
+    sync();
+}
+
 AudioEngine::MidiRouting AudioEngine::getMidiRouting(int track) const
 {
     MidiRouting r;
@@ -1867,7 +2276,7 @@ AudioEngine::MidiRouting AudioEngine::getMidiRouting(int track) const
     if (auto* out = getMidiOutPlugin(track))
     {
         r.output = out->deviceName.get();
-        r.replaceInstrument = out->replaceInstrument.get();
+        r.replaceInstrument = isExternalTrack(track) || out->replaceInstrument.get();
     }
     return r;
 }
@@ -1884,7 +2293,7 @@ void AudioEngine::setMidiRouting(int track, const MidiRouting& r)
     s.track->state.setProperty(kMidiChannelProperty, juce::jlimit(0, 16, r.channel), um);
 
     auto* out = getMidiOutPlugin(track);
-    if (r.output.isEmpty())
+    if (r.output.isEmpty() && !isExternalTrack(track))
     {
         if (out != nullptr)
             out->deleteFromParent();
@@ -1902,7 +2311,8 @@ void AudioEngine::setMidiRouting(int track, const MidiRouting& r)
         if (out != nullptr)
         {
             out->deviceName = r.output;
-            out->replaceInstrument = r.replaceInstrument;
+            if (!isExternalTrack(track))
+                out->replaceInstrument = r.replaceInstrument;
         }
     }
     um->beginNewTransaction();
@@ -1933,6 +2343,7 @@ void AudioEngine::connectMidiOutPlugins()
             if (auto* d = dm.getMidiOutDevice(i); d != nullptr && d->getName() == out->deviceName.get())
                 midiOutSender.setPortDelayMs(port, d->getPreDelayMs());
         out->connect(midiOutSender, port);
+        updateExternalOutput(t);
     }
 }
 
@@ -2064,6 +2475,7 @@ void AudioEngine::removeInsert(te::Plugin& plugin)
     if (edit == nullptr)
         return;
     edit->getUndoManager().beginNewTransaction("Remove " + plugin.getName());
+    PluginModulation::remove(plugin);
     plugin.deleteFromParent();
 }
 
@@ -2309,8 +2721,34 @@ bool AudioEngine::record(const juce::File& takeFolder, juce::String& error)
     }
 
     bool anyArmed = false;
-    for (auto& p : tracks)
-        anyArmed = anyArmed || p.armed.load();
+    juce::Array<te::EditItemID> armedParts;
+    for (int t = 0; t < kNumTracks; ++t)
+    {
+        if (isExternalTrack(t))
+        {
+            for (int ch = 1; ch <= kExternalParts; ++ch)
+                if (externalPartReceivesInput(t, ch) && getExternalPart(t, ch).armed)
+                    if (auto* part = getExternalPartTrack(t, ch))
+                        armedParts.add(part->itemID);
+        }
+        else
+            anyArmed = anyArmed || tracks[(size_t) t].armed.load();
+    }
+    if (!armedParts.isEmpty())
+    {
+        sync();
+        for (auto* input : edit->getAllInputDevices())
+            if (input->getInputDevice().isMidi())
+                for (auto id : input->getTargets())
+                    if (input->isRecordingEnabled(id))
+                        armedParts.removeFirstMatchingValue(id);
+        if (!armedParts.isEmpty())
+        {
+            error = "Wait for the armed external MIDI parts to connect before recording.";
+            return false;
+        }
+        anyArmed = true;
+    }
     if (!anyArmed)
     {
         error = "Arm a track (R) before recording.";
@@ -2332,6 +2770,8 @@ bool AudioEngine::record(const juce::File& takeFolder, juce::String& error)
     }
     for (auto& midiIn : engine.getDeviceManager().getMidiInDevices())
     {
+        if (midiIn->getName().startsWith("Hachi Studio External "))
+            continue;
         // Looping MIDI overdubs: each pass is merged into what's there.
         midiIn->mergeRecordings = looper;
         midiIn->replaceExistingClips = !looper;

@@ -80,7 +80,7 @@ public:
     juce::String getSelectableDescription() override { return "MIDI Out"; }
     bool takesMidiInput() override { return true; }
     bool takesAudioInput() override { return true; }
-    bool producesAudioWhenNoAudioInput() override { return false; }
+    bool producesAudioWhenNoAudioInput() override { return parts[0].load(std::memory_order_relaxed) != 0; }
     bool canBeDisabled() override { return false; }
     int getNumOutputChannelsGivenInputs(int numInputs) override { return numInputs; }
     BusLayout getBusses() const override { return BusLayout::singlePassThrough(); }
@@ -97,9 +97,23 @@ public:
     /** Points the plugin at the sender port for deviceName. Message thread. */
     void connect(MidiOutSender&, int port);
 
+    struct Part
+    {
+        int msb = 0, lsb = 0, program = 0;
+        int volume = 100, pan = 64, expression = 127;
+        bool sendPatch = false, muted = false;
+    };
+    void setParts(const std::array<Part, 16>*);
+    void releasePart(int channel);
+
+
 private:
     std::atomic<MidiOutSender*> sender { nullptr };
     std::atomic<int> port { -1 };
     std::atomic<bool> replace { false };
     bool wasPlaying = false;
+    std::array<std::atomic<uint64_t>, 16> parts {};
+    std::array<uint64_t, 16> sentParts {};
+    std::atomic<unsigned> connectionRevision { 0 };
+    unsigned sentRevision = 0;
 };

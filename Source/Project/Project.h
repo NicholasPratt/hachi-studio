@@ -204,6 +204,7 @@ public:
 
     /** Call when the device sample rate changes: clip positions are re-read at the new rate. */
     void handleSampleRateChange() { rebuild(); }
+    void refreshExternalParts() { rebuild(); }
 
     /** Runs slow file work (rendering, copying, scanning audio) that doesn't touch the Edit.
         The UI sets this to run it on a background thread behind a busy indicator; by

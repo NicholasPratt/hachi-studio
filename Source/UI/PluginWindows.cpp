@@ -5,11 +5,121 @@
 #include "SamplerEditors.h"
 #include "PresetBar.h"
 #include "../Audio/Effects.h"
+#include "../Audio/PluginModulation.h"
 #include "Theme.h"
 
 namespace
 {
     AudioEngine* midiEngine = nullptr;
+
+    class ModulationPanel final : public juce::Component
+    {
+    public:
+        ModulationPanel(te::Plugin& plugin, std::function<bool(const juce::String&, int, bool, float, int, float)> apply,
+                        std::function<void()> remove)
+        {
+            const auto current = PluginModulation::find(plugin);
+            for (auto* parameter : plugin.getAutomatableParameters())
+            {
+                parameterIds.add(parameter->paramID);
+                target.addItem(parameter->getParameterName(), parameterIds.size());
+                if (parameter == current.parameter)
+                    target.setSelectedId(parameterIds.size(), juce::dontSendNotification);
+            }
+            target.setTextWhenNothingSelected("Choose a parameter");
+            wave.addItemList(te::LFOModifier::getWaveNames(), 1);
+            wave.setSelectedId(current.source != nullptr ? juce::roundToInt(current.source->wave.get()) + 1 : 1,
+                               juce::dontSendNotification);
+            polarity.addItem("Unipolar", 1);
+            polarity.addItem("Bipolar", 2);
+            polarity.setSelectedId(current.source == nullptr || current.source->bipolar.get() >= 0.5f ? 2 : 1,
+                                   juce::dontSendNotification);
+
+            auto rateTypes = te::ModifierCommon::getRateTypeChoices();
+            rateTypes.set(0, "Free (Hz)");
+            sync.addItemList(rateTypes, 1);
+            sync.setSelectedId(current.source != nullptr ? juce::roundToInt(current.source->rateType.get()) + 1 : 1,
+                               juce::dontSendNotification);
+            sync.setTooltip("Choose a beat or bar division to sync the LFO to the song");
+            sync.onChange = [this] { rate.setEnabled(sync.getSelectedId() == 1); };
+            rate.setEnabled(sync.getSelectedId() == 1);
+
+            rate.setRange(0.01, 50.0, 0.01);
+            rate.setSkewFactorFromMidPoint(1.0);
+            rate.setTextValueSuffix(" Hz");
+            rate.setValue(current.source != nullptr ? current.source->rate.get() : 1.f, juce::dontSendNotification);
+            intensity.setRange(0, 100, 0.1);
+            intensity.setTextValueSuffix(" %");
+            intensity.setValue(current.connection != nullptr ? 100.f * current.connection->value.get() : 25.f,
+                               juce::dontSendNotification);
+            for (auto* slider : { &rate, &intensity })
+            {
+                slider->setSliderStyle(juce::Slider::LinearHorizontal);
+                slider->setTextBoxStyle(juce::Slider::TextBoxRight, false, 72, 24);
+                slider->setScrollWheelEnabled(false);
+            }
+
+            const juce::StringArray captions { "Parameter", "Waveform", "Polarity", "Rate Sync", "Rate", "Intensity" };
+            for (int i = 0; i < captions.size(); ++i)
+            {
+                labels[(size_t) i].setText(captions[i], juce::dontSendNotification);
+                addAndMakeVisible(labels[(size_t) i]);
+            }
+            for (auto* control : fields())
+                addAndMakeVisible(*control);
+            addAndMakeVisible(applyButton);
+            addAndMakeVisible(removeButton);
+            removeButton.setEnabled(current.source != nullptr);
+            applyButton.setEnabled(target.getSelectedId() != 0);
+            target.onChange = [this] { applyButton.setEnabled(target.getSelectedId() != 0); };
+            applyButton.onClick = [this, apply = std::move(apply)]
+            {
+                if (target.getSelectedId() > 0
+                    && apply(parameterIds[target.getSelectedId() - 1], wave.getSelectedId() - 1,
+                             polarity.getSelectedId() == 2, (float) rate.getValue(), sync.getSelectedId() - 1,
+                             (float) (intensity.getValue() / 100.0)))
+                    dismiss();
+            };
+            removeButton.onClick = [this, remove = std::move(remove)]
+            {
+                remove();
+                dismiss();
+            };
+            setSize(370, 240);
+        }
+
+        void paint(juce::Graphics& g) override { g.fillAll(Theme::panel); }
+
+        void resized() override
+        {
+            auto area = getLocalBounds().reduced(12);
+            const auto controls = fields();
+            for (size_t i = 0; i < controls.size(); ++i)
+            {
+                auto row = area.removeFromTop(30).withHeight(24);
+                labels[i].setBounds(row.removeFromLeft(84));
+                controls[i]->setBounds(row);
+            }
+            auto buttons = area.removeFromBottom(26);
+            applyButton.setBounds(buttons.removeFromRight(80));
+            removeButton.setBounds(buttons.removeFromLeft(80));
+        }
+
+    private:
+        std::array<juce::Component*, 6> fields() { return { &target, &wave, &polarity, &sync, &rate, &intensity }; }
+
+        void dismiss()
+        {
+            if (auto* box = findParentComponentOfClass<juce::CallOutBox>())
+                box->dismiss();
+        }
+
+        juce::StringArray parameterIds;
+        std::array<juce::Label, 6> labels;
+        juce::ComboBox target, wave, polarity, sync;
+        juce::Slider rate, intensity;
+        juce::TextButton applyButton { "Apply" }, removeButton { "Remove" };
+    };
 
     /**
         The strip above a plugin's editor for MIDI assign. With Learn on, touch a control in
@@ -20,7 +130,7 @@ namespace
     class MidiLearnBar : public juce::Component, private juce::Timer
     {
     public:
-        static constexpr int kHeight = 30;
+        static constexpr int kHeight = 30, kMinWidth = 462;
 
         MidiLearnBar(te::Plugin& p, AudioEngine& e) : plugin(p), engine(e)
         {
@@ -30,6 +140,12 @@ namespace
             learn.setTooltip("Touch a control in the plugin, then move a knob or fader on your MIDI controller");
             learn.onClick = [this] { setLearning(learn.getToggleState()); };
             addAndMakeVisible(learn);
+
+            modulate.setTooltip("Modulate a plug-in parameter with an LFO");
+            modulate.onClick = [this] { showModulation(); };
+            modulate.setEnabled(PluginModulation::getModifierList(plugin) != nullptr
+                                && !plugin.getAutomatableParameters().isEmpty());
+            addAndMakeVisible(modulate);
 
             assigned.setTooltip("This plugin's MIDI assignments");
             assigned.onClick = [this] { showAssignments(); };
@@ -44,7 +160,7 @@ namespace
             status.setColour(juce::Label::textColourId, Theme::textDim);
             status.setFont(Theme::font(12.0f));
             addAndMakeVisible(status);
-            for (auto* c : { (juce::Component*) &learn, (juce::Component*) &assigned })
+            for (auto* c : { (juce::Component*) &learn, (juce::Component*) &modulate, (juce::Component*) &assigned })
                 c->setWantsKeyboardFocus(false);
 
             showAssigned();
@@ -65,6 +181,7 @@ namespace
         {
             auto r = getLocalBounds().reduced(6, 4);
             learn.setBounds(r.removeFromLeft(92));
+            modulate.setBounds(r.removeFromLeft(82).withTrimmedLeft(4));
             assigned.setBounds(r.removeFromRight(76));
             if (learning)
                 writeMode.setBounds(r.removeFromLeft(76).withTrimmedLeft(4));
@@ -111,7 +228,7 @@ namespace
         {
             values.clear();
             for (auto* p : plugin.getAutomatableParameters())
-                values[p] = p->getCurrentNormalisedValue();
+                values[p] = p->valueRange.convertTo0to1(p->getCurrentExplicitValue());
         }
 
         void timerCallback() override
@@ -126,7 +243,7 @@ namespace
             const bool settling = juce::Time::getMillisecondCounterHiRes() - learnStarted < 400.0;
             for (auto* p : plugin.getAutomatableParameters())
             {
-                const float v = p->getCurrentNormalisedValue();
+                const float v = p->valueRange.convertTo0to1(p->getCurrentExplicitValue());
                 auto it = values.find(p);
                 if (it == values.end() || std::abs(it->second - v) < 1.0e-4f)
                     continue;
@@ -181,6 +298,29 @@ namespace
                 assigned.setButtonText(text);
         }
 
+        void showModulation()
+        {
+            auto content = std::make_unique<ModulationPanel>(plugin,
+                [safe = SafePointer<MidiLearnBar>(this)](const juce::String& id, int wave, bool bipolar, float rate, int rateType, float intensity)
+                {
+                    if (safe != nullptr)
+                        for (auto* parameter : safe->plugin.getAutomatableParameters())
+                            if (parameter->paramID == id)
+                                return PluginModulation::apply(safe->plugin, *parameter, wave, bipolar, rate, rateType, intensity);
+                    return false;
+                },
+                [safe = SafePointer<MidiLearnBar>(this)]
+                {
+                    if (safe == nullptr)
+                        return;
+                    auto& undo = safe->plugin.edit.getUndoManager();
+                    undo.beginNewTransaction("Remove plug-in modulation");
+                    PluginModulation::remove(safe->plugin);
+                    undo.beginNewTransaction();
+                });
+            juce::CallOutBox::launchAsynchronously(std::move(content), modulate.getScreenBounds(), nullptr);
+        }
+
         void showAssignments()
         {
             const auto list = mine();
@@ -217,7 +357,7 @@ namespace
 
         te::Plugin& plugin;
         AudioEngine& engine;
-        juce::TextButton learn { "MIDI Learn" }, assigned { "MIDI" };
+        juce::TextButton learn { "MIDI Learn" }, modulate { "Modulate" }, assigned { "MIDI" };
         juce::Label status;
         juce::ComboBox writeMode;
         bool learning = false;
@@ -342,7 +482,7 @@ namespace
 
         juce::Point<int> sizeAt(double s) const
         {
-            return { juce::jmax(bar != nullptr ? 380 : 8, juce::roundToInt(editor->getWidth() * s)),
+            return { juce::jmax(bar != nullptr ? MidiLearnBar::kMinWidth : 8, juce::roundToInt(editor->getWidth() * s)),
                      juce::roundToInt(editor->getHeight() * s) + barHeight() };
         }
 

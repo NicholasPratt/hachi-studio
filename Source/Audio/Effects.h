@@ -176,10 +176,12 @@ protected:
     std::optional<double> getBeatPosition(const te::PluginRenderContext&) const;
 
     /** Audio thread, first thing in applyToBuffer: passes on a panic asked for since the last block. */
-    void applyPanic(const te::PluginRenderContext& fc)
+    bool applyPanic(const te::PluginRenderContext& fc)
     {
-        if (fc.bufferForMidiMessages != nullptr && panicPending.exchange(false, std::memory_order_relaxed))
-            fc.bufferForMidiMessages->isAllNotesOff = true;
+        if (fc.bufferForMidiMessages == nullptr || !panicPending.exchange(false, std::memory_order_relaxed))
+            return false;
+        fc.bufferForMidiMessages->isAllNotesOff = true;
+        return true;
     }
 
     /** Mix 0..1 to dry and wet gains: both are at full level in the middle. */
@@ -344,8 +346,14 @@ public:
     static constexpr double kMaxSeconds = 4.0;
 
     te::AutomatableParameter *sync, *time, *division, *feedback, *pingPong, *lowCut, *highCut, *mix;
+    te::AutomatableParameter *pitchUnit, *pitchSemitones, *pitchCents, *pitchMix;
+    te::AutomatableParameter *scaleSnap, *pitchKey, *pitchScale;
 
 private:
+    float getPitchShift() const;
+
+    struct ShiftedRepeats;
+    std::unique_ptr<ShiftedRepeats> shifted;
     juce::AudioBuffer<float> buffer;
     int writePos = 0;
     double smoothedDelay = -1;   // in samples

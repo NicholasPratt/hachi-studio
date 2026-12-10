@@ -136,11 +136,46 @@ void MidiOutPlugin::connect(MidiOutSender& s, int newPort)
     const int old = port.exchange(newPort);
     sender = &s;
     replace = replaceInstrument.get();
-    if (old != newPort && old >= 0)
-        s.allNotesOff(old);
+    if (old != newPort)
+    {
+        connectionRevision.fetch_add(1, std::memory_order_relaxed);
+        if (old >= 0)
+            s.allNotesOff(old);
+    }
 }
 
-void MidiOutPlugin::initialise(const te::PluginInitialisationInfo&) { wasPlaying = false; }
+void MidiOutPlugin::setParts(const std::array<Part, 16>* settings)
+{
+    for (size_t i = 0; i < parts.size(); ++i)
+    {
+        uint64_t packed = 0;
+        if (settings != nullptr)
+        {
+            const auto& part = (*settings)[i];
+            packed = (uint64_t) part.msb | ((uint64_t) part.lsb << 7) | ((uint64_t) part.program << 14)
+                   | ((uint64_t) part.volume << 21) | ((uint64_t) part.pan << 28) | ((uint64_t) part.expression << 35)
+                   | ((uint64_t) part.sendPatch << 42) | ((uint64_t) part.muted << 43) | (uint64_t { 1 } << 44);
+        }
+        parts[i].store(packed, std::memory_order_relaxed);
+    }
+}
+
+void MidiOutPlugin::releasePart(int channel)
+{
+    auto* output = sender.load();
+    const int currentPort = port.load();
+    if (output != nullptr && currentPort >= 0)
+    {
+        output->send(currentPort, juce::MidiMessage::controllerEvent(channel, 64, 0), 0.0);
+        output->send(currentPort, juce::MidiMessage::allNotesOff(channel), 0.0);
+    }
+}
+
+void MidiOutPlugin::initialise(const te::PluginInitialisationInfo&)
+{
+    wasPlaying = false;
+    sentParts.fill(0);
+}
 
 void MidiOutPlugin::deinitialise()
 {
@@ -150,21 +185,24 @@ void MidiOutPlugin::deinitialise()
 
 void MidiOutPlugin::applyToBuffer(const te::PluginRenderContext& fc)
 {
-    if (fc.isRendering)
-    {
-        if (replace.load() && fc.bufferForMidiMessages != nullptr)
-            fc.bufferForMidiMessages->clear();
+    if (fc.bufferForMidiMessages == nullptr)
         return;
-    }
+    auto& midi = *fc.bufferForMidiMessages;
+    const bool hardwareOnly = replace.load() || parts[0].load(std::memory_order_relaxed) != 0;
     auto* s = sender.load();
     const int p = port.load();
-    if (fc.bufferForMidiMessages == nullptr || s == nullptr || p < 0)
+    if (fc.isRendering || s == nullptr || p < 0)
+    {
+        if (hardwareOnly)
+            midi.clear();
         return;
-
-    auto& midi = *fc.bufferForMidiMessages;
+    }
     if (midi.isAllNotesOff || (wasPlaying && !fc.isPlaying))
         s->queueAllNotesOff(p);
+    const auto revision = connectionRevision.load(std::memory_order_relaxed);
+    const bool resend = revision != sentRevision || (fc.isPlaying && !wasPlaying);
     wasPlaying = fc.isPlaying;
+    sentRevision = revision;
 
     double mutedSeconds = 0;
     const auto& transport = edit.getTransport();
@@ -174,10 +212,46 @@ void MidiOutPlugin::applyToBuffer(const te::PluginRenderContext& fc)
             && context->getUnloopedPosition().inSeconds() < countInEnd)
             mutedSeconds = countInEnd - fc.editTime.getStart().inSeconds();
 
-    for (auto& m : midi)
-        if (mutedSeconds <= 0 || m.getTimeStamp() >= mutedSeconds)
-            s->send(p, m, m.getTimeStamp());
+    const auto value = [](uint64_t packed, int bit) { return (int) ((packed >> bit) & 127u); };
+    const auto flag = [](uint64_t packed, int bit) { return ((packed >> bit) & 1u) != 0; };
+    for (size_t i = 0; i < parts.size(); ++i)
+    {
+        const auto current = parts[i].load(std::memory_order_relaxed);
+        const auto previous = sentParts[i];
+        sentParts[i] = current;
+        if (current == 0 || (!resend && current == previous))
+            continue;
+        const int channel = (int) i + 1;
+        const auto cc = [&](int number, int amount)
+        {
+            s->send(p, juce::MidiMessage::controllerEvent(channel, number, amount), 0.0);
+        };
+        const bool first = resend || previous == 0;
+        if (flag(current, 43) && (!flag(previous, 43) || resend))
+        {
+            cc(64, 0);
+            s->send(p, juce::MidiMessage::allNotesOff(channel), 0.0);
+        }
+        constexpr uint64_t patchMask = (uint64_t { 1 } << 21) - 1;
+        if (flag(current, 42) && (first || !flag(previous, 42) || ((current ^ previous) & patchMask) != 0))
+        {
+            cc(0, value(current, 0));
+            cc(32, value(current, 7));
+            s->send(p, juce::MidiMessage::programChange(channel, value(current, 14)), 0.0);
+        }
+        if (first || value(current, 21) != value(previous, 21)) cc(7, value(current, 21));
+        if (first || value(current, 28) != value(previous, 28)) cc(10, value(current, 28));
+        if (first || value(current, 35) != value(previous, 35)) cc(11, value(current, 35));
+    }
 
-    if (replace.load())
+    for (auto& m : midi)
+    {
+        const int channel = m.getChannel();
+        if ((channel == 0 || !flag(sentParts[(size_t) channel - 1], 43))
+            && (mutedSeconds <= 0 || m.getTimeStamp() >= mutedSeconds))
+            s->send(p, m, m.getTimeStamp());
+    }
+
+    if (hardwareOnly)
         midi.clear();
 }

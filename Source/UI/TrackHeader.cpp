@@ -66,7 +66,19 @@ TrackHeader::TrackHeader(AudioEngine& e, Project& pr, int trackIndex)
     arm.setColour(juce::TextButton::buttonOnColourId, Theme::record);
     arm.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
     arm.setTooltip("Arm for recording");
-    arm.onClick = [this] { params.armed = arm.getToggleState(); edited(); };
+    arm.onClick = [this]
+    {
+        if (engine.isExternalTrack(index))
+        {
+            const int channel = engine.getExternalChannel(index);
+            auto part = engine.getExternalPart(index, channel);
+            part.armed = arm.getToggleState();
+            engine.setExternalPart(index, channel, part);
+        }
+        else
+            params.armed = arm.getToggleState();
+        edited();
+    };
 
     mute.setClickingTogglesState(true);
     mute.setColour(juce::TextButton::buttonOnColourId, Theme::mute);
@@ -153,18 +165,79 @@ void TrackHeader::showTrackMenu()
     const bool midi = params.midi.load();
     const bool recording = engine.getState() == AudioEngine::State::Recording;
 
+    const bool external = engine.isExternalTrack(index);
+    const bool canLeaveExternal = !external || engine.canSetExternalTrack(index, false);
     juce::PopupMenu menu;
     menu.addSectionHeader(params.name);
-    menu.addItem(1, "Audio Track", !recording && (midi ? !hasClips : true), !midi);
-    menu.addItem(2, "MIDI Track", !recording && (midi ? true : !hasClips), midi);
-    if (hasClips)
-        menu.addItem(3, "(A track can change type only when it has no clips)", false);
+    menu.addItem(1, "Audio Track", external ? canLeaveExternal : !recording && (!midi || !hasClips), !midi);
+    menu.addItem(2, "MIDI Track", external ? canLeaveExternal : !recording && (midi || !hasClips), midi && !external);
+    menu.addItem(3, "External Instrument", external || engine.canSetExternalTrack(index, true), external);
+    if (external)
+        menu.addItem(4, "Open External Sequencer");
+    if (external && !canLeaveExternal)
+        menu.addItem(-1, "Stop playback to change the track type", false);
 
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&name),
                        [safe = SafePointer<TrackHeader>(this)](int result)
     {
-        if (safe != nullptr && (result == 1 || result == 2))
-            safe->setMidi(result == 2);
+        if (safe == nullptr)
+            return;
+        if (result == 3 || result == 4)
+        {
+            if (!safe->engine.isExternalTrack(safe->index))
+                safe->engine.setExternalTrack(safe->index, true);
+            safe->project.refreshExternalParts();
+            safe->updateKind();
+            if (safe->engine.isExternalTrack(safe->index) && safe->onOpenExternal)
+                safe->onOpenExternal();
+        }
+        else if (result == 1 || result == 2)
+        {
+            if (safe->engine.isExternalTrack(safe->index))
+                safe->leaveExternalTrack(result == 2);
+            else
+                safe->setMidi(result == 2);
+        }
+    });
+}
+
+void TrackHeader::leaveExternalTrack(bool midi)
+{
+    const auto plan = engine.planExternalConversion(index, midi);
+    if (plan.discardedClips == 0)
+    {
+        if (engine.convertExternalTrack(index, midi, false))
+        {
+            project.refreshExternalParts();
+            updateKind();
+            edited();
+        }
+        return;
+    }
+
+    auto message = juce::String("This will remove ") + juce::String(plan.discardedClips)
+                 + (plan.discardedClips == 1 ? " MIDI clip." : " MIDI clips.");
+    if (plan.keptClips > 0)
+        message << " Clips on MIDI channel " << plan.keepChannel << " will be kept.";
+    message << " You can undo this change.";
+    const auto options = juce::MessageBoxOptions()
+                             .withIconType(juce::MessageBoxIconType::WarningIcon)
+                             .withTitle(midi ? "Change to MIDI Track?" : "Change to Audio Track?")
+                             .withMessage(message)
+                             .withButton("Change Anyway", 1)
+                             .withButton("Cancel", 0)
+                             .withAssociatedComponent(this);
+    juce::AlertWindow::showAsync(options, [safe = SafePointer<TrackHeader>(this), midi, plan, edit = engine.getEdit()](int result)
+    {
+        if (result != 1 || safe == nullptr || safe->engine.getEdit() != edit
+            || safe->engine.planExternalConversion(safe->index, midi) != plan)
+            return;
+        if (safe->engine.convertExternalTrack(safe->index, midi, true))
+        {
+            safe->project.refreshExternalParts();
+            safe->updateKind();
+            safe->edited();
+        }
     });
 }
 
@@ -208,7 +281,9 @@ void TrackHeader::showInstrumentMenu()
     }
 
     juce::PopupMenu menu;
-    if (current != nullptr)
+    if (engine.isExternalTrack(index))
+        menu.addItem(-6, "Open External Sequencer");
+    else if (current != nullptr)
     {
         menu.addItem(-3, "Open " + current->getName());
         menu.addItem(-4, "Remove Instrument");
@@ -220,12 +295,16 @@ void TrackHeader::showInstrumentMenu()
         menu = choose;
     }
     menu.addSeparator();
-    menu.addItem(-5, "Show Third-Party Plugins", true, thirdParty);
-    if (thirdParty)
-        menu.addItem(-2, "Scan for Plugins...");
+    if (!engine.isExternalTrack(index))
+    {
+        menu.addItem(-5, "Show Third-Party Plugins", true, thirdParty);
+        if (thirdParty)
+            menu.addItem(-2, "Scan for Plugins...");
+    }
 
     // Where the track's MIDI comes from and goes to.
     const auto routing = engine.getMidiRouting(index);
+    const bool external = engine.isExternalTrack(index);
     const auto midiIns = engine.getMidiInputs();
     const auto midiOuts = engine.getMidiOutputs();
     juce::PopupMenu inputMenu, channelMenu, outputMenu;
@@ -244,7 +323,7 @@ void TrackHeader::showInstrumentMenu()
     channelMenu.addSeparator();
     for (int ch = 1; ch <= 16; ++ch)
         channelMenu.addItem(kAnyChannel + ch, "Channel " + juce::String(ch), true, routing.channel == ch);
-    outputMenu.addItem(kNoOutput, "None (the instrument only)", true, routing.output.isEmpty());
+    outputMenu.addItem(kNoOutput, external ? "None" : "None (the instrument only)", true, routing.output.isEmpty());
     outputMenu.addSeparator();
     bool outputFound = routing.output.isEmpty();
     for (int i = 0; i < (int) midiOuts.size(); ++i)
@@ -256,13 +335,23 @@ void TrackHeader::showInstrumentMenu()
         outputMenu.addItem(kMissingOutput, routing.output + " (not connected)", false, true);
     if (midiOuts.empty())
         outputMenu.addItem(kMissingOutput, "No MIDI outputs found", false);
-    outputMenu.addSeparator();
-    outputMenu.addItem(kBothPlay, "Instrument Plays Too", routing.output.isNotEmpty(),
-                       routing.output.isNotEmpty() && !routing.replaceInstrument);
-
     menu.addSeparator();
-    menu.addSubMenu("MIDI Input: " + (routing.input.isEmpty() ? juce::String("All") : routing.input), inputMenu);
-    menu.addSubMenu("MIDI Channel: " + (routing.channel == 0 ? juce::String("Any") : juce::String(routing.channel)), channelMenu);
+    if (!external)
+    {
+        outputMenu.addSeparator();
+        outputMenu.addItem(kBothPlay, "Instrument Plays Too", routing.output.isNotEmpty(),
+                           routing.output.isNotEmpty() && !routing.replaceInstrument);
+        menu.addSubMenu("MIDI Input: " + (routing.input.isEmpty() ? juce::String("All") : routing.input), inputMenu);
+        menu.addSubMenu("MIDI Channel: " + (routing.channel == 0 ? juce::String("Any") : juce::String(routing.channel)), channelMenu);
+    }
+    else
+    {
+        juce::PopupMenu parts;
+        for (int ch = 1; ch <= AudioEngine::kExternalParts; ++ch)
+            parts.addItem(kExternalPart + ch, "Channel " + juce::String(ch),
+                          engine.getState() != AudioEngine::State::Recording, ch == engine.getExternalChannel(index));
+        menu.addSubMenu("Show MIDI Channel", parts);
+    }
     menu.addSubMenu("MIDI Output: " + (routing.output.isEmpty() ? juce::String("None") : routing.output), outputMenu);
     menu.addItem(kMidiSettings, "MIDI Settings...");
 
@@ -274,6 +363,19 @@ void TrackHeader::showInstrumentMenu()
         auto& eng = safe->engine;
         const int track = safe->index;
 
+        if (result == -6)
+        {
+            if (safe->onOpenExternal)
+                safe->onOpenExternal();
+            return;
+        }
+        if (result > kExternalPart && result <= kExternalPart + AudioEngine::kExternalParts)
+        {
+            eng.setExternalChannel(track, result - kExternalPart);
+            safe->project.refreshExternalParts();
+            safe->updateKind();
+            return;
+        }
         auto next = routing;
         if (result == kAllInputs)                                                   next.input = {};
         else if (result >= kFirstInput && result < kFirstInput + (int) midiIns.size()) next.input = midiIns[(size_t) (result - kFirstInput)].name;
@@ -451,6 +553,9 @@ void TrackHeader::updateKind()
                        + ", " + (routing.channel == 0 ? juce::String("any channel") : "channel " + juce::String(routing.channel));
     if (routing.output.isNotEmpty())
         route << "\nOut: " << routing.output << (routing.replaceInstrument ? " (instead of the instrument)" : " and the instrument");
+    const bool external = engine.isExternalTrack(index);
+    if (external)
+        route << "\nExternal instrument, MIDI channel " << engine.getExternalChannel(index);
     if (midi == shownAsMidi && instName == shownInstrument && route == shownRouting)
         return;
     shownAsMidi = midi;
@@ -464,7 +569,8 @@ void TrackHeader::updateKind()
     const auto shown = routing.output.isNotEmpty() && (routing.replaceInstrument || instName.isEmpty())
                            ? juce::String::fromUTF8("\xe2\x86\x92 ") + routing.output
                            : instName.isNotEmpty() ? instName : juce::String("Choose instrument...");
-    instrument.setButtonText(shown);
+    instrument.setButtonText(external ? "EXT " + juce::String(engine.getExternalChannel(index))
+                                      + (routing.output.isEmpty() ? juce::String() : " / " + routing.output) : shown);
     instrument.setColour(juce::TextButton::textColourOffId, instName.isNotEmpty() || routing.output.isNotEmpty() ? Theme::text : Theme::textDim);
     repaint();
 }
@@ -505,7 +611,9 @@ void TrackHeader::refresh()
     if (!name.isBeingEdited() && name.getText() != params.name)
         name.setText(params.name, juce::dontSendNotification);
 
-    arm.setToggleState(params.armed.load(), juce::dontSendNotification);
+    arm.setToggleState(engine.isExternalTrack(index)
+        ? engine.getExternalPart(index, engine.getExternalChannel(index)).armed
+        : params.armed.load(), juce::dontSendNotification);
     arm.setEnabled(engine.getState() != AudioEngine::State::Recording);
     mute.setToggleState(params.mute.load(), juce::dontSendNotification);
     solo.setToggleState(params.solo.load(), juce::dontSendNotification);

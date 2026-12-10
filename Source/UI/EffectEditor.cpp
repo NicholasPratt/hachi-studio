@@ -2,6 +2,7 @@
 #include "SamplerEditors.h"
 #include "EqEditor.h"
 #include "../Audio/AnalogSynth.h"
+#include "../Audio/MidiControl.h"
 #include "../Model/TrackPalette.h"
 #include "Theme.h"
 #include "Widgets.h"
@@ -57,7 +58,32 @@ public:
         name.setInterceptsMouseClicks(false, false);
         addAndMakeVisible(name);
 
-        if (kind == Kind::Knob)
+        if (kind == Kind::Knob && c.row == "Bank and Program" && dynamic_cast<MidiControlEffect*>(&e) != nullptr)
+        {
+            number = std::make_unique<RightClickable<juce::TextEditor>>();
+            number->setInputRestrictions(3, "0123456789");
+            number->setJustification(juce::Justification::centred);
+            number->setSelectAllWhenFocused(true);
+            number->setTooltip(param.getParameterName() + " (0-127)");
+            number->onReturnKey = number->onFocusLost = [this]
+            {
+                const auto text = number->getText();
+                if (text.isNotEmpty())
+                {
+                    const auto next = param.valueRange.snapToLegalValue(static_cast<float>(text.getIntValue()));
+                    if (!juce::approximatelyEqual(next, param.getCurrentValue()))
+                        change(next);
+                }
+                number->setText(param.valueToString(param.getCurrentValue()), false);
+            };
+            number->onEscapeKey = [this]
+            {
+                number->setText(param.valueToString(param.getCurrentValue()), false);
+                number->giveAwayKeyboardFocus();
+            };
+            addAndMakeVisible(*number);
+        }
+        else if (kind == Kind::Knob)
         {
             const auto& r = param.valueRange;
             slider.setNormalisableRange({ (double) r.start, (double) r.end, (double) r.interval, (double) r.skew });
@@ -113,13 +139,15 @@ public:
             addAndMakeVisible(toggle);
         }
         for (auto* child : getChildren())
-            child->setWantsKeyboardFocus(false);
+            child->setWantsKeyboardFocus(child == number.get());
         auto automate = [this]
         {
             if (menuEngine != nullptr && menuProject != nullptr)
                 AutomationMenus::showForControl(*menuEngine, *menuProject, param);
         };
         slider.onRightClick = menu.onRightClick = toggle.onRightClick = automate;
+        if (number != nullptr)
+            number->onRightClick = automate;
         update();
     }
 
@@ -147,7 +175,12 @@ public:
     {
         using Kind = EffectPlugin::Control::Kind;
         auto r = getLocalBounds();
-        if (kind == Kind::Knob)
+        if (number != nullptr)
+        {
+            name.setBounds(r.removeFromTop(14));
+            number->setBounds(r.withSizeKeepingCentre(r.getWidth() - 8, 24));
+        }
+        else if (kind == Kind::Knob)
         {
             name.setBounds(r.removeFromTop(14));
             value.setBounds(r.removeFromBottom(14));
@@ -166,7 +199,16 @@ public:
     {
         using Kind = EffectPlugin::Control::Kind;
         const float v = param.getCurrentValue();
-        if (kind == Kind::Knob)
+        if (number != nullptr)
+        {
+            if (!number->hasKeyboardFocus(true))
+            {
+                const auto text = param.valueToString(v);
+                if (number->getText() != text)
+                    number->setText(text, false);
+            }
+        }
+        else if (kind == Kind::Knob)
         {
             if (!slider.isMouseButtonDown())
                 slider.setValue(v, juce::dontSendNotification);
@@ -224,6 +266,7 @@ private:
     AnalogSynth* lfoRateOwner = nullptr;
     float lfoLight = 0.f;
     juce::Label name, value;
+    std::unique_ptr<RightClickable<juce::TextEditor>> number;
     RightClickable<juce::Slider> slider;
     RightClickable<juce::ComboBox> menu;
     RightClickable<juce::TextButton> toggle;
@@ -1215,6 +1258,215 @@ private:
 };
 }
 
+namespace
+{
+class MidiControlEditor final : public te::Plugin::EditorComponent, private juce::Timer
+{
+public:
+    explicit MidiControlEditor(MidiControlEffect& e)
+        : effect(e), settings(e, [](const juce::String& row) { return !isControllerRow(row); }, layout),
+          controllers(e, isControllerRow, layout)
+    {
+        addAndMakeVisible(settings);
+        addAndMakeVisible(controllers);
+        addAndMakeVisible(allNotesOff);
+        addAndMakeVisible(instrument);
+        addAndMakeVisible(patch);
+        addAndMakeVisible(load);
+        addAndMakeVisible(clear);
+        addAndMakeVisible(copyPrompt);
+        instrument.setFont(Theme::font(11.f));
+        instrument.setColour(juce::Label::textColourId, Theme::textDim);
+        allNotesOff.onClick = [this] { effect.midiPanic(); };
+        load.onClick = [this] { chooseFile(); };
+        clear.onClick = [this] { effect.clearPatchList(); refreshPatches(); };
+        patch.onClick = [this] { showPatches(); };
+        copyPrompt.setTooltip("Copy instructions for generating a Hachi MIDI patch list");
+        copyPrompt.onClick = [this] { copyPatchListPrompt(); };
+
+        const int height = juce::jmax(settings.heightForWidth(settings.naturalWidth()) + patchHeight + buttonRowHeight,
+                                      controllers.heightForWidth(controllers.naturalWidth()));
+        setSize(settings.naturalWidth() + columnGap + controllers.naturalWidth() + 2 * EffectEditor::kMargin,
+                height + 2 * EffectEditor::kMargin);
+        refreshPatches();
+        startTimerHz(10);
+    }
+
+    ~MidiControlEditor() override { stopTimer(); }
+    bool allowWindowResizing() override { return false; }
+    juce::ComponentBoundsConstrainer* getBoundsConstrainer() override { return nullptr; }
+
+    void paint(juce::Graphics& g) override { g.fillAll(Theme::panel); }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced(EffectEditor::kMargin);
+        auto left = area.removeFromLeft(settings.naturalWidth());
+        settings.setBounds(left.removeFromTop(settings.heightForWidth(left.getWidth())));
+
+        auto library = left.removeFromTop(patchHeight).reduced(3, 4);
+        auto header = library.removeFromTop(24);
+        clear.setBounds(header.removeFromRight(52));
+        header.removeFromRight(4);
+        load.setBounds(header.removeFromRight(69));
+        instrument.setBounds(header);
+        library.removeFromTop(4);
+        copyPrompt.setBounds(library.removeFromRight(96));
+        library.removeFromRight(4);
+        patch.setBounds(library);
+        allNotesOff.setBounds(left.removeFromTop(buttonRowHeight).removeFromLeft(115).reduced(3, 4));
+        area.removeFromLeft(columnGap);
+        controllers.setBounds(area);
+    }
+
+private:
+    static bool isControllerRow(const juce::String& row)
+    {
+        return row == "Controllers" || row.startsWith("Controller ");
+    }
+
+    void chooseFile()
+    {
+        chooser = std::make_unique<juce::FileChooser>("Load a MIDI patch list", juce::File(), "*.json");
+        chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                             [safe = SafePointer<MidiControlEditor>(this)](const juce::FileChooser& dialog)
+        {
+            if (safe == nullptr || dialog.getResult() == juce::File())
+                return;
+            const auto result = safe->effect.loadPatchList(dialog.getResult());
+            if (result.failed())
+                juce::AlertWindow::showAsync(juce::MessageBoxOptions()
+                                                 .withIconType(juce::MessageBoxIconType::WarningIcon)
+                                                 .withTitle("Couldn't load MIDI patch list")
+                                                 .withMessage(result.getErrorMessage())
+                                                 .withButton("OK", 0),
+                                             nullptr);
+            else
+                safe->refreshPatches();
+        });
+    }
+
+    void copyPatchListPrompt()
+    {
+        refreshPatches();
+        const auto model = list.instrument.isNotEmpty() ? list.instrument : juce::String("[MODEL]");
+        const auto prompt = "Create a Hachi Studio MIDI Control patch list for " + model
+                    + R"( using the manufacturer's MIDI Data List or tone table for that exact model.
+If the source is missing or ambiguous, ask me for the relevant manual pages.
+
+Return valid UTF-8 JSON only, without Markdown, comments, or trailing commas.
+Use this exact structure and replace the example values with verified data:
+{"version":1,"instrument":"Model name","patches":[
+  {"name":"Patch name","msb":0,"lsb":0,"program":0,"group":"Optional category"}
+]}
+
+Use the manufacturer's patch names. Each msb, lsb, and program must be an
+integer from 0 to 127. MSB and LSB are the values for MIDI CC 0 and CC 32.
+Use the raw zero-based Program Change byte. Subtract 1 only if the manual
+documents that its program column is numbered 1-128. Do not use the
+front-panel voice or tone number as the program.
+
+Never guess missing MSB or LSB values, including assuming zero. Use a
+shared bank value only when the manual says it applies to the row. Use
+the optional group field for a category or bank submenu. Keep the source
+order and include one patch per unique (msb, lsb, program). Do not invent
+patches or addresses.
+)";
+        juce::SystemClipboard::copyTextToClipboard(prompt);
+        copyPrompt.setButtonText("Copied");
+        copiedUntil = juce::Time::getMillisecondCounterHiRes() + 1500.0;
+    }
+
+    void refreshPatches()
+    {
+        const auto text = effect.getPatchListText();
+        const auto address = effect.getPatchAddress();
+        const bool listChanged = text != loadedText;
+        if (listChanged)
+        {
+            loadedText = text;
+            list = {};
+            if (text.isNotEmpty())
+                MidiControlEffect::parsePatchList(text, list);
+        }
+        if (!listChanged && address == displayedAddress)
+            return;
+        displayedAddress = address;
+
+        const auto entry = std::find_if(list.patches.begin(), list.patches.end(),
+                                         [&](const auto& item) { return item.address == address; });
+        const bool loaded = !list.patches.empty();
+        instrument.setText(loaded ? list.instrument : "No patch list loaded", juce::dontSendNotification);
+        instrument.setTooltip(list.instrument);
+        patch.setButtonText(entry != list.patches.end() ? entry->name
+                                                        : loaded ? "Choose patch..." : "Load a patch list");
+        patch.setEnabled(loaded);
+        clear.setEnabled(loaded);
+    }
+
+    void showPatches()
+    {
+        juce::PopupMenu menu;
+        juce::StringArray groupNames;
+        std::vector<juce::PopupMenu> groups;
+        for (size_t i = 0; i < list.patches.size(); ++i)
+        {
+            const auto& item = list.patches[i];
+            auto* destination = &menu;
+            if (item.group.isNotEmpty())
+            {
+                int group = groupNames.indexOf(item.group);
+                if (group < 0)
+                {
+                    group = groupNames.size();
+                    groupNames.add(item.group);
+                    groups.emplace_back();
+                }
+                destination = &groups[(size_t) group];
+            }
+            destination->addItem((int) i + 1, item.name, true, item.address == displayedAddress);
+        }
+        for (int i = 0; i < groupNames.size(); ++i)
+            menu.addSubMenu(groupNames[i], groups[(size_t) i]);
+
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&patch),
+                           [safe = SafePointer<MidiControlEditor>(this), text = loadedText](int result)
+        {
+            if (safe != nullptr && text == safe->effect.getPatchListText() && text == safe->loadedText
+                && result > 0 && (size_t) result <= safe->list.patches.size())
+            {
+                safe->effect.selectPatch(safe->list.patches[(size_t) result - 1].address);
+                safe->refreshPatches();
+            }
+        });
+    }
+
+    void timerCallback() override
+    {
+        refreshPatches();
+        if (copiedUntil > 0.0 && juce::Time::getMillisecondCounterHiRes() >= copiedUntil)
+        {
+            copyPrompt.setButtonText("Copy Prompt");
+            copiedUntil = 0.0;
+        }
+    }
+
+    static constexpr EffectControls::Layout layout { EffectControls::kCellWidth, 54, true };
+    static constexpr int columnGap = 20, buttonRowHeight = 32, patchHeight = 60;
+    MidiControlEffect& effect;
+    EffectControls settings, controllers;
+    juce::Label instrument;
+    juce::TextButton allNotesOff { "All Notes Off" }, load { "Load..." }, clear { "Clear" }, patch;
+    juce::TextButton copyPrompt { "Copy Prompt" };
+    double copiedUntil = 0.0;
+    std::unique_ptr<juce::FileChooser> chooser;
+    juce::String loadedText;
+    MidiControlEffect::PatchList list;
+    MidiControlEffect::PatchAddress displayedAddress;
+};
+
+}
+
 void EffectEditor::install(AudioEngine* engine, Project* project)
 {
     menuEngine = engine;
@@ -1229,6 +1481,8 @@ void EffectEditor::install(AudioEngine* engine, Project* project)
                     return std::make_unique<BusCrossoverEditor>(*crossover, *engine, project, track);
         if (auto* synth = dynamic_cast<AnalogSynth*>(&e))
             return std::make_unique<AnalogSynthEditor>(*synth);
+        if (auto* midi = dynamic_cast<MidiControlEffect*>(&e))
+            return std::make_unique<MidiControlEditor>(*midi);
         if (auto* eq = dynamic_cast<EqEffect*>(&e))
             return std::make_unique<EqEditor>(*eq);
         return std::make_unique<EffectEditor>(e);

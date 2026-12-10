@@ -31,6 +31,7 @@ An 8-track recorder with clip-based, non-destructive editing, built with C++ and
 - **Automation lanes.** Each track has four lanes, shown one at a time in a row under its clips that's as tall as they are; its **A** button shows or hides the row. The four names beside it are tabs: click one to show that lane, and click the shown one to choose what it controls: volume, pan, the bus sends, EQ, or any control of the track's instrument and plugins. Or right-click a control in one of Hachi Studio's effect windows and choose **Add to Track Automation > Lane 1-4**. Putting a control on a lane that already has drawn automation asks first, because the old curve is deleted (Undo brings it back), so everything automated is always on a lane. A knob's lane is a curve with the knob's own taper and units (a cutoff lane runs 20 Hz to 20 kHz like the knob): click to add a point, drag to move it (snaps to the grid, and to the knob's steps; hold Cmd for free time), double-click to delete it. A control with states, like a filter type, a delay division or an on/off switch, has a lane of named blocks instead, and it only ever holds one of its states: click a block to choose its state (for the whole block, or from where you clicked), drag a change to move it, and double-click a change to remove it. A lane dims when its control does nothing with the effect's current settings. Right-click a lane to clear it, choose another control, empty it or hide the lanes. Faders and knobs follow the automation during playback, and the export includes it. Songs from before lanes put their automation on lanes when opened.
 - **Plugins (VST3 and AU).** Each track, stereo bus, and Main has four pre-fader insert slots. Click **+** to add a plugin, click its slot to open the editor, click the power button at the slot's right to bypass it (it dims) or turn it back on, drag it up or down to change the order, or right-click to bypass, move or remove it. **File > Plugins...** scans in a separate process.
 - **Hachi Studio's own effects.** The **+** menu lists them above the plugins: **Gate** (choose a **Key Source** to let another track or bus open it, e.g. a drum track rhythmically gating a pad), **Compressor** (its **Key Source** can be any other track or a bus, so a kick can duck a bass, even a muted one), **Limiter** (with true-peak detection, for Main), **Drive** (overdrive, distortion, fuzz and tube, with four filter-modelled cabinets, nine Nave cabinet IRs, or a user impulse response WAV), **Delay**, **Chorus** (CE-2, Juno I, II and I+II, and Dimension 1-4 styles), **Doubler** (double-tracks a voice with 1, 2 or 4 late, detuned copies that drift in time like a second take, spread across the stereo field, with low and high cut to sit them behind the lead), **Reverb** (room, hall, plate, chamber, cathedral and ambience spaces with pre-delay, size, decay, diffusion, tone, modulation and width, plus **Shimmer**, which pitches the tail up or down an interval as it repeats), **Spring Reverb** (a vintage two-spring tank per side, with the chirping boing and drip of an amp's reverb: decay, tone, wet and dry), **Auto Pan**, **Filter** and **Pitch Shifter**. Their windows dim controls the current settings don't use. Imported impulse responses and samples are copied into the project.
+- **Delay pitch shift.** Choose **Cents** or **Semitones** and set the pitch up or down by up to 100 cents or 12 semitones. **Pitch Mix** blends normal and shifted repeats, while **Mix** blends the whole delay with the dry input. **Scale Snap** moves the shifted repeat to the nearest note in the selected key and scale. It tracks one pitch at a time and works best with single-note material.
 - **Hachi Studio's own instruments.** A MIDI track's instrument menu lists them above the plugins: **Analog Synth** (a Juno-style polysynth with saw, pulse/PWM, sub and noise, the high-pass switch, resonant filter, envelope, LFO and chorus, which in **Mono** plays SH-101-style leads and basses with glide), **Drum Sampler** (16 pads played from C2 up (MIDI notes 48–63). A new Drum Sampler loads Acoustic. Choose Electronic / Dance or Empty Kit from the kit menu, or drop your own sounds on individual pads. Each pad has live Pitch and independent Bus 1 and Bus 2 sends. Pad sends follow pad level and pan and tap the sampler before the track inserts and fader) and **Sampler** (plays one sound up the keyboard: load a file, or pick an input and press **Record**; **Find Root** hears the note it was played at). On a MIDI track the **+** menu also offers the **Arpeggiator** (up, down, up/down, random, as played or chords, in time with the song, with octaves, gate, swing and latch), which goes ahead of the instrument. Its Rhythm menu adds Offbeat, Tresillo (3+3+2) and Charleston (hits on steps 1 and 4 of eight). Rate sets the length of each step. In Chord mode, Bass / Chord alternates the lowest held note with the remaining notes on successive hits.
 - **Stereo Utility and Transient Shaper.** Add Stereo Utility before a compressor for input trim, stereo width, channel swap, single-side recovery, polarity inversion or mono sum. Transient Shaper adjusts attack and sustain independently with a stereo-linked detector.
 - **Dynamic EQ.** Select a bell band in EQ, raise Max Cut and lower Threshold to reduce that frequency when it gets loud. Zero Max Cut gives the original static response. The EQ's **Master:** presets use it on Main: **Gentle Polish**, **Tame Harshness**, **Control Low End**, **De-Ess Mix**, **Loud & Bright** and **Vocal Forward** each boost or cut gently, and let dynamic bands turn down mud, boom, harshness or sibilance only when it pokes out.
@@ -43,6 +44,65 @@ An 8-track recorder with clip-based, non-destructive editing, built with C++ and
 - **Drum Patterns.** Open **Patterns** in the Drum Sampler to program one of eight slots of 16 to 64 steps, at 8, 16 or 32 steps a bar. Set the length in steps and the **Swing** (how late every second step is; clips placed from the pattern keep it) and use the step-range menu to move between pages. Click **Preview** while the song is stopped to loop the slot through the current kit at the project tempo. Switch to **Pads** during preview to shape the kit, and use **Stop Preview** there when finished. Drag a filled slot onto a MIDI track to place an editable MIDI clip. With a Drum Sampler track selected, **Drums** in the toolbar opens its Patterns tab. Slots save with the project, and each drop makes an independent copy.
 - **Projects** are folders (`project.hachi` + `Audio/`). Opening one at a different sample rate converts it. Hachi Studio was called 8track (and before that 4track). Songs saved by them still open: a converted `project.hachi` is written beside the old file, which is kept. The first time it opens, Hachi Studio copies 8track's settings and presets, and renames its songs folder from `8track-projects` to `Hachi Studio Projects`. A song's **artist** is saved with it: fill it in when you first save the song, or use **File > Set Artist...**. Click the song's name at the top left to change its name (which renames its folder) and its artist: choose one of the artists you have songs by, or **Add New Artist...**. **File > Open Recent** lists the last ten songs, and **File > Artists** has every song by artist: the ones in `~/Documents/Hachi Studio Projects` (directly, or one folder down), and any elsewhere you've opened or saved.
 - **File > Export Audio...** (Cmd+E) renders the mix offline, including the reverb tail. Choose WAV (16-bit or 24-bit PCM, or 32-bit float) or MP3 (64–320 kbps), then choose where to save it.
+
+## External Instrument tracks
+
+Right-click a track header and choose **External Instrument**, then set **MIDI Output** in that track’s instrument menu. One arrangement lane controls one hardware port. Use **MIDI 1–16** in the sequencer to switch the lane and piano roll between parts. Clips on different parts can overlap and play together. Note, velocity, and CC editing use the same tools as other MIDI clips. Arrangement edits apply to the part shown in the lane.
+
+- **MIDI Mixer** sets volume (CC 7), pan (CC 10), expression (CC 11), mute, and solo per part. Each row has a MIDI source selector, defaulting to **All Inputs**, a record arm, and **Overdub** or **Replace**.
+- **Route by incoming MIDI channel** sends incoming channel 1 to part 1 and so on. Multiple armed parts can record at once. With it off, the selected part accepts all incoming channels from its chosen source. Arm that part and use the transport’s Record button.
+- **Patches** loads the same JSON file as MIDI Control. Select a patch by name or enter Bank MSB, Bank LSB, and Program directly. The list is shared across the instrument’s parts, and each part saves its own address and send switch.
+
+To change a populated External Instrument track back to MIDI, Hachi keeps the selected channel’s clips, or the only populated channel if there is just one. Changing to audio removes all MIDI clips. Hachi asks for confirmation before discarding clips, and Undo restores the external track and its clips.
+
+## MIDI Control patch lists
+
+On a MIDI track, choose your keyboard under **MIDI Output** in the track header and add **MIDI Control** from the mixer’s **+** menu. Set MIDI Control’s **Channel** to the keyboard part’s receive channel. In MIDI Control, click **Load...** and open the instrument’s JSON patch list. Click the patch name or **Choose patch...** to select a patch. Hachi enables **Bank and Program** and sends Bank MSB (CC 0), Bank LSB (CC 32), then Program Change. You can still enter those numbers directly, and MIDI Control shows the matching patch name when the address is in the list.
+
+Each MIDI Control instance can load its own list. Hachi embeds the list in the project and in MIDI Control presets, so you can move projects between computers without copying the JSON alongside them.
+
+### JSON format
+
+Save a UTF-8 `.json` file up to 2 MiB. Use `version` set to `1`, an `instrument` name, and a nonempty `patches` array. Each patch requires a `name` and the raw MIDI integers `msb`, `lsb`, and `program` from 0 through 127. Each address must appear once. The optional `group` string puts patches into named submenus. This example uses fictional data.
+
+```json
+{
+  "version": 1,
+  "instrument": "Example Keyboard",
+  "patches": [
+    {"name": "Studio Piano", "msb": 0, "lsb": 0, "program": 0, "group": "Pianos"},
+    {"name": "Warm Pad", "msb": 2, "lsb": 5, "program": 32, "group": "Pads"}
+  ]
+}
+```
+
+### Prompt for creating a patch list
+
+Click **Copy Prompt** in MIDI Control to copy these instructions. If the project has a patch list loaded, the prompt uses its saved instrument name. Attach the manufacturer’s MIDI Data List or tone table and replace `[MODEL]` with one instrument, for example **Yamaha PSR-E583** or **Casio CTK-6000**.
+
+```text
+Create a Hachi Studio MIDI Control patch list for [MODEL] from the attached
+manufacturer MIDI data list or tone table. Use only rows for this exact model.
+If the source is missing, ambiguous, or does not give enough information to
+derive the MIDI addresses, ask me for the relevant manual or pages.
+
+Return valid UTF-8 JSON only, without Markdown, comments, or trailing commas.
+Use this exact structure and replace the example values with verified data:
+{"version":1,"instrument":"[MODEL]","patches":[
+  {"name":"Patch name","msb":0,"lsb":0,"program":0,"group":"Optional category"}
+]}
+
+Use the source's patch names. Each msb, lsb, and program must be an integer
+from 0 to 127. MSB and LSB are the values sent on MIDI CC 0 and CC 32.
+Use the raw zero-based Program Change byte. Convert a documented 1–128
+program column by subtracting 1, and leave a documented 0–127 column as is.
+A front-panel voice or tone number may be different from the MIDI program.
+Never guess missing MSB or LSB values, including assuming zero. Use a shared
+bank value only when the manufacturer documents that it applies to the row.
+Use group only for a source category or bank name. Keep the source order
+and include one entry per unique (msb, lsb, program), preferring the official
+name if the source lists aliases. Do not invent patches.
+```
 
 ## Keyboard
 
@@ -177,7 +237,7 @@ and written back to the Edit as one undo step.
 ## Third-party code
 
 - [Tracktion Engine](https://github.com/Tracktion/tracktion_engine) and [JUCE](https://juce.com) (GPLv3)
-- [Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch) (MIT, shipped with Tracktion): the Pitch Shifter and the Reverb's shimmer
+- [Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch) (MIT, shipped with Tracktion): the Pitch Shifter, Delay pitch shift, and the Reverb's shimmer
 - [Ultramaster KR-106](https://github.com/kayrockscreenprinting/ultramaster_kr106) (GPLv3, in `ThirdParty/kr106`): the Analog Synth's voices and the Chorus's Juno modes
 - [Factory keys](ThirdParty/factory-keys) from FreePats, the Versilian Community Sample Library and VS Chamber Orchestra 2 Community Edition (CC0 1.0): the Sampler's built-in sounds
 - [Factory drum kits](ThirdParty/factory-drum-kits/README.hachi.md) from Virtuosity Drums and Fugue State Audio (CC0 1.0)

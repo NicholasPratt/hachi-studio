@@ -13,6 +13,7 @@ class ArrangeView : public juce::Component,
                     private juce::ScrollBar::Listener
 {
 public:
+    std::function<void(int)> onOpenExternal;
     std::function<void()> onShowMidiSettings;   // a track asked for the MIDI Settings window
     ArrangeView(AudioEngine&, Project&);
     ~ArrangeView() override;

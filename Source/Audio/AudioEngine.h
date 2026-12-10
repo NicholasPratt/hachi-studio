@@ -249,6 +249,34 @@ public:
     MidiRouting getMidiRouting(int track) const;
     void setMidiRouting(int track, const MidiRouting&);
 
+    static constexpr int kExternalParts = 16;
+    struct ExternalPart
+    {
+        juce::String source;
+        bool armed = false, replace = false, solo = false;
+        MidiOutPlugin::Part controls;
+    };
+    bool isExternalTrack(int track) const;
+    bool canSetExternalTrack(int track, bool external) const;
+    void setExternalTrack(int track, bool external);
+    struct ExternalConversion
+    {
+        int keepChannel = 0, keptClips = 0, discardedClips = 0;
+        bool operator==(const ExternalConversion&) const = default;
+    };
+    ExternalConversion planExternalConversion(int track, bool midi) const;
+    bool convertExternalTrack(int track, bool midi, bool allowDiscard);
+
+    int getExternalChannel(int track) const;
+    void setExternalChannel(int track, int channel);
+    bool recordsByIncomingChannel(int track) const;
+    void setRecordsByIncomingChannel(int track, bool enabled);
+    ExternalPart getExternalPart(int track, int channel) const;
+    void setExternalPart(int track, int channel, const ExternalPart&);
+    te::AudioTrack* getExternalPartTrack(int track, int channel) const;
+    te::AudioTrack* getSequenceTrack(int track) const;
+    void refreshExternalRouting();
+
     // MIDI assign: a controller (CC) on any MIDI input moves a parameter: a plugin's, or a
     // mixer control. Saved with the project; each change is an undo step. A controller moves
     // one parameter, and a parameter follows one controller.
@@ -384,6 +412,8 @@ private:
     void applyBusMuteSolo();
     void syncTransportSettings();
     void applyInputs();
+    void updateExternalOutput(int track);
+    bool externalPartReceivesInput(int track, int channel) const;
     void drainMeters();
     te::WaveInputDevice* inputForChannel(int channel) const;
     static int firstChannelOf(const te::WaveInputDevice&);

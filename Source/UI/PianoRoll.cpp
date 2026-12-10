@@ -103,6 +103,49 @@ PianoRoll::PianoRoll(AudioEngine& e, Project& p) : engine(e), project(p)
     vScroll.onFit = [this] { fitNotes(); };
     addAndMakeVisible(vScroll);
 
+    for (int ch = 1; ch <= AudioEngine::kExternalParts; ++ch)
+        partSelector.addItem("MIDI " + juce::String(ch), ch);
+    partSelector.setTooltip("Show this channel's clips in the track lane and piano roll");
+    partSelector.onChange = [this]
+    {
+        if (externalTrack < 0 || partSelector.getSelectedId() == 0)
+            return;
+        if (auto* current = project.getArrangement().findClip(clipId))
+            externalAnchor = current->start;
+        releaseKeys(true);
+        engine.setExternalChannel(externalTrack, partSelector.getSelectedId());
+        project.refreshExternalParts();
+        followExternalPart();
+        refreshExternalControls();
+    };
+    clipSelector.setTextWhenNothingSelected("No clip");
+    clipSelector.onChange = [this]
+    {
+        const int index = clipSelector.getSelectedId() - 1;
+        if (juce::isPositiveAndBelow(index, (int) partClips.size()))
+        {
+            showClip(partClips[(size_t) index]);
+            refreshExternalControls();
+        }
+    };
+    addPartClip.setTooltip("Add a MIDI clip at the playhead on the selected channel");
+    addPartClip.onClick = [this]
+    {
+        if (externalTrack >= 0)
+            if (auto* added = project.addMidiBar(externalTrack, engine.getPosition()))
+            {
+                externalAnchor = engine.toSamples(added->getPosition().getStart());
+                showClip((juce::int64) added->itemID.getRawID());
+                setExternalPage(0);
+            }
+    };
+    notesPage.onClick = [this] { setExternalPage(0); };
+    patchesPage.onClick = [this] { setExternalPage(1); };
+    mixerPage.onClick = [this] { setExternalPage(2); };
+    for (auto* control : std::array<juce::Component*, 6> { &partSelector, &clipSelector, &notesPage,
+                                                           &patchesPage, &mixerPage, &addPartClip })
+        addChildComponent(control);
+
     updateRows();
     updateSelectionControls();
     setWantsKeyboardFocus(true);
@@ -120,6 +163,120 @@ void PianoRoll::visibilityChanged()
 }
 
 void PianoRoll::setClip(juce::int64 id)
+{
+    int track = -1;
+    const auto* region = project.getArrangement().findClip(id, &track);
+    externalTrack = region != nullptr && engine.isExternalTrack(track) ? track : -1;
+    externalChannel = externalTrack >= 0 ? engine.getExternalChannel(externalTrack) : 0;
+    externalAnchor = region != nullptr ? region->start : engine.getPosition();
+    externalPage = 0;
+    showClip(id);
+    refreshExternalControls();
+}
+
+void PianoRoll::setExternalTrack(int track)
+{
+    if (!engine.isExternalTrack(track))
+        return;
+    externalTrack = track;
+    externalChannel = 0;
+    externalAnchor = engine.getPosition();
+    externalPage = 0;
+    followExternalPart();
+    refreshExternalControls();
+}
+
+void PianoRoll::followExternalPart()
+{
+    if (externalTrack < 0)
+        return;
+    const int channel = engine.getExternalChannel(externalTrack);
+    const auto& clips = project.getArrangement().tracks[(size_t) externalTrack];
+    if (channel == externalChannel && std::any_of(clips.begin(), clips.end(),
+                                                   [&](const Clip& region) { return region.id == clipId; }))
+        return;
+
+    externalChannel = channel;
+    const auto atAnchor = std::find_if(clips.begin(), clips.end(), [&](const Clip& region)
+    {
+        return region.start <= externalAnchor && externalAnchor < region.end();
+    });
+    const auto id = atAnchor != clips.end() ? atAnchor->id : clips.empty() ? 0 : clips.front().id;
+    if (id != clipId)
+        showClip(id);
+}
+
+void PianoRoll::refreshExternalControls()
+{
+    const bool external = externalTrack >= 0;
+    for (auto* control : std::array<juce::Component*, 6> { &partSelector, &clipSelector, &notesPage,
+                                                           &patchesPage, &mixerPage, &addPartClip })
+        control->setVisible(external);
+    const bool showNotes = !external || externalPage == 0;
+    for (auto* control : std::array<juce::Component*, 8> { &quantize, &subdivision, &expression, &fold,
+                                                           &keyScale, &keyRoot, &hScroll, &vScroll })
+        control->setVisible(showNotes);
+    updateDrumsButton();
+    if (external)
+    {
+        partSelector.setSelectedId(engine.getExternalChannel(externalTrack), juce::dontSendNotification);
+        const bool canEdit = engine.getState() != AudioEngine::State::Recording;
+        partSelector.setEnabled(canEdit);
+        addPartClip.setEnabled(canEdit);
+        notesPage.setToggleState(externalPage == 0, juce::dontSendNotification);
+        patchesPage.setToggleState(externalPage == 1, juce::dontSendNotification);
+        mixerPage.setToggleState(externalPage == 2, juce::dontSendNotification);
+
+        std::vector<juce::int64> ids;
+        const auto& clips = project.getArrangement().tracks[(size_t) externalTrack];
+        for (const auto& region : clips)
+            ids.push_back(region.id);
+        if (ids != partClips)
+        {
+            partClips = std::move(ids);
+            clipSelector.clear(juce::dontSendNotification);
+            for (size_t i = 0; i < clips.size(); ++i)
+            {
+                auto* midi = project.getMidiClip(clips[i].id);
+                juce::String name = midi != nullptr ? midi->getName() : juce::String("Clip");
+                clipSelector.addItem(name + " / " + juce::String(engine.toTime(clips[i].start).inSeconds(), 2) + " s",
+                                     (int) i + 1);
+            }
+        }
+        const auto current = std::find(partClips.begin(), partClips.end(), clipId);
+        clipSelector.setSelectedId(current != partClips.end() ? (int) (current - partClips.begin()) + 1 : 0,
+                                   juce::dontSendNotification);
+    }
+    else if (!partClips.empty())
+    {
+        partClips.clear();
+        clipSelector.clear(juce::dontSendNotification);
+    }
+    if (!showNotes)
+    {
+        if (externalPanel == nullptr)
+        {
+            externalPanel = std::make_unique<ExternalMidiPanel>(engine);
+            addAndMakeVisible(*externalPanel);
+        }
+        externalPanel->showPage(externalTrack, externalPage == 1 ? ExternalMidiPanel::Page::Patches
+                                                                 : ExternalMidiPanel::Page::Mixer);
+        externalPanel->setVisible(true);
+    }
+    else if (externalPanel != nullptr)
+        externalPanel->setVisible(false);
+    resized();
+    repaint();
+}
+
+void PianoRoll::setExternalPage(int page)
+{
+    releaseKey();
+    externalPage = page;
+    refreshExternalControls();
+}
+
+void PianoRoll::showClip(juce::int64 id)
 {
     releaseKey();
     clipId = id;
@@ -143,6 +300,19 @@ void PianoRoll::setClip(juce::int64 id)
 
 void PianoRoll::refresh()
 {
+    if (externalTrack >= 0)
+    {
+        if (!engine.isExternalTrack(externalTrack))
+        {
+            externalTrack = -1;
+            setClip(0);
+            if (onClose)
+                onClose();
+            return;
+        }
+        followExternalPart();
+        refreshExternalControls();
+    }
     auto* mc = clip();
     if (clipId != 0 && mc == nullptr)
     {
@@ -317,13 +487,13 @@ void PianoRoll::centreOnNotes()
 //==============================================================================
 juce::Rectangle<int> PianoRoll::gridArea() const
 {
-    return getLocalBounds().withTrimmedTop(kHeaderHeight + kRulerHeight).withTrimmedLeft(kKeyboardWidth)
+    return getLocalBounds().withTrimmedTop(editorTop() + kHeaderHeight + kRulerHeight).withTrimmedLeft(kKeyboardWidth)
         .withTrimmedRight(ZoomScrollBar::kHeight).withTrimmedBottom(kExpressionHeight + ZoomScrollBar::kHeight);
 }
 
 juce::Rectangle<int> PianoRoll::expressionArea() const
 {
-    auto area = getLocalBounds().withTrimmedTop(kHeaderHeight).withTrimmedBottom(ZoomScrollBar::kHeight);
+    auto area = getLocalBounds().withTrimmedTop(editorTop() + kHeaderHeight).withTrimmedBottom(ZoomScrollBar::kHeight);
     return area.removeFromBottom(kExpressionHeight).withTrimmedLeft(kKeyboardWidth).withTrimmedRight(ZoomScrollBar::kHeight);
 }
 
@@ -389,8 +559,10 @@ void PianoRoll::sendKey(const Key& k, bool on)
 {
     // Injected at the start of the track, so it goes wherever the clip's notes do:
     // the arpeggiator, the instrument and any hardware MIDI output.
-    if (auto* t = engine.getAudioTrack(k.track))
-        t->injectLiveMidiMessage(on ? juce::MidiMessage::noteOn(k.channel, k.note, (juce::uint8) 100)
+    auto* target = engine.isExternalTrack(k.track) ? engine.getExternalPartTrack(k.track, k.channel)
+                                                   : engine.getAudioTrack(k.track);
+    if (target != nullptr)
+        target->injectLiveMidiMessage(on ? juce::MidiMessage::noteOn(k.channel, k.note, (juce::uint8) 100)
                                     : juce::MidiMessage::noteOff(k.channel, k.note), {});
 }
 
@@ -558,7 +730,7 @@ void PianoRoll::paint(juce::Graphics& g)
     const auto area = gridArea();
 
     // Header
-    const auto header = getLocalBounds().withHeight(kHeaderHeight);
+    const auto header = getLocalBounds().withTrimmedTop(editorTop()).withHeight(kHeaderHeight);
     g.setColour(Theme::panel);
     g.fillRect(header);
     g.setColour(Theme::text);
@@ -577,7 +749,14 @@ void PianoRoll::paint(juce::Graphics& g)
     }
 
     if (mc == nullptr)
+    {
+        if (externalTrack >= 0)
+        {
+            g.setColour(Theme::textDim);
+            g.drawText("Add a clip or record this MIDI part", area, juce::Justification::centred, true);
+        }
         return;
+    }
 
     paintRuler(g, *mc);
 
@@ -690,7 +869,7 @@ void PianoRoll::paint(juce::Graphics& g)
 void PianoRoll::paintRuler(juce::Graphics& g, te::MidiClip&)
 {
     const auto area = gridArea();
-    const juce::Rectangle<int> ruler(0, kHeaderHeight, getWidth(), kRulerHeight);
+    const juce::Rectangle<int> ruler(0, editorTop() + kHeaderHeight, getWidth(), kRulerHeight);
     g.setColour(Theme::panelLight);
     g.fillRect(ruler);
     g.setColour(Theme::outline);
@@ -811,7 +990,7 @@ void PianoRoll::paintDragLabel(juce::Graphics& g)
                    .withPosition(dragLabel->at.translated(14.0f, -34.0f));
     // Kept on screen: beside the mouse, flipped below or to the left near the edges.
     const auto bounds = getLocalBounds().toFloat().reduced(2.0f);
-    if (box.getY() < bounds.getY() + kHeaderHeight)
+    if (box.getY() < bounds.getY() + editorTop() + kHeaderHeight)
         box.setY(dragLabel->at.y + 16.0f);
     if (box.getRight() > bounds.getRight())
         box.setX(dragLabel->at.x - 14.0f - box.getWidth());
@@ -837,8 +1016,22 @@ void PianoRoll::paintDragLabel(juce::Graphics& g)
 
 void PianoRoll::resized()
 {
-    auto row = getLocalBounds().withHeight(kHeaderHeight);
-    closeButton.setBounds(row.removeFromRight(76).reduced(4, 3));
+    auto row = getLocalBounds().withTrimmedTop(editorTop()).withHeight(kHeaderHeight);
+    if (externalTrack >= 0)
+    {
+        auto toolbar = getLocalBounds().withHeight(kHeaderHeight);
+        closeButton.setBounds(toolbar.removeFromRight(76).reduced(4, 3));
+        partSelector.setBounds(toolbar.removeFromLeft(88).reduced(4, 3));
+        notesPage.setBounds(toolbar.removeFromLeft(88).reduced(3, 3));
+        patchesPage.setBounds(toolbar.removeFromLeft(78).reduced(3, 3));
+        mixerPage.setBounds(toolbar.removeFromLeft(86).reduced(3, 3));
+        addPartClip.setBounds(toolbar.removeFromLeft(80).reduced(3, 3));
+        clipSelector.setBounds(toolbar.removeFromLeft(196).reduced(3, 3));
+        if (externalPanel != nullptr)
+            externalPanel->setBounds(getLocalBounds().withTrimmedTop(editorTop()));
+    }
+    else
+        closeButton.setBounds(row.removeFromRight(76).reduced(4, 3));
     if (drums.isVisible())
         drums.setBounds(row.removeFromRight(100).reduced(4, 3));
     quantize.setBounds(row.removeFromRight(84).reduced(4, 3));

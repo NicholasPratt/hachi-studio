@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ExternalMidiPanel.h"
+
 #include "Widgets.h"
 #include "Shortcuts.h"
 #include "ZoomScrollBar.h"
@@ -32,6 +34,7 @@ public:
 
     /** Shows this clip (an Arrangement clip id). */
     void setClip(juce::int64 clipId);
+    void setExternalTrack(int track);
     juce::int64 getClipId() const { return clipId; }
 
     /** Call after the project changes: closes if the clip has gone. */
@@ -85,6 +88,11 @@ public:
                                     + 128 * kDefaultRowHeight;   // every note
 
 private:
+    void showClip(juce::int64);
+    void followExternalPart();
+    void refreshExternalControls();
+    void setExternalPage(int page);
+    int editorTop() const { return externalTrack >= 0 ? kHeaderHeight : 0; }
     te::MidiClip* clip() const { return project.getMidiClip(clipId); }
     juce::UndoManager& undo() { return project.getEdit().getUndoManager(); }
 
@@ -142,6 +150,13 @@ private:
     AudioEngine& engine;
     Project& project;
     juce::int64 clipId = 0;
+    int externalTrack = -1, externalChannel = 0, externalPage = 0;
+    juce::int64 externalAnchor = 0;
+    juce::ComboBox partSelector, clipSelector;
+    juce::TextButton notesPage { "Notes & CC" }, patchesPage { "Patches" },
+                     mixerPage { "MIDI Mixer" }, addPartClip { "Add Clip" };
+    std::vector<juce::int64> partClips;
+    std::unique_ptr<ExternalMidiPanel> externalPanel;
 
     // Vertical layout: the notes shown, top to bottom (all 128, or with Fold only those in the
     // scale and any the clip uses), the first one visible, and how tall each row is.

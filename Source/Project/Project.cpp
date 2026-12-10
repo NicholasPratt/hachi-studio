@@ -183,7 +183,7 @@ void Project::rebuild()
 
     for (int t = 0; t < kNumTracks; ++t)
     {
-        auto* track = engine.getAudioTrack(t);
+        auto* track = engine.getSequenceTrack(t);
         if (track == nullptr)
             continue;
 
@@ -246,7 +246,7 @@ void Project::writeToEdit(const Arrangement& target)
     // Clips currently in the Edit, by id, with the track they are on.
     std::map<juce::int64, std::pair<te::Clip*, int>> existing;
     for (int t = 0; t < kNumTracks; ++t)
-        if (auto* track = engine.getAudioTrack(t))
+        if (auto* track = engine.getSequenceTrack(t))
             for (auto* c : track->getClips())
                 if (dynamic_cast<te::AudioClipBase*>(c) != nullptr || dynamic_cast<te::MidiClip*>(c) != nullptr)
                     existing[(juce::int64) c->itemID.getRawID()] = { c, t };
@@ -254,7 +254,7 @@ void Project::writeToEdit(const Arrangement& target)
     std::set<juce::int64> kept;
     for (int t = 0; t < kNumTracks; ++t)
     {
-        auto* track = engine.getAudioTrack(t);
+        auto* track = engine.getSequenceTrack(t);
         for (auto& c : target.tracks[(size_t) t])
         {
             const te::ClipPosition position { { engine.toTime(c.start), engine.toTime(c.end()) },
@@ -290,6 +290,13 @@ void Project::writeToEdit(const Arrangement& target)
                 engine.storeTakes(*made, c.takes);
                 clip = made.get();
             }
+
+            if (engine.isExternalTrack(t))
+                if (auto* midi = dynamic_cast<te::MidiClip*>(clip))
+                {
+                    midi->setMidiChannel(te::MidiChannel::fromChannelOrZero(engine.getExternalChannel(t)));
+                    midi->setMPEMode(false);
+                }
 
             if (auto* audio = dynamic_cast<te::AudioClipBase*>(clip))
             {
@@ -329,7 +336,7 @@ bool Project::undo()
 {
     if (!canUndo() || !edit->getUndoManager().undo())
         return false;
-    engine.syncNow();
+    engine.refreshExternalRouting();
     dirty = true;
     rebuild();
     if (onChanged)
@@ -341,7 +348,7 @@ bool Project::redo()
 {
     if (!canRedo() || !edit->getUndoManager().redo())
         return false;
-    engine.syncNow();
+    engine.refreshExternalRouting();
     dirty = true;
     rebuild();
     if (onChanged)
@@ -544,7 +551,10 @@ te::MidiClip* Project::placeDrumPattern(int track, int slot, te::BeatPosition st
     const auto name = drumPatternName(slot);
     auto& undo = edit->getUndoManager();
     undo.beginNewTransaction("Place " + name);
-    auto clip = engine.getAudioTrack(track)->insertMIDIClip(name, *range, nullptr);
+    auto clip = engine.getSequenceTrack(track)->insertMIDIClip(name, *range, nullptr);
+    if (clip != nullptr && engine.isExternalTrack(track))
+        clip->setMidiChannel(te::MidiChannel::fromChannelOrZero(engine.getExternalChannel(track)));
+
     if (clip != nullptr)
     {
         DrumClip::setStepsPerBar(*clip, pattern.stepsPerBar, &undo);   // the grid it opens on
@@ -1192,9 +1202,13 @@ void Project::chooseTake(juce::int64 id, int index)
 
 bool Project::canRecall(int track) const
 {
-    if (engine.getState() == AudioEngine::State::Recording || !engine.getTrack(track).armed.load())
+    if (engine.getState() == AudioEngine::State::Recording)
         return false;
-    auto id = engine.getAudioTrack(track)->itemID;
+    const bool armed = engine.isExternalTrack(track)
+        ? engine.getExternalPart(track, engine.getExternalChannel(track)).armed : engine.getTrack(track).armed.load();
+    if (!armed)
+        return false;
+    const auto id = engine.getSequenceTrack(track)->itemID;
     for (auto* input : edit->getAllInputDevices())
         if (input->isRecordingActive(id) && input->hasRetrospectiveData())
             return true;
@@ -1212,7 +1226,7 @@ bool Project::recall(int track, juce::String& error)
         return false;
     auto& um = edit->getUndoManager();
     um.beginNewTransaction("Keep what I just played");
-    const auto id = engine.getAudioTrack(track)->itemID;
+    const auto id = engine.getSequenceTrack(track)->itemID;
     juce::Array<te::InputDeviceInstance*> inputs;
     for (auto* input : edit->getAllInputDevices())
         if (input->isRecordingActive(id))
@@ -1475,7 +1489,7 @@ bool Project::canPlaceMidiRegion(int track, te::TimeRange range, bool allowEmpty
         || range.getStart() < te::TimePosition() || engine.getState() == AudioEngine::State::Recording)
         return false;
 
-    auto* lane = engine.getAudioTrack(track);
+    auto* lane = engine.getSequenceTrack(track);
     if (!engine.getTrack(track).midi.load())
         return allowEmptyAudioTrack && lane->getClips().isEmpty();
 
@@ -1498,7 +1512,10 @@ te::MidiClip* Project::placeChord(int track, te::TimeRange range, const juce::St
 
     auto& undo = edit->getUndoManager();
     undo.beginNewTransaction("Place " + symbol + " chord");
-    auto clip = engine.getAudioTrack(track)->insertMIDIClip(symbol, range, nullptr);
+    auto clip = engine.getSequenceTrack(track)->insertMIDIClip(symbol, range, nullptr);
+    if (clip != nullptr && engine.isExternalTrack(track))
+        clip->setMidiChannel(te::MidiChannel::fromChannelOrZero(engine.getExternalChannel(track)));
+
     if (clip == nullptr)
         return nullptr;
 
@@ -1556,15 +1573,22 @@ void Project::duplicateSection(te::ArrangerClip& section)
         song.appendChild(copy, &um);
 
     te::insertSpaceIntoEdit(*edit, destination);
-    for (int t = 0; t < kNumTracks; ++t)
+    const auto duplicateClips = [&](te::AudioTrack& track)
     {
-        auto* track = engine.getAudioTrack(t);
-        track->splitAt(range.getStart());
-        const auto clips = track->getClips();
+        track.splitAt(range.getStart());
+        const auto clips = track.getClips();
         for (auto* clip : clips)
             if (range.contains(clip->getPosition().time))
                 if (auto copy = te::duplicateClip(*clip))
                     copy->setStart(clip->getPosition().getStart() + length, false, true);
+    };
+    for (int t = 0; t < kNumTracks; ++t)
+    {
+        duplicateClips(*engine.getAudioTrack(t));
+        if (engine.isExternalTrack(t))
+            for (int ch = 1; ch <= AudioEngine::kExternalParts; ++ch)
+                if (auto* part = engine.getExternalPartTrack(t, ch))
+                    duplicateClips(*part);
     }
     for (auto& [param, source] : automation)
         te::mergeCurve(param->getCurve(), destination, source, range.getStart(), param->getCurrentBaseValue(),
@@ -2138,11 +2162,15 @@ juce::String Project::whyCannotBounce(const BounceSettings& settings) const
         return "Stop recording before bouncing.";
     if (!juce::isPositiveAndBelow(settings.destination, kNumTracks))
         return "Choose a track to bounce to.";
+    if (engine.isExternalTrack(settings.destination))
+        return "Choose an audio or MIDI destination for the bounce.";
     bool anyClips = false;
     for (const int t : settings.sources)
     {
         if (!juce::isPositiveAndBelow(t, kNumTracks))
             return "Choose the tracks to bounce.";
+        if (engine.isExternalTrack(t))
+            return engine.getTrack(t).name + " plays through MIDI hardware. Record it onto an audio track to bounce it.";
         if (arrangement.tracks[(size_t) t].empty())
             continue;
         anyClips = true;

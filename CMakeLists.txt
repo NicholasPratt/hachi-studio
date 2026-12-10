@@ -164,6 +164,8 @@ target_sources(HachiStudioTests PRIVATE
     Source/Audio/ReverbEffect.cpp
     Source/Audio/SpringReverb.cpp
     Source/Audio/Arpeggiator.cpp
+    Source/Audio/MidiControl.cpp
+    Source/Audio/PluginModulation.cpp
     Source/Audio/AnalogSynth.cpp
     Source/Audio/Samples.cpp
     Source/Audio/DrumSampler.cpp
@@ -187,6 +189,7 @@ target_sources(HachiStudioTests PRIVATE
     Source/UI/EffectEditor.cpp
     Source/UI/AutomationMenus.cpp
     Source/UI/EqEditor.cpp
+    Source/UI/ExternalMidiPanel.cpp
     Source/UI/PianoRoll.cpp
     Source/UI/Ruler.cpp
     Source/UI/SamplerEditors.cpp

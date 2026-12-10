@@ -130,6 +130,12 @@ MainComponent::MainComponent()
     arrange->getLanes().onCopy = [this] { perform(cmdCopy, Context::Arrangement); };
     arrange->getLanes().onDuplicate = [this] { askToDuplicate(); };
     arrange->getLanes().onDuplicateOnce = [this] { perform(cmdDuplicate, Context::Arrangement); };
+    arrange->onOpenExternal = [this](int track)
+    {
+        showNoteEditor(true, false);
+        pianoRoll->setExternalTrack(track);
+        pianoRoll->grabKeyboardFocus();
+    };
     arrange->onShowMidiSettings = [this] { perform(cmdMidiSettings); };
     arrange->getLanes().onPaste = [this](int track, juce::int64 position) { pasteClips(clipboard, track, position, false); };
     arrange->getLanes().canPaste = [this] { return !clipboard.empty(); };

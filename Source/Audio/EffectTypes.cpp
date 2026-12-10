@@ -9,6 +9,7 @@
 #include "ReverbEffect.h"
 #include "SpringReverb.h"
 #include "Arpeggiator.h"
+#include "MidiControl.h"
 #include "AnalogSynth.h"
 #include "DrumSampler.h"
 #include "KeySampler.h"
@@ -50,6 +51,7 @@ std::vector<EffectPlugin::Type> EffectPlugin::getTypes()
         type<AnalogSynth>("Juno-style poly and SH-101-style mono synth", Kind::Instrument),
         type<DrumSampler>("Sixteen pads of samples, Sitala-style", Kind::Instrument),
         type<KeySampler>("Plays one sound up the keyboard: load it or record it", Kind::Instrument),
+        type<MidiControlEffect>("Transpose notes, snap to a scale, and send MIDI bank, program, and controller messages", Kind::MidiEffect),
         type<ArpeggiatorEffect>("Plays held notes one at a time, in time with the song", Kind::MidiEffect),
     };
 }
@@ -76,6 +78,7 @@ void EffectPlugin::registerTypes(te::PluginManager& pm)
     pm.createBuiltInType<PitchEffect>();
     pm.createBuiltInType<PitchCorrectEffect>();
     pm.createBuiltInType<ArpeggiatorEffect>();
+    pm.createBuiltInType<MidiControlEffect>();
     pm.createBuiltInType<AnalogSynth>();
     pm.createBuiltInType<DrumSampler>();
     pm.createBuiltInType<KeySampler>();

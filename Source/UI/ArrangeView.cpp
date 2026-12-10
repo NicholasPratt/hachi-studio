@@ -29,6 +29,7 @@ ArrangeView::ArrangeView(AudioEngine& e, Project& p)
         headers[(size_t) t] = std::make_unique<TrackHeader>(e, p, t);
         headers[(size_t) t]->onChanged = [this] { lanes.repaint(); };
         headers[(size_t) t]->onClicked = [this, t] { selectTrack(t); };
+        headers[(size_t) t]->onOpenExternal = [this, t] { if (onOpenExternal) onOpenExternal(t); };
         headers[(size_t) t]->onShowMidiSettings = [this] { if (onShowMidiSettings) onShowMidiSettings(); };
         headerColumn.addAndMakeVisible(*headers[(size_t) t]);
     }
@@ -218,7 +219,7 @@ void ArrangeView::zoom(double factor)
 
 juce::int64 ArrangeView::contentEndSample() const
 {
-    auto end = juce::jmax(project.getArrangement().getEnd(), project.songNotesEnd());
+    auto end = juce::jmax(engine.toSamples(project.getEdit().getLength()), project.songNotesEnd());
     if (auto* sections = project.getEdit().getArrangerTrack())
         for (auto* clip : sections->getClips())
             end = juce::jmax(end, engine.toSamples(clip->getPosition().getEnd()));
