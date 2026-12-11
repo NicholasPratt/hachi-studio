@@ -99,6 +99,7 @@ MainComponent::MainComponent()
     pianoRoll = std::make_unique<PianoRoll>(engine, project);
     pianoRoll->addMouseListener(this, true);
     pianoRoll->onClose = [this] { closeNoteEditor(); };
+    pianoRoll->onExternalPageChanged = [this] { resized(); };
     pianoRoll->canShowDrums = [this](juce::int64 id) { return DrumClipEditor::samplerFor(engine, project, id) != nullptr; };
     pianoRoll->onShowDrums = [this](juce::int64 id) { openDrumEditor(id); };
     addChildComponent(*pianoRoll);
@@ -257,11 +258,13 @@ void MainComponent::resized()
 int MainComponent::limitPanelHeight(int height) const
 {
     constexpr int kMinArrange = 180;
-    const int least = pianoRollVisible ? PianoRoll::kMinHeight
+    const int minimum = pianoRollVisible ? PianoRoll::kMinHeight
                     : drumEditorVisible ? DrumClipEditor::kMinHeight : MixerPanel::kMinHeight;
     int most = getHeight() - transport->getBottom() - kMinArrange;
     if (pianoRollVisible)
         most = juce::jmin(most, PianoRoll::kMaxHeight);
+    const int least = pianoRollVisible && pianoRoll->isExternalArrangerVisible()
+        ? juce::jlimit(minimum, juce::jmax(minimum, most), 285) : minimum;
     return juce::jlimit(least, juce::jmax(least, most), height);
 }
 
@@ -807,10 +810,12 @@ juce::PopupMenu MainComponent::getMenuForIndex(int index, const juce::String&)
     const auto* editor = focusedTextEditor();
     const bool editingText = editor != nullptr;
     const bool editingNotes = context == Context::PianoRoll;
+    const bool editingBlocks = editingNotes && pianoRoll->isExternalArrangerVisible();
     const bool editingSong = context == Context::Songwriting;
     const bool editingClips = context == Context::Arrangement;
     auto& ruler = arrange->getRuler();
     const bool hasSelection = editingText ? !editor->getHighlightedRegion().isEmpty()
+        : editingBlocks ? pianoRoll->hasSelectedBlock()
         : editingNotes ? pianoRoll->hasSelectedNotes()
         : editingSong ? ruler.hasSelectedSongNote()
         : editingClips && !arrange->getLanes().getSelection().empty();
@@ -849,17 +854,18 @@ juce::PopupMenu MainComponent::getMenuForIndex(int index, const juce::String&)
             m.addItem(item(cmdUndo, "Undo", canWriteText || (stopped && !editingText && project.canUndo())));
             m.addItem(item(cmdRedo, "Redo", canWriteText || (stopped && !editingText && project.canRedo())));
             m.addSeparator();
-            m.addItem(item(cmdCut, editingNotes ? "Cut Notes" : editingSong ? "Cut Chord or Lyric" : "Cut",
+            m.addItem(item(cmdCut, editingBlocks ? "Cut Block" : editingNotes ? "Cut Notes" : editingSong ? "Cut Chord or Lyric" : "Cut",
                            hasSelection && (canWriteText || canWriteProject)));
             const bool canCopyRange = editingClips && !editingText && arrange->getLanes().canCopyAutomationRange();
             const bool canPasteRange = editingClips && !editingText && arrange->getLanes().canPasteAutomationRange();
-            m.addItem(item(cmdCopy, canCopyRange ? "Copy Automation Range" : editingNotes ? "Copy Notes"
+            m.addItem(item(cmdCopy, canCopyRange ? "Copy Automation Range" : editingBlocks ? "Copy Block" : editingNotes ? "Copy Notes"
                                       : editingSong ? "Copy Chord or Lyric" : "Copy", canCopyRange || hasSelection));
             const bool canPaste = editingText ? canWriteText
+                : editingBlocks ? pianoRoll->canPasteBlock()
                 : editingNotes ? pianoRoll->canPasteNotesAtCursor()
                 : editingSong ? ruler.canPasteSongText()
                 : editingClips && (canPasteRange || !clipboard.empty());
-            m.addItem(item(cmdPaste, canPasteRange ? "Paste Automation at Playhead" : editingNotes ? "Paste Notes" : editingSong ? "Paste at Lane Cursor"
+            m.addItem(item(cmdPaste, canPasteRange ? "Paste Automation at Playhead" : editingBlocks ? "Paste Block" : editingNotes ? "Paste Notes" : editingSong ? "Paste at Lane Cursor"
                                       : editingClips ? "Paste at Playhead" : "Paste",
                            canPaste && (canWriteText || canWriteProject)));
             if (editingClips)
@@ -869,6 +875,8 @@ juce::PopupMenu MainComponent::getMenuForIndex(int index, const juce::String&)
                 m.addItem(item(cmdJoin, arrange->getLanes().getSelection().size() == 1 ? "Join with Next Clip" : "Join Clips",
                                canWriteProject && !arrange->getLanes().joinTargets().empty()));
             }
+            else if (editingBlocks)
+                m.addItem(item(cmdDuplicate, "Duplicate Block", hasSelection && canWriteProject));
             else if (editingNotes)
             {
                 m.addItem(item(cmdDuplicate, "Duplicate Notes", canWriteProject && pianoRoll->canDuplicateNotes()));
@@ -879,7 +887,7 @@ juce::PopupMenu MainComponent::getMenuForIndex(int index, const juce::String&)
                 m.addItem(item(cmdEditSongNote, "Add or Edit Chord or Lyric…", canWriteProject));
             }
             m.addSeparator();
-            m.addItem(item(cmdDelete, editingNotes ? "Delete Notes" : editingSong ? "Delete Chord or Lyric" : "Delete",
+            m.addItem(item(cmdDelete, editingBlocks ? "Remove Block" : editingNotes ? "Delete Notes" : editingSong ? "Delete Chord or Lyric" : "Delete",
                            (canWriteProject && hasSelection) || canWriteText));
             m.addItem(item(cmdSelectAll, editingNotes ? "Select All Notes" : "Select All", editingNotes || editingClips || editingText));
             break;

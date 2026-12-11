@@ -17,7 +17,7 @@ ArrangeView::ArrangeView(AudioEngine& e, Project& p)
         engine.setChordPreviewEnabled(enabled);
         chordPreview.setButtonText(enabled ? "Preview on" : "Preview off");
     };
-    lyricEditor.setTooltip("Write lyrics and drag them onto the timeline");
+    lyricEditor.setTooltip("Edit song details, chords and lyrics on a bar grid");
     lyricEditor.onClick = [this] { showLyricEditor(); };
     addChildComponent(lyricEditor);
     addAndMakeVisible(lanes);

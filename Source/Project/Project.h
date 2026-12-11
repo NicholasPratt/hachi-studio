@@ -71,7 +71,22 @@ public:
     void setDrumPatterns(const std::vector<std::pair<int, DrumPattern>>&, const juce::String& undoName);
     std::optional<te::TimeRange> drumPatternDropRange(int track, int slot, te::BeatPosition start) const;
     te::MidiClip* placeDrumPattern(int track, int slot, te::BeatPosition start);
+    std::vector<int> getDrumArrangement() const;
+    void setDrumArrangement(const std::vector<int>& slots);
+    /** Exports the current block sequence as one undoable edit. Returns an error on failure. */
+    juce::String exportDrumArrangement(int track, te::BeatPosition start);
     static juce::String drumPatternName(int slot) { return "Drum Pattern " + juce::String(slot + 1); }
+    static constexpr int kExternalPatternSlots = 8;
+    static constexpr int kExternalRest = -1;
+    struct ExternalPattern { juce::String name; double beats = 0.0; };
+    ExternalPattern getExternalPattern(int track, int slot, int channel = 0) const;
+    bool captureExternalPattern(int track, int slot, juce::int64 clipId);
+    std::vector<int> getExternalArrangement(int track, int channel = 0) const;
+    void setExternalArrangement(int track, const std::vector<int>&, int channel = 0);
+    juce::ValueTree copyExternalBlock(int track, int channel, int block) const;
+    juce::String pasteExternalBlock(int track, int channel, int index, const juce::ValueTree&);
+    juce::String exportExternalArrangement(int track, te::BeatPosition start);
+    juce::String exportAllExternalArrangements(int track, te::BeatPosition start);
 
     // Clip operations on a selection, each one undo step.
     /** True if some track has two or more of these clips, so joinClips would do something. */
@@ -115,6 +130,15 @@ public:
     juce::String getLyricDraft() const;
     void setLyricDraft(const juce::String&);
     juce::String timelineLyricText() const;
+    struct LyricSheetRow
+    {
+        te::BeatPosition beat;
+        juce::String chord;
+        juce::StringArray lyrics;
+    };
+    std::vector<LyricSheetRow> lyricSheetRows() const;
+    te::tempo::BarsAndBeats lyricPosition(te::BeatPosition) const;
+    void setLyricsAtBeat(te::BeatPosition, const juce::String&);
     juce::String lyricSheetText() const;
     juce::int64 songNotesEnd() const;
     te::BeatDuration chordDuration(te::BeatPosition source) const;
@@ -126,6 +150,8 @@ public:
     bool isDirty() const { return dirty; }
     juce::File getFolder() const { return folder; }
     juce::String getName() const { return untitled ? juce::String("Untitled") : folder.getFileName(); }
+    juce::String getSongTitle() const;
+    void setSongTitle(const juce::String&);
     /** Who the song is by, saved with it. Like the lyric draft, changing it isn't an undo step. */
     juce::String getArtist() const { return edit->state[artistID].toString(); }
     void setArtist(const juce::String&);
@@ -223,6 +249,9 @@ public:
     static inline const juce::Identifier keyRootID { "hachiKeyRoot" }, keyScaleID { "hachiKeyScale" };   // likewise
 
 private:
+    te::AudioTrack* externalArrangementLane(int track, int channel) const;
+    juce::String exportExternalArrangements(int track, te::BeatPosition, int channel);
+    te::MidiClip* insertDrumPattern(int track, int slot, const DrumPattern&, te::TimeRange);
     void writeDrumPattern(int slot, DrumPattern);   // inside an undo transaction
     /** Why this export can't go ahead, or an empty string. */
     juce::String whyCannotExport(const ExportSettings&) const;

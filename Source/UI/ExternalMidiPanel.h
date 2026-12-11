@@ -3,7 +3,7 @@
 #include "../Audio/AudioEngine.h"
 #include "../Audio/MidiControl.h"
 
-class ExternalMidiPanel final : public juce::Component
+class ExternalMidiPanel final : public juce::Component, private juce::Timer
 {
 public:
     enum class Page { Mixer, Patches };
@@ -17,9 +17,13 @@ public:
 
 private:
     struct PartRow;
+    void timerCallback() override;
     void choosePatchFile();
-    void choosePatch();
+    void choosePatch(int channel, juce::Component& target);
+    void loadPatchList();
+    juce::String patchName(const MidiOutPlugin::Part&) const;
     void refreshPatch();
+    void editPart(int channel, const std::function<void(AudioEngine::ExternalPart&)>&);
     void editSelectedPart(const std::function<void(AudioEngine::ExternalPart&)>&);
     void setPatchList(const juce::String&);
 
@@ -30,7 +34,7 @@ private:
     juce::Viewport scroll;
     std::array<std::unique_ptr<PartRow>, AudioEngine::kExternalParts> rows;
     juce::ToggleButton incoming { "Route by incoming MIDI channel" }, sendPatch { "Send Bank and Program" };
-    juce::Label mixerLabels[9], instrument, patchLabels[3];
+    juce::Label instrument, patchLabels[3];
     juce::TextButton load { "Load Patch List..." }, clear { "Clear" }, patch;
     juce::Slider numbers[3];
     std::unique_ptr<juce::FileChooser> chooser;

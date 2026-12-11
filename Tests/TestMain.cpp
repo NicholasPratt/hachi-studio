@@ -2055,7 +2055,7 @@ public:
         expectEquals(first->getSequence().getNumNotes(), 1);
         expectEquals(second->getSequence().getNumNotes(), 1);
 
-        beginTest("The external piano roll switches clips and opens both part pages");
+        beginTest("The external piano roll switches clips and opens its part pages");
         {
             PianoRoll roll(engine, project);
             roll.setSize(940, 312);
@@ -2065,6 +2065,8 @@ public:
             juce::ComboBox* selector = nullptr;
             juce::TextButton* mixer = nullptr;
             juce::TextButton* patches = nullptr;
+            juce::TextButton* arranger = nullptr;
+            juce::TextButton* capture = nullptr;
             for (auto* child : roll.getChildren())
             {
                 if (auto* box = dynamic_cast<juce::ComboBox*>(child); box != nullptr && box->getText() == "MIDI 1")
@@ -2073,6 +2075,8 @@ public:
                 {
                     if (button->getButtonText() == "MIDI Mixer") mixer = button;
                     if (button->getButtonText() == "Patches") patches = button;
+                    if (button->getButtonText() == "Arranger") arranger = button;
+                    if (button->getButtonText() == "Capture Clip...") capture = button;
                 }
             }
             expect(selector != nullptr && mixer != nullptr && patches != nullptr);
@@ -2090,7 +2094,128 @@ public:
                 patches->onClick();
                 expect(roll.createComponentSnapshot(roll.getLocalBounds()).isValid());
             }
+            expect(arranger != nullptr && capture != nullptr);
+            if (arranger != nullptr && capture != nullptr)
+            {
+                arranger->onClick();
+                expect(capture->isVisible() && capture->isEnabled());
+                expect(roll.createComponentSnapshot(roll.getLocalBounds()).isValid());
+                ExternalArranger* overview = nullptr;
+                for (auto* child : roll.getChildren())
+                    if (auto* panel = dynamic_cast<ExternalArranger*>(child))
+                        overview = panel;
+                expect(overview != nullptr);
+                if (overview != nullptr)
+                {
+                    juce::Viewport* grid = nullptr;
+                    for (auto* child : overview->getChildren())
+                        if (auto* viewport = dynamic_cast<juce::Viewport*>(child))
+                            grid = viewport;
+                    expect(grid != nullptr);
+                    if (grid != nullptr)
+                    {
+                        const int gridHeight = grid->getViewedComponent()->getHeight();
+                        const int rowHeight = gridHeight / 17;
+                        expect(gridHeight <= grid->getHeight(), "all channel rows fit vertically");
+                        const auto selectRow = [&](int localY)
+                        {
+                            const juce::Point<float> point(10.0f, static_cast<float>(grid->getY() + localY));
+                            const auto now = juce::Time::getCurrentTime();
+                            overview->mouseDown(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), point,
+                                juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier), 0, 0, 0, 0, 0,
+                                overview, overview, now, point, now, 1, false));
+                        };
+                        selectRow(gridHeight - 1);
+                        expectEquals(engine.getExternalChannel(track), 16);
+                        selectRow(gridHeight - 16 * rowHeight);
+                        expectEquals(engine.getExternalChannel(track), 1);
+                    }
+                }
+            }
         }
+
+        beginTest("External block banks are independent and export MIDI copies in one undo step");
+        const auto beat = [](double value) { return te::BeatPosition::fromBeats(value); };
+        const std::vector<int> blocks { 7, 7 };
+        first->getSequence().addControllerEvent(beat(0.5), 64, 127 << 7, nullptr);
+        expect(project.captureExternalPattern(track, 7, firstId));
+        expect(!project.captureExternalPattern(track, 0, secondId));
+        project.setExternalArrangement(track, blocks);
+        engine.setExternalChannel(track, 6);
+        expect(project.getExternalArrangement(track).empty());
+        expectEquals(project.getExternalPattern(track, 7).beats, 0.0);
+        expect(project.captureExternalPattern(track, 7, secondId));
+        project.setExternalArrangement(track, { 7 });
+        engine.setExternalChannel(track, 1);
+        expect(project.getExternalArrangement(track) == blocks);
+        const auto length = project.getExternalPattern(track, 7).beats;
+        expect(length > 0);
+        expect(project.exportExternalArrangement(track, beat(0)).isNotEmpty());
+        expectEquals(partOne->getClips().size(), 1);
+        const auto exportError = project.exportExternalArrangement(track, beat(12));
+        expect(exportError.isEmpty(), exportError);
+        const auto exported = partOne->getClips();
+        expectEquals(exported.size(), 3);
+        if (exported.size() == 3)
+        {
+            for (int i = 1; i < exported.size(); ++i)
+            {
+                auto* midi = dynamic_cast<te::MidiClip*>(exported[i]);
+                expect(midi != nullptr);
+                if (midi != nullptr)
+                {
+                    expectEquals(midi->getMidiChannel().getChannelNumber(), 1);
+                    expectEquals(midi->getSequence().getNumNotes(), 1);
+                    expect(midi->getSequence().getControllerEventAt(beat(0.5), 64) != nullptr);
+                    expect(midi->itemID != first->itemID);
+                }
+                const auto& tempo = project.getEdit().tempoSequence;
+                expectWithinAbsoluteError(tempo.toBeats(exported[i]->getPosition().getStart()).inBeats(),
+                                          12.0 + (i - 1) * length, 1.0e-6);
+            }
+            expect(exported[1]->itemID != exported[2]->itemID);
+        }
+        expect(project.undo());
+        expectEquals(partOne->getClips().size(), 1);
+        expect(project.getExternalArrangement(track) == blocks);
+
+        beginTest("Blocks paste across channels and export all rows with rests and destination channels");
+        const auto copied = project.copyExternalBlock(track, 1, 0);
+        expect(copied.isValid());
+        expect(project.pasteExternalBlock(track, 16, 0, copied).isEmpty());
+        expect(project.undo());
+        expect(project.getExternalArrangement(track, 16).empty());
+        expectEquals(project.getExternalPattern(track, 0, 16).beats, 0.0);
+        expect(project.redo());
+        expect(project.pasteExternalBlock(track, 16, 1, copied).isEmpty());
+        expect(project.getExternalArrangement(track, 16) == std::vector<int>({ 0, 0 }));
+        expectEquals(project.getExternalPattern(track, 1, 16).beats, 0.0);
+        expectEquals(engine.getExternalChannel(track), 1);
+        project.setExternalArrangement(track, { Project::kExternalRest, 0, 0 }, 16);
+        auto* partSixteen = engine.getExternalPartTrack(track, 16);
+        expect(project.exportAllExternalArrangements(track, beat(0)).isNotEmpty());
+        expect(partSixteen->getClips().isEmpty(), "a collision on another channel prevents any export");
+        const auto allError = project.exportAllExternalArrangements(track, beat(12));
+        expect(allError.isEmpty(), allError);
+        expectEquals(partOne->getClips().size(), 3);
+        expectEquals(partSix->getClips().size(), 2);
+        expectEquals(partSixteen->getClips().size(), 2);
+        if (!partSixteen->getClips().isEmpty())
+        {
+            const auto* midi = dynamic_cast<te::MidiClip*>(partSixteen->getClips().getFirst());
+            expect(midi != nullptr);
+            if (midi != nullptr)
+            {
+                expectEquals(midi->getMidiChannel().getChannelNumber(), 16);
+                expect(midi->getSequence().getControllerEventAt(beat(0.5), 64) != nullptr);
+                expectWithinAbsoluteError(project.getEdit().tempoSequence.toBeats(midi->getPosition().getStart()).inBeats(),
+                                          13.0, 1.0e-6);
+            }
+        }
+        expect(project.undo());
+        expect(partSixteen->getClips().isEmpty());
+        expectEquals(partOne->getClips().size(), 1);
+        expectEquals(partSix->getClips().size(), 1);
 
         beginTest("Selected-channel recording remaps, incoming-channel mode arms separate input targets");
         auto settings = engine.getExternalPart(track, 6);
@@ -2211,6 +2336,12 @@ public:
         expectEquals(engine.getExternalPart(track, 6).controls.program, 42);
         expectEquals(engine.getExternalPart(track, 6).controls.volume, 82);
         expect(project.getMidiClip(firstId) != nullptr && project.getMidiClip(secondId) != nullptr);
+        engine.setExternalChannel(track, 1);
+        expect(project.getExternalArrangement(track) == blocks);
+        expectWithinAbsoluteError(project.getExternalPattern(track, 7).beats, length, 1.0e-6);
+        engine.setExternalChannel(track, 6);
+        expect(project.getExternalArrangement(track) == std::vector<int> { 7 });
+        expect(project.getExternalArrangement(track, 16) == std::vector<int>({ Project::kExternalRest, 0, 0 }));
         beginTest("Populated external tracks convert to MIDI or audio with undoable clip removal");
         engine.setExternalChannel(track, 1);
         const auto midiPlan = engine.planExternalConversion(track, true);
@@ -2716,19 +2847,57 @@ public:
             project.setSongNote(Entry::Chord, beat(2), "Am");
             project.setSongNote(Entry::Lyric, beat(4), "Second at four");
             expectEquals(project.timelineLyricText(), juce::String("First on the timeline\nA draft line\nSecond at four"));
+            project.setSongTitle("Midnight Signals");
+            project.setArtist("The Night Shift");
             const auto parent = juce::File::createTempFile("hachi-lyric-draft");
             const auto folder = parent.getChildFile("Song title");
             juce::String error;
             expect(project.saveAs(folder, error), error);
             const auto sheet = parent.getChildFile("Lyrics.txt");
             expect(sheet.replaceWithText(project.lyricSheetText(), false, false, "\n"));
-            expectEquals(sheet.loadFileAsString(), juce::String("Song title\n==========\n\n") + draft);
+            expectEquals(sheet.loadFileAsString(), juce::String(
+                "Midnight Signals\n================\nThe Night Shift\n"
+                "\nBar 1\n  2  First on the timeline\n  3  [Am]\n"
+                "\nBar 2\n  1  A draft line\n     Second at four\n"
+                "\nLyric draft\n-----------\n") + draft);
             project.newProject();
             expect(project.getLyricDraft().isEmpty());
+            expect(project.getSongTitle().isEmpty());
             expect(project.load(folder, error), error);
             expectEquals(project.getLyricDraft(), draft);
+            expectEquals(project.getSongTitle(), juce::String("Midnight Signals"));
+            expectEquals(project.getArtist(), juce::String("The Night Shift"));
             expectEquals(project.timelineLyricText(), juce::String("First on the timeline\nA draft line\nSecond at four"));
             parent.deleteRecursively();
+        }
+
+        beginTest("Bar grid lyrics share timeline positions and undo together across a meter change");
+        {
+            AudioEngine engine;
+            Project project(engine);
+            using Entry = Project::SongEntry;
+            auto& tempo = project.getEdit().tempoSequence;
+            tempo.insertTimeSig(te::BeatPosition::fromBeats(4))->setStringTimeSig("3/4");
+            const auto thirdBar = tempo.toBeats(te::tempo::BarsAndBeats { 2, {} });
+            expectWithinAbsoluteError(thirdBar.inBeats(), 7.0, 0.00001);
+            expectEquals(project.lyricPosition(thirdBar).bars, 2);
+            expectEquals(project.lyricPosition(thirdBar).numerator, 3);
+            project.setSongNote(Entry::Chord, thirdBar, "D/F#");
+            project.setLyricsAtBeat(thirdBar, "Light in the window\nWhen we get home");
+            expectEquals(project.timelineLyricText(), juce::String("Light in the window\nWhen we get home"));
+            expect(project.lyricSheetText().contains("\nBar 3\n  1  [D/F#]\n     Light in the window\n"));
+            expect(project.undo());
+            expect(project.timelineLyricText().isEmpty());
+            expectEquals(static_cast<int>(project.songNotes(Entry::Chord).size()), 1);
+            expect(project.redo());
+            const auto original = project.songNotes(Entry::Lyric);
+            project.setLyricsAtBeat(thirdBar, "Light through the window");
+            const auto revised = project.songNotes(Entry::Lyric);
+            expectEquals(static_cast<int>(revised.size()), 1);
+            if (!original.empty() && !revised.empty())
+                expect(original.front().entry == revised.front().entry);
+            expect(project.undo());
+            expectEquals(project.timelineLyricText(), juce::String("Light in the window\nWhen we get home"));
         }
 
         beginTest("Lyrics keep beat precedence and preserve the order of lines sharing a beat");
@@ -2894,6 +3063,67 @@ public:
             expect(project.isDirty());
             project.setBeatsPerBar(12);
             expectEquals(engine.beatsPerBar.load(), 7, "time signatures stop at 7/4");
+        }
+
+        beginTest("Drum arranger blocks persist and export together at their pattern lengths");
+        {
+            AudioEngine engine;
+            Project project(engine);
+            engine.setTrackMidi(0, true);
+            const auto beat = [](double value) { return te::BeatPosition::fromBeats(value); };
+            DrumPattern a, b;
+            a.setStep(0, 0, { true });
+            b.steps = 24;
+            b.stepsPerBar = 32;
+            b.setStep(1, 0, { true, DrumPattern::Hit::Accent });
+            project.setDrumPattern(0, a);
+            project.setDrumPattern(7, b);
+
+            const std::vector<int> sequence { 7, 0, 7 };
+            project.setDrumArrangement(sequence);
+            expect(project.undo());
+            expect(project.getDrumArrangement().empty());
+            expect(project.redo());
+            expect(project.getDrumArrangement() == sequence);
+
+            auto* lane = engine.getSequenceTrack(0);
+            expect(project.placeDrumPattern(0, 0, beat(12)) != nullptr);
+            expect(project.exportDrumArrangement(0, beat(8)).isNotEmpty());
+            expectEquals(lane->getClips().size(), 1, "a collision on a later block rejects the entire export");
+            expect(project.undo());
+
+            project.setDrumArrangement({ 0, 1 });
+            expect(project.exportDrumArrangement(0, beat(8)).isNotEmpty());
+            expect(lane->getClips().isEmpty(), "a cleared slot rejects the entire export");
+            project.setDrumArrangement(sequence);
+
+            const auto error = project.exportDrumArrangement(0, beat(8));
+            expect(error.isEmpty(), error);
+            const auto& tempo = project.getEdit().tempoSequence;
+            const auto clips = lane->getClips();
+            expectEquals(clips.size(), 3);
+            if (clips.size() == 3)
+            {
+                double start = 8.0;
+                for (int i = 0; i < clips.size(); ++i)
+                {
+                    const int slot = sequence[static_cast<size_t>(i)];
+                    expectEquals(clips[i]->getName(), Project::drumPatternName(slot));
+                    expectWithinAbsoluteError(tempo.toBeats(clips[i]->getPosition().getStart()).inBeats(), start, 1.0e-6);
+                    start += slot == 0 ? a.lengthBeats() : b.lengthBeats();
+                    expectWithinAbsoluteError(tempo.toBeats(clips[i]->getPosition().getEnd()).inBeats(), start, 1.0e-6);
+                }
+            }
+            expect(project.undo());
+            expect(lane->getClips().isEmpty(), "one undo removes all exported clips");
+            expect(project.getDrumArrangement() == sequence);
+
+            const auto destination = juce::File::createTempFile("hachi-drum-arrangement");
+            juce::String saveError;
+            expect(project.saveAs(destination, saveError), saveError);
+            expect(project.load(destination, saveError), saveError);
+            expect(project.getDrumArrangement() == sequence);
+            destination.deleteRecursively();
         }
 
         beginTest("Drum patterns of 16 to 64 steps edit in pages, save, and place independent MIDI clips");

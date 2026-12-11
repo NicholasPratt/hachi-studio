@@ -27,7 +27,16 @@ namespace
     const juce::Identifier songBeatID { "songBeat" };
     const juce::Identifier songTextID { "songText" };
     const juce::Identifier lyricDraftID { "lyricDraft" };
+    const juce::Identifier songTitleID { "hachiSongTitle" };
     const juce::Identifier drumPatternsID { "hachiDrumPatterns" };
+    const juce::Identifier drumArrangementID { "hachiDrumArrangement" };
+    const juce::Identifier externalPatternsID { "hachiExternalPatterns" };
+    const juce::Identifier externalPatternID { "externalPattern" };
+    const juce::Identifier externalSequenceID { "sequence" };
+    const juce::Identifier externalRestID { "externalRest" };
+    const juce::Identifier patternSourceID { "sourcePattern" };
+    const juce::Identifier patternLengthID { "lengthBeats" };
+    const juce::Identifier patternOffsetID { "offsetBeats" };
     const juce::Identifier drumPatternID { "drumPattern" };
     const juce::Identifier drumSlotID { "slot" };
     const juce::Identifier drumStepsID { "steps" };
@@ -546,12 +555,20 @@ te::MidiClip* Project::placeDrumPattern(int track, int slot, te::BeatPosition st
     if (!range)
         return nullptr;
 
-    static_assert(DrumPattern::kPads == DrumSampler::kPads);
-    const auto pattern = getDrumPattern(slot);
-    const auto name = drumPatternName(slot);
     auto& undo = edit->getUndoManager();
-    undo.beginNewTransaction("Place " + name);
-    auto clip = engine.getSequenceTrack(track)->insertMIDIClip(name, *range, nullptr);
+    undo.beginNewTransaction("Place " + drumPatternName(slot));
+    auto* clip = insertDrumPattern(track, slot, getDrumPattern(slot), *range);
+    if (clip != nullptr)
+        rebuild();
+    undo.beginNewTransaction();
+    return clip;
+}
+
+te::MidiClip* Project::insertDrumPattern(int track, int slot, const DrumPattern& pattern, te::TimeRange range)
+{
+    static_assert(DrumPattern::kPads == DrumSampler::kPads);
+    auto& undo = edit->getUndoManager();
+    auto clip = engine.getSequenceTrack(track)->insertMIDIClip(drumPatternName(slot), range, nullptr);
     if (clip != nullptr && engine.isExternalTrack(track))
         clip->setMidiChannel(te::MidiChannel::fromChannelOrZero(engine.getExternalChannel(track)));
 
@@ -568,10 +585,310 @@ te::MidiClip* Project::placeDrumPattern(int track, int slot, te::BeatPosition st
                                                 te::BeatDuration::fromBeats(length * pattern.stepBeats()),
                                                 velocity, 0, &undo);
                 });
-        rebuild();
+    }
+    return clip.get();
+}
+
+std::vector<int> Project::getDrumArrangement() const
+{
+    std::vector<int> slots;
+    const auto encoded = edit->state[drumArrangementID].toString();
+    for (auto digit : encoded)
+        if (digit >= '1' && digit < '1' + DrumPattern::kSlots)
+            slots.push_back(static_cast<int>(digit - '1'));
+    return slots;
+}
+
+void Project::setDrumArrangement(const std::vector<int>& slots)
+{
+    juce::String encoded;
+    for (int slot : slots)
+        if (juce::isPositiveAndBelow(slot, DrumPattern::kSlots))
+            encoded += juce::String(slot + 1);
+
+    if (encoded == edit->state[drumArrangementID].toString())
+        return;
+
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Edit drum arrangement");
+    edit->state.setProperty(drumArrangementID, encoded, &undo);
+    undo.beginNewTransaction();
+}
+
+juce::String Project::exportDrumArrangement(int track, te::BeatPosition start)
+{
+    const auto slots = getDrumArrangement();
+    if (slots.empty())
+        return "Add a pattern to the timeline first.";
+    if (engine.getState() == AudioEngine::State::Recording)
+        return "Stop recording before exporting.";
+
+    std::array<DrumPattern, DrumPattern::kSlots> patterns;
+    for (int slot = 0; slot < DrumPattern::kSlots; ++slot)
+        patterns[static_cast<size_t>(slot)] = getDrumPattern(slot);
+
+    const auto& tempo = edit->tempoSequence;
+    std::vector<te::TimeRange> ranges;
+    for (int slot : slots)
+    {
+        const auto& pattern = patterns[static_cast<size_t>(slot)];
+        if (!pattern.hasHits())
+            return drumPatternName(slot) + " is empty. Fill the slot or remove its blocks.";
+        const auto end = start + te::BeatDuration::fromBeats(pattern.lengthBeats());
+        ranges.emplace_back(tempo.toTime(start), tempo.toTime(end));
+        start = end;
+    }
+    if (!canPlaceMidiRegion(track, { ranges.front().getStart(), ranges.back().getEnd() }, false))
+        return "The destination needs an empty span on a MIDI track. Move the Arrange playhead and try again.";
+
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Export drum arrangement");
+    for (size_t i = 0; i < slots.size(); ++i)
+    {
+        const int slot = slots[i];
+        if (insertDrumPattern(track, slot, patterns[static_cast<size_t>(slot)], ranges[i]) == nullptr)
+        {
+            undo.undoCurrentTransactionOnly();
+            undo.beginNewTransaction();
+            return "Could not create the drum clips.";
+        }
     }
     undo.beginNewTransaction();
-    return clip.get();
+    rebuild();
+    return {};
+}
+
+namespace
+{
+    juce::String encodeExternalBlocks(const std::vector<int>& sequence)
+    {
+        juce::String encoded;
+        for (int slot : sequence)
+            if (slot >= Project::kExternalRest && slot < Project::kExternalPatternSlots)
+                encoded << juce::String(slot + 1);
+        return encoded;
+    }
+
+    juce::String externalPatternSource(const juce::ValueTree& pattern)
+    {
+        return pattern.getProperty(patternSourceID, pattern.getChild(0)[te::IDs::id]).toString();
+    }
+}
+
+te::AudioTrack* Project::externalArrangementLane(int track, int channel) const
+{
+    return engine.isExternalTrack(track)
+        ? engine.getExternalPartTrack(track, channel == 0 ? engine.getExternalChannel(track) : channel) : nullptr;
+}
+
+Project::ExternalPattern Project::getExternalPattern(int track, int slot, int channel) const
+{
+    auto* lane = externalArrangementLane(track, channel);
+    if (lane == nullptr || !juce::isPositiveAndBelow(slot, kExternalPatternSlots))
+        return {};
+    const auto bank = lane->state.getChildWithName(externalPatternsID);
+    const auto pattern = bank.getChildWithProperty(drumSlotID, slot);
+    const auto state = pattern.getChild(0);
+    const auto beats = static_cast<double>(pattern[patternLengthID]);
+    return state.isValid() && std::isfinite(beats) && beats > 0
+        ? ExternalPattern { state[te::IDs::name].toString(), beats } : ExternalPattern {};
+}
+
+bool Project::captureExternalPattern(int track, int slot, juce::int64 clipId)
+{
+    if (!engine.isExternalTrack(track) || !juce::isPositiveAndBelow(slot, kExternalPatternSlots)
+        || engine.getState() == AudioEngine::State::Recording)
+        return false;
+    auto* lane = engine.getSequenceTrack(track);
+    auto* clip = getMidiClip(clipId);
+    if (lane == nullptr || clip == nullptr || clip->getTrack() != lane)
+        return false;
+
+    const auto& tempo = edit->tempoSequence;
+    const auto position = clip->getPosition();
+    const auto length = tempo.toBeats(position.time).getLength();
+    if (length.inBeats() <= 0)
+        return false;
+    juce::ValueTree pattern(externalPatternID);
+    pattern.setProperty(drumSlotID, slot, nullptr);
+    pattern.setProperty(patternLengthID, length.inBeats(), nullptr);
+    pattern.setProperty(patternOffsetID, tempo.getBeatsPerSecondAt(position.getStart()) * position.getOffset().inSeconds(), nullptr);
+    auto state = clip->state.createCopy();
+    te::EditItemID::remapIDs(state, nullptr, *edit);
+    pattern.appendChild(state, nullptr);
+
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Capture external MIDI pattern");
+    auto bank = lane->state.getOrCreateChildWithName(externalPatternsID, &undo);
+    if (auto previous = bank.getChildWithProperty(drumSlotID, slot); previous.isValid())
+        bank.removeChild(previous, &undo);
+    bank.appendChild(pattern, &undo);
+    undo.beginNewTransaction();
+    return true;
+}
+
+std::vector<int> Project::getExternalArrangement(int track, int channel) const
+{
+    std::vector<int> sequence;
+    auto* lane = externalArrangementLane(track, channel);
+    if (lane != nullptr)
+    {
+        const auto encoded = lane->state.getChildWithName(externalPatternsID)[externalSequenceID].toString();
+        for (auto digit : encoded)
+            if (digit >= '0' && digit < '1' + kExternalPatternSlots)
+                sequence.push_back(static_cast<int>(digit - '1'));
+    }
+    return sequence;
+}
+
+void Project::setExternalArrangement(int track, const std::vector<int>& sequence, int channel)
+{
+    auto* lane = externalArrangementLane(track, channel);
+    if (lane == nullptr || engine.getState() == AudioEngine::State::Recording)
+        return;
+    const auto encoded = encodeExternalBlocks(sequence);
+    auto state = lane->state;
+    if (state.getChildWithName(externalPatternsID)[externalSequenceID].toString() == encoded)
+        return;
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Edit external MIDI arrangement");
+    state.getOrCreateChildWithName(externalPatternsID, &undo).setProperty(externalSequenceID, encoded, &undo);
+    undo.beginNewTransaction();
+}
+
+juce::String Project::exportExternalArrangement(int track, te::BeatPosition start)
+{
+    return exportExternalArrangements(track, start, engine.getExternalChannel(track));
+}
+
+juce::String Project::exportAllExternalArrangements(int track, te::BeatPosition start)
+{
+    return exportExternalArrangements(track, start, 0);
+}
+
+juce::ValueTree Project::copyExternalBlock(int track, int channel, int block) const
+{
+    auto* lane = externalArrangementLane(track, channel);
+    const auto sequence = getExternalArrangement(track, channel);
+    if (lane == nullptr || !juce::isPositiveAndBelow(block, static_cast<int>(sequence.size())))
+        return {};
+    const int slot = sequence[static_cast<size_t>(block)];
+    if (slot == kExternalRest)
+        return juce::ValueTree(externalRestID);
+    return lane->state.getChildWithName(externalPatternsID).getChildWithProperty(drumSlotID, slot).createCopy();
+}
+
+juce::String Project::pasteExternalBlock(int track, int channel, int index, const juce::ValueTree& clipboard)
+{
+    auto* lane = externalArrangementLane(track, channel);
+    if (lane == nullptr || engine.getState() == AudioEngine::State::Recording)
+        return "Choose an available MIDI channel and stop recording.";
+    if (!clipboard.hasType(externalRestID) && (!clipboard.hasType(externalPatternID) || !clipboard.getChild(0).isValid()))
+        return "Copy a block first.";
+
+    auto sequence = getExternalArrangement(track, channel);
+    auto bank = lane->state.getChildWithName(externalPatternsID);
+    int slot = kExternalRest;
+    juce::ValueTree copiedPattern;
+    if (clipboard.hasType(externalPatternID))
+    {
+        const auto source = externalPatternSource(clipboard);
+        std::array<bool, kExternalPatternSlots> occupied {};
+        for (const auto& pattern : bank)
+        {
+            const int current = pattern[drumSlotID];
+            if (!juce::isPositiveAndBelow(current, kExternalPatternSlots))
+                continue;
+            occupied[static_cast<size_t>(current)] = true;
+            if (source.isNotEmpty() && externalPatternSource(pattern) == source)
+                slot = current;
+        }
+        if (slot == kExternalRest)
+        {
+            const auto empty = std::find(occupied.begin(), occupied.end(), false);
+            if (empty == occupied.end())
+                return "MIDI " + juce::String(channel) + " has no free pattern slots.";
+            slot = static_cast<int>(empty - occupied.begin());
+            copiedPattern = clipboard.createCopy();
+            copiedPattern.setProperty(drumSlotID, slot, nullptr);
+            copiedPattern.setProperty(patternSourceID, source, nullptr);
+            auto state = copiedPattern.getChild(0);
+            te::EditItemID::remapIDs(state, nullptr, *edit);
+        }
+    }
+    sequence.insert(sequence.begin() + juce::jlimit(0, static_cast<int>(sequence.size()), index), slot);
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Paste external MIDI block");
+    bank = lane->state.getOrCreateChildWithName(externalPatternsID, &undo);
+    if (copiedPattern.isValid())
+        bank.appendChild(copiedPattern, &undo);
+    bank.setProperty(externalSequenceID, encodeExternalBlocks(sequence), &undo);
+    undo.beginNewTransaction();
+    return {};
+}
+
+juce::String Project::exportExternalArrangements(int track, te::BeatPosition start, int channel)
+{
+    if (!engine.isExternalTrack(track))
+        return "Choose an external instrument track.";
+    if (engine.getState() == AudioEngine::State::Recording)
+        return "Stop recording before exporting.";
+    const auto& tempo = edit->tempoSequence;
+    struct Placement { te::AudioTrack* lane; int channel; juce::ValueTree pattern; te::ClipPosition position; };
+    std::vector<Placement> placements;
+    for (int part = channel == 0 ? 1 : channel; part <= (channel == 0 ? AudioEngine::kExternalParts : channel); ++part)
+    {
+        auto* lane = externalArrangementLane(track, part);
+        if (lane == nullptr)
+            continue;
+        const auto bank = lane->state.getChildWithName(externalPatternsID);
+        const auto existing = lane->getClips();
+        auto cursor = start;
+        for (int slot : getExternalArrangement(track, part))
+        {
+            if (slot == kExternalRest)
+            {
+                cursor = cursor + te::BeatDuration::fromBeats(1);
+                continue;
+            }
+            const auto pattern = bank.getChildWithProperty(drumSlotID, slot);
+            const auto length = static_cast<double>(pattern[patternLengthID]);
+            if (!pattern.getChild(0).isValid() || !std::isfinite(length) || length <= 0)
+                return "MIDI " + juce::String(part) + " has an empty pattern " + juce::String(slot + 1) + ".";
+            const auto end = cursor + te::BeatDuration::fromBeats(length);
+            const te::TimeRange range { tempo.toTime(cursor), tempo.toTime(end) };
+            if (range.isEmpty() || range.getStart() < te::TimePosition() || range.getEnd() > te::Edit::getMaximumEditEnd()
+                || std::any_of(existing.begin(), existing.end(), [&](auto* clip) { return clip->getPosition().time.overlaps(range); }))
+                return "MIDI " + juce::String(part) + " needs an empty span at the Arrange playhead.";
+            const auto offset = te::TimeDuration::fromSeconds(static_cast<double>(pattern[patternOffsetID])
+                                                             / tempo.getBeatsPerSecondAt(range.getStart()));
+            placements.push_back({ lane, part, pattern.getChild(0), { range, offset } });
+            cursor = end;
+        }
+    }
+    if (placements.empty())
+        return "Add a pattern block before exporting.";
+
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Export external MIDI arrangement");
+    for (const auto& [lane, part, pattern, position] : placements)
+    {
+        auto state = pattern.createCopy();
+        te::EditItemID::remapIDs(state, nullptr, *edit);
+        auto* clip = dynamic_cast<te::MidiClip*>(lane->insertClipWithState(state, state[te::IDs::name].toString(),
+                                                                         te::TrackItem::Type::midi, position, false, false));
+        if (clip == nullptr)
+        {
+            undo.undoCurrentTransactionOnly();
+            undo.beginNewTransaction();
+            return "Could not create the MIDI clips.";
+        }
+        if (clip->getMidiChannel().getChannelNumber() != part)
+            clip->setMidiChannel(te::MidiChannel::fromChannelOrZero(part));
+    }
+    undo.beginNewTransaction();
+    rebuild();
+    return {};
 }
 
 te::MidiClip* Project::getMidiClip(juce::int64 clipId) const
@@ -1298,6 +1615,22 @@ void Project::setArtist(const juce::String& name)
         edit->state.setProperty(artistID, text, nullptr);
 }
 
+juce::String Project::getSongTitle() const
+{
+    return edit->state[songTitleID].toString();
+}
+
+void Project::setSongTitle(const juce::String& name)
+{
+    const auto title = name.replaceCharacters("\r\n", "  ").trim();
+    if (title == getSongTitle())
+        return;
+    if (title.isEmpty())
+        edit->state.removeProperty(songTitleID, nullptr);
+    else
+        edit->state.setProperty(songTitleID, title, nullptr);
+}
+
 Scales::Key Project::getKey() const
 {
     Scales::Key key;
@@ -1335,11 +1668,108 @@ juce::String Project::timelineLyricText() const
     return lines.joinIntoString("\n");
 }
 
+std::vector<Project::LyricSheetRow> Project::lyricSheetRows() const
+{
+    std::map<te::BeatPosition, LyricSheetRow> rows;
+    for (const auto& chord : songNotes(SongEntry::Chord))
+        rows[chord.beat].chord = chord.text;
+    for (const auto& lyric : songNotes(SongEntry::Lyric))
+        rows[lyric.beat].lyrics.add(lyric.text);
+
+    std::vector<LyricSheetRow> result;
+    result.reserve(rows.size());
+    for (auto& [beat, row] : rows)
+    {
+        row.beat = beat;
+        result.push_back(std::move(row));
+    }
+    return result;
+}
+
+te::tempo::BarsAndBeats Project::lyricPosition(te::BeatPosition beat) const
+{
+    const auto& tempo = edit->tempoSequence;
+    const auto time = tempo.toTime(beat);
+    // Keep floating-point error at a bar line from labelling it as the end of the previous bar.
+    auto position = tempo.toBarsAndBeats(time + te::TimeDuration::fromSeconds(1.0e-9));
+    position.beats = te::BeatDuration::fromBeats(std::round(position.beats.inBeats() * 1000000.0) / 1000000.0);
+    return position;
+}
+
+void Project::setLyricsAtBeat(te::BeatPosition beat, const juce::String& text)
+{
+    if (beat < te::BeatPosition())
+        return;
+    auto lines = juce::StringArray::fromLines(text);
+    lines.trim();
+    lines.removeEmptyStrings();
+    juce::StringArray previous;
+    std::vector<juce::ValueTree> entries;
+    auto root = edit->state.getChildWithName(songwritingID);
+    for (auto entry : root)
+        if (entry.hasType(songEntryID(SongEntry::Lyric)) && songBeat(entry) == beat)
+        {
+            entries.push_back(entry);
+            previous.add(entry[songTextID].toString());
+        }
+    if (lines == previous)
+        return;
+
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Edit lyrics");
+    root = edit->state.getOrCreateChildWithName(songwritingID, &undo);
+    for (int i = 0; i < lines.size(); ++i)
+    {
+        if (i < static_cast<int>(entries.size()))
+            entries[static_cast<size_t>(i)].setProperty(songTextID, lines[i], &undo);
+        else
+        {
+            juce::ValueTree entry(songEntryID(SongEntry::Lyric));
+            entry.setProperty(songBeatID, beat.inBeats(), nullptr);
+            entry.setProperty(songTextID, lines[i], nullptr);
+            root.appendChild(entry, &undo);
+        }
+    }
+    for (size_t i = static_cast<size_t>(lines.size()); i < entries.size(); ++i)
+        root.removeChild(entries[i], &undo);
+    undo.beginNewTransaction();
+}
+
 juce::String Project::lyricSheetText() const
 {
-    const auto title = getName().replaceCharacters("\r\n", "  ").trim();
-    return title + "\n" + juce::String::repeatedString("=", title.length()) + "\n\n"
-        + getLyricDraft().trimCharactersAtEnd("\n") + "\n";
+    const auto title = (getSongTitle().isEmpty() ? getName() : getSongTitle()).replaceCharacters("\r\n", "  ").trim();
+    juce::String sheet = title + "\n" + juce::String::repeatedString("=", title.length()) + "\n";
+    if (getArtist().isNotEmpty())
+        sheet << getArtist() << "\n";
+
+    const auto rows = lyricSheetRows();
+    int bar = -1;
+    for (const auto& row : rows)
+    {
+        const auto position = lyricPosition(row.beat);
+        if (bar != position.bars)
+        {
+            bar = position.bars;
+            sheet << "\nBar " << (bar + 1) << "\n";
+        }
+        const auto label = juce::String(position.beats.inBeats() + 1.0, 6).trimCharactersAtEnd("0").trimCharactersAtEnd(".");
+        const auto prefix = "  " + label + "  ";
+        if (row.chord.isNotEmpty())
+            sheet << prefix << "[" << row.chord << "]\n";
+        for (int i = 0; i < row.lyrics.size(); ++i)
+            sheet << (i == 0 && row.chord.isEmpty() ? prefix : juce::String::repeatedString(" ", prefix.length()))
+                  << row.lyrics[i] << "\n";
+    }
+
+    const auto draft = getLyricDraft().trimCharactersAtEnd("\n");
+    if (draft.trim().isNotEmpty())
+    {
+        sheet << "\n";
+        if (!rows.empty())
+            sheet << "Lyric draft\n-----------\n";
+        sheet << draft << "\n";
+    }
+    return sheet;
 }
 
 void Project::setSongNote(SongEntry kind, te::BeatPosition beat, const juce::String& text, juce::ValueTree entry)

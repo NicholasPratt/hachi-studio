@@ -274,6 +274,8 @@ public:
     ExternalPart getExternalPart(int track, int channel) const;
     void setExternalPart(int track, int channel, const ExternalPart&);
     te::AudioTrack* getExternalPartTrack(int track, int channel) const;
+    /** The loudest note a part played since the last call (0..1, 0 if none), for its meter. */
+    float takeExternalActivity(int track, int channel);
     te::AudioTrack* getSequenceTrack(int track) const;
     void refreshExternalRouting();
 

@@ -191,6 +191,13 @@ void MidiOutPlugin::applyToBuffer(const te::PluginRenderContext& fc)
     const bool hardwareOnly = replace.load() || parts[0].load(std::memory_order_relaxed) != 0;
     auto* s = sender.load();
     const int p = port.load();
+    if (!fc.isRendering)
+        for (const auto& m : midi)
+            if (const int channel = m.getChannel(); channel > 0 && m.isNoteOn())
+                if (const auto packed = parts[(size_t) channel - 1].load(std::memory_order_relaxed);
+                    packed != 0 && ((packed >> 43) & 1u) == 0)
+                    if (auto& level = activity[(size_t) channel - 1]; m.getFloatVelocity() > level.load(std::memory_order_relaxed))
+                        level.store(m.getFloatVelocity(), std::memory_order_relaxed);
     if (fc.isRendering || s == nullptr || p < 0)
     {
         if (hardwareOnly)

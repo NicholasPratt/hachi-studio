@@ -1957,6 +1957,12 @@ te::AudioTrack* AudioEngine::getExternalPartTrack(int track, int channel) const
     return nullptr;
 }
 
+float AudioEngine::takeExternalActivity(int track, int channel)
+{
+    auto* out = juce::isPositiveAndBelow(track, kNumTracks) ? getMidiOutPlugin(track) : nullptr;
+    return out != nullptr && channel >= 1 && channel <= kExternalParts ? out->takeActivity(channel) : 0.0f;
+}
+
 te::AudioTrack* AudioEngine::getSequenceTrack(int track) const
 {
     if (isExternalTrack(track))

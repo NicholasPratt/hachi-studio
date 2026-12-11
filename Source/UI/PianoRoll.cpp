@@ -142,8 +142,12 @@ PianoRoll::PianoRoll(AudioEngine& e, Project& p) : engine(e), project(p)
     notesPage.onClick = [this] { setExternalPage(0); };
     patchesPage.onClick = [this] { setExternalPage(1); };
     mixerPage.onClick = [this] { setExternalPage(2); };
-    for (auto* control : std::array<juce::Component*, 6> { &partSelector, &clipSelector, &notesPage,
-                                                           &patchesPage, &mixerPage, &addPartClip })
+    arrangerPage.onClick = [this] { setExternalPage(3); };
+    capturePattern.setTooltip("Copy the selected MIDI clip into a pattern slot for this MIDI part.");
+    capturePattern.onClick = [this] { showExternalPatternSlots(); };
+    for (auto* control : std::array<juce::Component*, 8> { &partSelector, &clipSelector, &notesPage,
+                                                           &patchesPage, &mixerPage, &arrangerPage, &addPartClip,
+                                                           &capturePattern })
         addChildComponent(control);
 
     updateRows();
@@ -210,9 +214,12 @@ void PianoRoll::refreshExternalControls()
 {
     const bool external = externalTrack >= 0;
     for (auto* control : std::array<juce::Component*, 6> { &partSelector, &clipSelector, &notesPage,
-                                                           &patchesPage, &mixerPage, &addPartClip })
+                                                           &patchesPage, &mixerPage, &arrangerPage })
         control->setVisible(external);
     const bool showNotes = !external || externalPage == 0;
+    const bool showArranger = external && externalPage == 3;
+    addPartClip.setVisible(external && !showArranger);
+    capturePattern.setVisible(showArranger);
     for (auto* control : std::array<juce::Component*, 8> { &quantize, &subdivision, &expression, &fold,
                                                            &keyScale, &keyRoot, &hScroll, &vScroll })
         control->setVisible(showNotes);
@@ -226,6 +233,7 @@ void PianoRoll::refreshExternalControls()
         notesPage.setToggleState(externalPage == 0, juce::dontSendNotification);
         patchesPage.setToggleState(externalPage == 1, juce::dontSendNotification);
         mixerPage.setToggleState(externalPage == 2, juce::dontSendNotification);
+        arrangerPage.setToggleState(showArranger, juce::dontSendNotification);
 
         std::vector<juce::int64> ids;
         const auto& clips = project.getArrangement().tracks[(size_t) externalTrack];
@@ -246,13 +254,28 @@ void PianoRoll::refreshExternalControls()
         const auto current = std::find(partClips.begin(), partClips.end(), clipId);
         clipSelector.setSelectedId(current != partClips.end() ? (int) (current - partClips.begin()) + 1 : 0,
                                    juce::dontSendNotification);
+        capturePattern.setEnabled(canEdit && current != partClips.end());
     }
     else if (!partClips.empty())
     {
         partClips.clear();
         clipSelector.clear(juce::dontSendNotification);
     }
-    if (!showNotes)
+    if (showArranger)
+    {
+        if (externalArranger == nullptr)
+        {
+            externalArranger = std::make_unique<ExternalArranger>(engine, project, [this](int channel)
+            {
+                partSelector.setSelectedId(channel, juce::sendNotificationSync);
+            });
+            addChildComponent(*externalArranger);
+        }
+        externalArranger->refresh(externalTrack, engine.getExternalChannel(externalTrack));
+    }
+    if (externalArranger != nullptr)
+        externalArranger->setVisible(showArranger);
+    if (!showNotes && !showArranger)
     {
         if (externalPanel == nullptr)
         {
@@ -269,11 +292,35 @@ void PianoRoll::refreshExternalControls()
     repaint();
 }
 
+void PianoRoll::showExternalPatternSlots()
+{
+    const auto edit = project.getEdit().state;
+    const int track = externalTrack, channel = engine.getExternalChannel(track);
+    juce::PopupMenu slots;
+    for (int slot = 0; slot < Project::kExternalPatternSlots; ++slot)
+    {
+        const auto pattern = project.getExternalPattern(track, slot);
+        const auto label = "Pattern " + juce::String(slot + 1);
+        slots.addItem(slot + 1, pattern.beats > 0 ? label + " - Replace " + pattern.name : label + " - Empty");
+    }
+    slots.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&capturePattern),
+        [safe = SafePointer<PianoRoll>(this), edit, track, channel, source = clipId](int result)
+        {
+            if (safe == nullptr || result == 0 || safe->project.getEdit().state != edit
+                || safe->externalTrack != track || safe->engine.getExternalChannel(track) != channel)
+                return;
+            if (safe->project.captureExternalPattern(track, result - 1, source))
+                safe->refreshExternalControls();
+        });
+}
+
 void PianoRoll::setExternalPage(int page)
 {
     releaseKey();
     externalPage = page;
     refreshExternalControls();
+    if (onExternalPageChanged)
+        onExternalPageChanged();
 }
 
 void PianoRoll::showClip(juce::int64 id)
@@ -726,6 +773,8 @@ void PianoRoll::updateSelectionControls()
 void PianoRoll::paint(juce::Graphics& g)
 {
     g.fillAll(Theme::bg);
+    if (externalTrack >= 0 && externalPage != 0)
+        return;
     auto* mc = clip();
     const auto area = gridArea();
 
@@ -1025,10 +1074,16 @@ void PianoRoll::resized()
         notesPage.setBounds(toolbar.removeFromLeft(88).reduced(3, 3));
         patchesPage.setBounds(toolbar.removeFromLeft(78).reduced(3, 3));
         mixerPage.setBounds(toolbar.removeFromLeft(86).reduced(3, 3));
-        addPartClip.setBounds(toolbar.removeFromLeft(80).reduced(3, 3));
+        arrangerPage.setBounds(toolbar.removeFromLeft(82).reduced(3, 3));
+        if (capturePattern.isVisible())
+            capturePattern.setBounds(toolbar.removeFromLeft(116).reduced(3, 3));
+        else if (addPartClip.isVisible())
+            addPartClip.setBounds(toolbar.removeFromLeft(80).reduced(3, 3));
         clipSelector.setBounds(toolbar.removeFromLeft(196).reduced(3, 3));
         if (externalPanel != nullptr)
             externalPanel->setBounds(getLocalBounds().withTrimmedTop(editorTop()));
+        if (externalArranger != nullptr)
+            externalArranger->setBounds(getLocalBounds().withTrimmedTop(editorTop()));
     }
     else
         closeButton.setBounds(row.removeFromRight(76).reduced(4, 3));
@@ -1535,6 +1590,11 @@ bool PianoRoll::keyPressed(const juce::KeyPress& press)
 void PianoRoll::performShortcut(Shortcuts::Command command)
 {
     using namespace Shortcuts;
+    if (isExternalArrangerVisible() && command != cmdCloseEditor)
+    {
+        externalArranger->performShortcut(command);
+        return;
+    }
     if (engine.getState() == AudioEngine::State::Recording && command != cmdCloseEditor && command != cmdCopy)
         return;
     switch (static_cast<int>(command))

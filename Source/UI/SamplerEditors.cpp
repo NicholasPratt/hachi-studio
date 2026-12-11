@@ -1,5 +1,6 @@
 #include "SamplerEditors.h"
 #include "DrumSequencer.h"
+#include "PatternArranger.h"
 #include "Theme.h"
 #include "../Audio/AudioEngine.h"
 
@@ -172,7 +173,39 @@ DrumSamplerEditor::DrumSamplerEditor(DrumSampler& s, AudioEngine* engine, Projec
         patterns = std::make_unique<DrumSequencer>(*engine, *project, sampler);
         patterns->setComponentID("drum-patterns");
         addChildComponent(*patterns);
-        for (auto* tab : { &padsTab, &patternsTab })
+        const auto findTrack = [engine, &sampler = sampler]
+        {
+            for (int track = 0; track < kNumTracks; ++track)
+                if (engine->isTrackMidi(track) && engine->getInstrument(track) == &sampler)
+                    return track;
+            return -1;
+        };
+        static_assert(PatternArranger::kSlots == DrumPattern::kSlots);
+        arranger = std::make_unique<PatternArranger>(PatternArranger::Callbacks {
+            [project] { return project->getDrumArrangement(); },
+            [project](const auto& slots) { project->setDrumArrangement(slots); },
+            [project](int slot)
+            {
+                const auto pattern = project->getDrumPattern(slot);
+                return PatternArranger::Slot { "P" + juce::String(slot + 1) + (pattern.hasHits() ? "" : " empty"),
+                                               pattern.lengthBeats(), pattern.hasHits() };
+            },
+            [engine, findTrack]
+            {
+                const int track = findTrack();
+                return track >= 0 ? "To " + engine->getTrack(track).name + " at the Arrange playhead"
+                                  : juce::String("Drum track unavailable");
+            },
+            [engine, findTrack] { return findTrack() >= 0 && engine->getState() != AudioEngine::State::Recording; },
+            [project, findTrack]
+            {
+                auto& edit = project->getEdit();
+                return project->exportDrumArrangement(findTrack(), edit.tempoSequence.toBeats(edit.getTransport().getPosition()));
+            }
+        });
+        arranger->setComponentID("drum-arranger");
+        addChildComponent(*arranger);
+        for (auto* tab : { &padsTab, &patternsTab, &arrangerTab })
         {
             tab->setColour(juce::TextButton::buttonOnColourId, Theme::accent);
             tab->setColour(juce::TextButton::textColourOnId, Theme::bg);
@@ -181,7 +214,8 @@ DrumSamplerEditor::DrumSamplerEditor(DrumSampler& s, AudioEngine* engine, Projec
         padsTab.setToggleState(true, juce::dontSendNotification);
         padsTab.onClick = [this] { showPatterns(false); };
         patternsTab.onClick = [this] { showPatterns(true); };
-        stopPreview.setTooltip("Stop the pattern preview while editing pads.");
+        arrangerTab.onClick = [this] { showTab(Tab::arranger); };
+        stopPreview.setTooltip("Stop the pattern preview.");
         stopPreview.onClick = [this]
         {
             patterns->stopPreview();
@@ -198,20 +232,31 @@ DrumSamplerEditor::~DrumSamplerEditor() { stopTimer(); }
 
 void DrumSamplerEditor::showPatterns(bool visible)
 {
-    if (patterns == nullptr || patternsVisible == visible)
+    showTab(visible ? Tab::patterns : Tab::pads);
+}
+
+void DrumSamplerEditor::showTab(Tab tab)
+{
+    if (patterns == nullptr || activeTab == tab)
         return;
-    patternsVisible = visible;
-    padsTab.setToggleState(!visible, juce::dontSendNotification);
-    patternsTab.setToggleState(visible, juce::dontSendNotification);
+
+    activeTab = tab;
+    const bool padsVisible = tab == Tab::pads;
+    padsTab.setToggleState(padsVisible, juce::dontSendNotification);
+    patternsTab.setToggleState(tab == Tab::patterns, juce::dontSendNotification);
+    arrangerTab.setToggleState(tab == Tab::arranger, juce::dontSendNotification);
     for (auto* pad : padButtons)
-        pad->setVisible(!visible);
+        pad->setVisible(padsVisible);
     for (auto* component : { static_cast<juce::Component*>(&kitChooser), static_cast<juce::Component*>(&hint),
                              static_cast<juce::Component*>(&kitControls), static_cast<juce::Component*>(padControls.get()) })
-        component->setVisible(!visible);
-    patterns->setVisible(visible);
-    if (visible)
+        component->setVisible(padsVisible);
+    patterns->setVisible(tab == Tab::patterns);
+    arranger->setVisible(tab == Tab::arranger);
+    if (tab == Tab::patterns)
         patterns->refresh();
-    stopPreview.setVisible(!visible && patterns->isPreviewing());
+    if (tab == Tab::arranger)
+        arranger->refresh();
+    stopPreview.setVisible(tab != Tab::patterns && patterns->isPreviewing());
     layout();
 }
 
@@ -253,9 +298,10 @@ void DrumSamplerEditor::select(int pad)
 
 void DrumSamplerEditor::layout()
 {
-    if (patternsVisible)
+    if (activeTab != Tab::pads)
     {
-        setSize(1130, kMargin + 34 + DrumSequencer::kHeight);
+        const bool patternTab = activeTab == Tab::patterns;
+        setSize(patternTab ? 1130 : 820, kMargin + 34 + (patternTab ? DrumSequencer::kHeight : PatternArranger::kHeight));
         return;
     }
     const int width = juce::jmax(padControls->naturalWidth(), kitControls.naturalWidth(),
@@ -275,6 +321,8 @@ void DrumSamplerEditor::resized()
     auto toolbar = r.removeFromTop(26);
     if (patterns != nullptr)
     {
+        arrangerTab.setBounds(toolbar.removeFromRight(96));
+        toolbar.removeFromRight(4);
         patternsTab.setBounds(toolbar.removeFromRight(96));
         toolbar.removeFromRight(4);
         padsTab.setBounds(toolbar.removeFromRight(72));
@@ -283,9 +331,10 @@ void DrumSamplerEditor::resized()
     toolbar.removeFromLeft(8);
     stopPreview.setBounds(toolbar.removeFromLeft(104));
     r.removeFromTop(8);
-    if (patternsVisible)
+    if (activeTab != Tab::pads)
     {
-        patterns->setBounds(r);
+        (activeTab == Tab::patterns ? static_cast<juce::Component&>(*patterns)
+                                    : static_cast<juce::Component&>(*arranger)).setBounds(r);
         return;
     }
     auto grid = r.removeFromTop(4 * kPadHeight + 3 * kGridGap);
@@ -313,7 +362,9 @@ void DrumSamplerEditor::timerCallback()
     const auto kit = sampler.getFactoryKit();
     kitChooser.setButtonText(kit == DrumSampler::FactoryKit::empty ? juce::String("Load Kit...")
                                                                   : "Kit: " + juce::String(DrumSampler::kitName(kit)));
-    stopPreview.setVisible(!patternsVisible && patterns != nullptr && patterns->isPreviewing());
+    stopPreview.setVisible(activeTab != Tab::patterns && patterns != nullptr && patterns->isPreviewing());
+    if (activeTab == Tab::arranger)
+        arranger->refresh();
     for (auto* pad : padButtons)
         pad->refresh();
 }

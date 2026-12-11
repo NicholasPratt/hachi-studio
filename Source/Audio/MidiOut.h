@@ -105,7 +105,8 @@ public:
     };
     void setParts(const std::array<Part, 16>*);
     void releasePart(int channel);
-
+    /** The loudest note-on velocity (0..1) a part (channel 1..16) played since the last call, then 0. Any thread. */
+    float takeActivity(int channel) { return activity[(size_t) channel - 1].exchange(0.0f, std::memory_order_relaxed); }
 
 private:
     std::atomic<MidiOutSender*> sender { nullptr };
@@ -114,6 +115,7 @@ private:
     bool wasPlaying = false;
     std::array<std::atomic<uint64_t>, 16> parts {};
     std::array<uint64_t, 16> sentParts {};
+    std::array<std::atomic<float>, 16> activity {};
     std::atomic<unsigned> connectionRevision { 0 };
     unsigned sentRevision = 0;
 };

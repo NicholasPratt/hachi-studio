@@ -10,6 +10,8 @@ class Project;
 class DrumSequencer;
 
 /** The Drum Sampler's window: a 4x4 grid of pads above the chosen pad's controls. */
+class PatternArranger;
+
 class DrumSamplerEditor : public te::Plugin::EditorComponent, private juce::Timer
 {
 public:
@@ -27,6 +29,8 @@ public:
 
 private:
     class PadButton;
+    enum class Tab { pads, patterns, arranger };
+    void showTab(Tab);
     void showKitMenu();
     void timerCallback() override;
     void layout();
@@ -36,10 +40,11 @@ private:
     std::unique_ptr<EffectControls> padControls;
     EffectControls kitControls;
     juce::TextButton kitChooser { "Load Kit..." };
-    juce::TextButton padsTab { "Pads" }, patternsTab { "Patterns" };
+    juce::TextButton padsTab { "Pads" }, patternsTab { "Patterns" }, arrangerTab { "Arranger" };
     juce::TextButton stopPreview { "Stop Preview" };
     std::unique_ptr<DrumSequencer> patterns;
-    bool patternsVisible = false;
+    std::unique_ptr<PatternArranger> arranger;
+    Tab activeTab = Tab::pads;
     juce::Label hint;
     int selected = 0;
     static constexpr int kPadHeight = 62, kGridGap = 8;

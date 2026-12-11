@@ -4,15 +4,7 @@
 namespace
 {
     const juce::Identifier patchListID { "hachiExternalPatchList" };
-    constexpr int partRowHeight = 28;
-    constexpr std::array<int, 8> columnWidths { 42, 34, 34, 34, 100, 168, 88, 88 };
-
-    juce::Rectangle<int> cell(juce::Rectangle<int> area, size_t index)
-    {
-        for (size_t i = 0; i < index; ++i)
-            area.removeFromLeft(columnWidths[i]);
-        return area.removeFromLeft(index < columnWidths.size() ? columnWidths[index] : 88).reduced(3, 2);
-    }
+    constexpr int stripWidth = 78, stripMinHeight = 340;
 
     void styleLabel(juce::Label& label, const juce::String& text)
     {
@@ -29,29 +21,115 @@ namespace
         slider.setScrollWheelEnabled(false);
         slider.setTooltip(description);
     }
+
+    void styleToggle(juce::TextButton& button, juce::Colour colour, const juce::String& tooltip)
+    {
+        button.setClickingTogglesState(true);
+        button.setColour(juce::TextButton::buttonOnColourId, colour);
+        button.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+        button.setTooltip(tooltip);
+    }
+
+    /** A small rotary knob with a caption under it. */
+    class PartKnob final : public juce::Component
+    {
+    public:
+        PartKnob(const juce::String& label, juce::Colour colour)
+        {
+            slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+            slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+            slider.setColour(juce::Slider::rotarySliderFillColourId, colour);
+            slider.setPopupDisplayEnabled(true, true, nullptr);
+            slider.setScrollWheelEnabled(false);
+            addAndMakeVisible(slider);
+            caption.setText(label, juce::dontSendNotification);
+            caption.setFont(Theme::font(9.0f, true));
+            caption.setJustificationType(juce::Justification::centred);
+            caption.setColour(juce::Label::textColourId, Theme::textDim);
+            caption.setInterceptsMouseClicks(false, false);
+            addAndMakeVisible(caption);
+        }
+
+        void resized() override
+        {
+            auto r = getLocalBounds();
+            caption.setBounds(r.removeFromBottom(11));
+            slider.setBounds(r);
+        }
+
+        juce::Slider slider;
+
+    private:
+        juce::Label caption;
+    };
+
+    /** Note velocity meter: jumps to each note's velocity, falls back, holds the peak a moment. */
+    class MidiMeter final : public juce::Component
+    {
+    public:
+        void push(float velocity)
+        {
+            const double now = juce::Time::getMillisecondCounterHiRes();
+            const float dt = lastTime > 0.0 ? (float) ((now - lastTime) / 1000.0) : 0.0f;
+            lastTime = now;
+            const float oldLevel = level, oldHold = hold;
+            level = juce::jmax(velocity, level - kFallPerSecond * dt);
+            if (velocity > 0.0f && velocity >= hold) { hold = velocity; holdTime = now; }
+            else if (now - holdTime > 1200.0) hold = juce::jmax(level, hold - kFallPerSecond * dt);
+            if (level != oldLevel || hold != oldHold)
+                repaint();
+        }
+
+        void paint(juce::Graphics& g) override
+        {
+            auto area = getLocalBounds().toFloat();
+            g.setColour(Theme::bg);
+            g.fillRoundedRectangle(area, 2.0f);
+            area.reduce(1.0f, 1.0f);
+            const float length = area.getHeight();
+            for (float offset = 0; offset < length; offset += 4.0f)
+            {
+                const float size = juce::jmin(3.0f, length - offset);
+                const float position = (offset + size) / length;
+                const auto colour = position > 0.9f ? Theme::record : position > 0.7f ? Theme::mute : Theme::monitor;
+                g.setColour(offset < level * length ? colour : Theme::control);
+                g.fillRect(area.withY(area.getBottom() - offset - size).withHeight(size));
+            }
+            if (hold > 0.01f)
+            {
+                g.setColour(Theme::text.withAlpha(0.8f));
+                g.fillRect(area.getX(), area.getBottom() - hold * length, area.getWidth(), 1.5f);
+            }
+        }
+
+    private:
+        static constexpr float kFallPerSecond = 1.2f;
+        float level = 0.0f, hold = 0.0f;
+        double holdTime = 0.0, lastTime = 0.0;
+    };
 }
 
+/** One MIDI channel's part, laid out like a mixer channel strip. */
 struct ExternalMidiPanel::PartRow final : juce::Component
 {
     PartRow(ExternalMidiPanel& o, int ch) : owner(o), channel(ch)
     {
-        styleLabel(number, juce::String(ch));
-        addAndMakeVisible(number);
-        for (auto* button : { &arm, &mute, &solo })
-        {
-            button->setClickingTogglesState(true);
-            addAndMakeVisible(*button);
-        }
-        arm.setColour(juce::TextButton::buttonOnColourId, Theme::record);
-        arm.setTooltip("Arm MIDI channel " + juce::String(ch) + " for recording");
-        mute.setTooltip("Mute this part");
-        solo.setTooltip("Solo this part");
+        patch.setTooltip("Patch for MIDI channel " + juce::String(ch) + ". Click to choose one from the patch list");
+        patch.onClick = [this] { owner.choosePatch(channel, patch); };
+        addAndMakeVisible(patch);
+
+        styleToggle(arm, Theme::record, "Arm MIDI channel " + juce::String(ch) + " for recording");
+        styleToggle(mute, Theme::mute, "Mute this part");
+        styleToggle(solo, Theme::solo, "Solo this part");
         arm.onClick = [this] { edit([&](auto& p) { p.armed = arm.getToggleState(); }); };
         mute.onClick = [this] { edit([&](auto& p) { p.controls.muted = mute.getToggleState(); }); };
         solo.onClick = [this] { edit([&](auto& p) { p.solo = solo.getToggleState(); }); };
+        for (auto* button : { &arm, &mute, &solo })
+            addAndMakeVisible(*button);
 
         mode.addItem("Overdub", 1);
         mode.addItem("Replace", 2);
+        mode.setTooltip("Record mode: add to the part's notes, or replace them");
         mode.onChange = [this] { edit([&](auto& p) { p.replace = mode.getSelectedId() == 2; }); };
         source.onChange = [this]
         {
@@ -62,9 +140,32 @@ struct ExternalMidiPanel::PartRow final : juce::Component
         addAndMakeVisible(mode);
         addAndMakeVisible(source);
 
-        setupNumber(volume, juce::Slider::LinearBar, "MIDI volume (CC 7)");
-        setupNumber(pan, juce::Slider::LinearBar, "MIDI pan (CC 10), center 64");
-        setupNumber(expression, juce::Slider::LinearBar, "MIDI expression (CC 11)");
+        volume.setSliderStyle(juce::Slider::LinearVertical);
+        volume.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+        volume.setRange(0, 127, 1);
+        volume.setDoubleClickReturnValue(true, 100);
+        volume.setScrollWheelEnabled(false);
+        volume.setTooltip("MIDI volume (CC 7)");
+        volumeValue.setJustificationType(juce::Justification::centred);
+        volumeValue.setFont(Theme::font(10.0f));
+        volumeValue.setColour(juce::Label::textColourId, Theme::textDim);
+        volumeValue.setInterceptsMouseClicks(false, false);
+        addAndMakeVisible(volumeValue);
+
+        pan.slider.setRange(0, 127, 1);
+        pan.slider.setDoubleClickReturnValue(true, 64);
+        pan.slider.setTooltip("MIDI pan (CC 10), double-click to centre");
+        pan.slider.textFromValueFunction = [](double v)
+        {
+            const int amount = juce::roundToInt(v) - 64;
+            return amount == 0 ? juce::String("C") : (amount < 0 ? "L " : "R ") + juce::String(std::abs(amount));
+        };
+        expression.slider.setRange(0, 127, 1);
+        expression.slider.setDoubleClickReturnValue(true, 127);
+        expression.slider.setTooltip("MIDI expression (CC 11)");
+        addAndMakeVisible(pan);
+        addAndMakeVisible(expression);
+
         const auto connect = [this](juce::Slider& slider, int MidiOutPlugin::Part::* field)
         {
             auto commit = [this, &slider, field]
@@ -72,12 +173,19 @@ struct ExternalMidiPanel::PartRow final : juce::Component
                 edit([&](auto& p) { p.controls.*field = (int) slider.getValue(); });
             };
             slider.onDragEnd = commit;
-            slider.onValueChange = [&slider, commit] { if (!slider.isMouseButtonDown()) commit(); };
-            addAndMakeVisible(slider);
+            slider.onValueChange = [this, &slider, commit]
+            {
+                if (&slider == &volume)
+                    volumeValue.setText(juce::String((int) volume.getValue()), juce::dontSendNotification);
+                if (!slider.isMouseButtonDown())
+                    commit();
+            };
         };
         connect(volume, &MidiOutPlugin::Part::volume);
-        connect(pan, &MidiOutPlugin::Part::pan);
-        connect(expression, &MidiOutPlugin::Part::expression);
+        connect(pan.slider, &MidiOutPlugin::Part::pan);
+        connect(expression.slider, &MidiOutPlugin::Part::expression);
+        addAndMakeVisible(volume);
+        addAndMakeVisible(meter);
     }
 
     void refresh(const juce::StringArray& inputs)
@@ -95,13 +203,17 @@ struct ExternalMidiPanel::PartRow final : juce::Component
                 source.addItem(sourceNames[i] + (inputs.contains(sourceNames[i]) ? juce::String() : " (offline)"), i + 2);
         }
         source.setSelectedId(part.source.isEmpty() ? 1 : sourceNames.indexOf(part.source) + 2, juce::dontSendNotification);
+        source.setTooltip("MIDI source: " + (part.source.isEmpty() ? juce::String("All Inputs") : part.source));
+        const auto name = owner.patchName(part.controls);
+        patch.setButtonText(name.isNotEmpty() ? name : "No Patch");
         arm.setToggleState(part.armed, juce::dontSendNotification);
         mute.setToggleState(part.controls.muted, juce::dontSendNotification);
         solo.setToggleState(part.solo, juce::dontSendNotification);
         mode.setSelectedId(part.replace ? 2 : 1, juce::dontSendNotification);
         if (!volume.isMouseButtonDown()) volume.setValue(part.controls.volume, juce::dontSendNotification);
-        if (!pan.isMouseButtonDown()) pan.setValue(part.controls.pan, juce::dontSendNotification);
-        if (!expression.isMouseButtonDown()) expression.setValue(part.controls.expression, juce::dontSendNotification);
+        if (!pan.slider.isMouseButtonDown()) pan.slider.setValue(part.controls.pan, juce::dontSendNotification);
+        if (!expression.slider.isMouseButtonDown()) expression.slider.setValue(part.controls.expression, juce::dontSendNotification);
+        volumeValue.setText(juce::String((int) volume.getValue()), juce::dontSendNotification);
         const bool editInput = owner.engine.getState() != AudioEngine::State::Recording;
         arm.setEnabled(editInput);
         source.setEnabled(editInput);
@@ -110,34 +222,56 @@ struct ExternalMidiPanel::PartRow final : juce::Component
 
     void resized() override
     {
-        std::array<juce::Component*, 9> controls { &number, &arm, &mute, &solo, &mode, &source, &volume, &pan, &expression };
-        for (size_t i = 0; i < controls.size(); ++i)
-            controls[i]->setBounds(cell(getLocalBounds(), i));
+        auto r = getLocalBounds().reduced(5, 0).withTrimmedTop(24).withTrimmedBottom(6);
+        patch.setBounds(r.removeFromTop(20));
+        r.removeFromTop(4);
+        source.setBounds(r.removeFromTop(20));
+        r.removeFromTop(2);
+        mode.setBounds(r.removeFromTop(20));
+        r.removeFromTop(4);
+        auto knobs = r.removeFromTop(46);
+        pan.setBounds(knobs.removeFromLeft(knobs.getWidth() / 2));
+        expression.setBounds(knobs);
+        r.removeFromTop(4);
+        arm.setBounds(r.removeFromTop(20));
+        r.removeFromTop(2);
+        auto buttons = r.removeFromTop(20);
+        mute.setBounds(buttons.removeFromLeft(buttons.getWidth() / 2).withTrimmedRight(1));
+        solo.setBounds(buttons.withTrimmedLeft(1));
+        r.removeFromTop(8);
+        volumeValue.setBounds(r.removeFromBottom(14));
+        meter.setBounds(r.removeFromRight(8));
+        r.removeFromRight(4);
+        volume.setBounds(r);
     }
 
     void paint(juce::Graphics& g) override
     {
-        if (channel == owner.engine.getExternalChannel(owner.track))
-        {
-            g.setColour(Theme::accent.withAlpha(0.15f));
-            g.fillRect(getLocalBounds());
-        }
+        const bool selected = channel == owner.engine.getExternalChannel(owner.track);
+        g.setColour(selected ? Theme::panelLight.brighter(0.04f) : Theme::panelLight);
+        g.fillRect(getLocalBounds().reduced(1, 0));
+        g.setColour(Theme::control);
+        g.drawVerticalLine(getWidth() - 1, 0.0f, (float) getHeight());
+        g.setColour(selected ? Theme::accent : Theme::outline);
+        g.fillRect(2, 0, getWidth() - 4, 3);
+        g.setColour(selected ? Theme::accent : Theme::text);
+        g.setFont(Theme::heading(12.0f));
+        g.drawText("CH " + juce::String(channel), getLocalBounds().withHeight(22).withTrimmedTop(4).reduced(4, 0),
+                   juce::Justification::centred, true);
     }
 
+    MidiMeter meter;
+
 private:
-    void edit(const std::function<void(AudioEngine::ExternalPart&)>& change)
-    {
-        auto part = owner.engine.getExternalPart(owner.track, channel);
-        change(part);
-        owner.engine.setExternalPart(owner.track, channel, part);
-    }
+    void edit(const std::function<void(AudioEngine::ExternalPart&)>& change) { owner.editPart(channel, change); }
 
     ExternalMidiPanel& owner;
     int channel;
-    juce::Label number;
-    juce::TextButton arm { "R" }, mute { "M" }, solo { "S" };
+    juce::TextButton patch, arm { "REC" }, mute { "M" }, solo { "S" };
     juce::ComboBox mode, source;
-    juce::Slider volume, pan, expression;
+    juce::Slider volume;
+    juce::Label volumeValue;
+    PartKnob pan { "PAN", Theme::accent }, expression { "EXP", Theme::monitor };
     juce::StringArray sourceNames;
 };
 
@@ -151,12 +285,6 @@ ExternalMidiPanel::ExternalMidiPanel(AudioEngine& e) : engine(e)
     mixer.addAndMakeVisible(scroll);
     scroll.setViewedComponent(&partRows, false);
     scroll.setScrollBarsShown(true, true);
-    constexpr std::array labels { "Ch", "Arm", "Mute", "Solo", "Record Mode", "MIDI Source", "Volume", "Pan", "Expression" };
-    for (size_t i = 0; i < labels.size(); ++i)
-    {
-        styleLabel(mixerLabels[i], labels[i]);
-        mixer.addAndMakeVisible(mixerLabels[i]);
-    }
     for (int ch = 1; ch <= AudioEngine::kExternalParts; ++ch)
     {
         auto row = std::make_unique<PartRow>(*this, ch);
@@ -169,7 +297,7 @@ ExternalMidiPanel::ExternalMidiPanel(AudioEngine& e) : engine(e)
     instrument.setFont(Theme::font(14.f, true));
     load.onClick = [this] { choosePatchFile(); };
     clear.onClick = [this] { setPatchList({}); };
-    patch.onClick = [this] { choosePatch(); };
+    patch.onClick = [this] { if (engine.isExternalTrack(track)) choosePatch(engine.getExternalChannel(track), patch); };
     sendPatch.onClick = [this] { editSelectedPart([&](auto& p) { p.controls.sendPatch = sendPatch.getToggleState(); }); };
 
     const std::array labelsForNumber { "Bank MSB", "Bank LSB", "Program" };
@@ -185,6 +313,7 @@ ExternalMidiPanel::ExternalMidiPanel(AudioEngine& e) : engine(e)
         patches.addAndMakeVisible(patchLabels[i]);
         patches.addAndMakeVisible(numbers[i]);
     }
+    startTimerHz(30);
 }
 
 ExternalMidiPanel::~ExternalMidiPanel() = default;
@@ -203,6 +332,7 @@ void ExternalMidiPanel::refresh()
     if (!engine.isExternalTrack(track))
         return;
 
+    loadPatchList();
     if (page == Page::Mixer)
     {
         sources.clear();
@@ -220,7 +350,19 @@ void ExternalMidiPanel::refresh()
         refreshPatch();
 }
 
-void ExternalMidiPanel::refreshPatch()
+void ExternalMidiPanel::timerCallback()
+{
+    if (!engine.isExternalTrack(track))
+        return;
+    for (int ch = 1; ch <= AudioEngine::kExternalParts; ++ch)
+    {
+        const float velocity = engine.takeExternalActivity(track, ch);
+        if (page == Page::Mixer && isShowing())
+            rows[(size_t) ch - 1]->meter.push(velocity);
+    }
+}
+
+void ExternalMidiPanel::loadPatchList()
 {
     const auto text = engine.getAudioTrack(track)->state[patchListID].toString();
     if (text != patchText)
@@ -230,16 +372,31 @@ void ExternalMidiPanel::refreshPatch()
         if (text.isNotEmpty())
             MidiControlEffect::parsePatchList(text, patchList);
     }
+}
 
+juce::String ExternalMidiPanel::patchName(const MidiOutPlugin::Part& part) const
+{
+    const MidiControlEffect::PatchAddress address { part.msb, part.lsb, part.program };
+    const auto entry = std::find_if(patchList.patches.begin(), patchList.patches.end(),
+                                    [&](const auto& item) { return item.address == address; });
+    if (entry != patchList.patches.end())
+        return entry->name;
+    if (!part.sendPatch)
+        return {};
+    return (part.msb != 0 || part.lsb != 0 ? "Bank " + juce::String(part.msb) + "/" + juce::String(part.lsb) + " " : juce::String())
+         + "Prog " + juce::String(part.program + 1);
+}
+
+void ExternalMidiPanel::refreshPatch()
+{
+    loadPatchList();
     const int channel = engine.getExternalChannel(track);
     const auto part = engine.getExternalPart(track, channel).controls;
     instrument.setText("MIDI " + juce::String(channel) + "  /  "
                         + (patchList.instrument.isNotEmpty() ? patchList.instrument : "No patch list loaded"),
                        juce::dontSendNotification);
-    const MidiControlEffect::PatchAddress address { part.msb, part.lsb, part.program };
-    const auto entry = std::find_if(patchList.patches.begin(), patchList.patches.end(),
-                                    [&](const auto& item) { return item.address == address; });
-    patch.setButtonText(entry != patchList.patches.end() ? entry->name : "Choose Patch...");
+    const auto name = patchName(part);
+    patch.setButtonText(name.isNotEmpty() && !patchList.patches.empty() ? name : "Choose Patch...");
     patch.setEnabled(!patchList.patches.empty());
     clear.setEnabled(patchText.isNotEmpty());
     sendPatch.setToggleState(part.sendPatch, juce::dontSendNotification);
@@ -249,15 +406,20 @@ void ExternalMidiPanel::refreshPatch()
             numbers[i].setValue(values[i], juce::dontSendNotification);
 }
 
-void ExternalMidiPanel::editSelectedPart(const std::function<void(AudioEngine::ExternalPart&)>& change)
+void ExternalMidiPanel::editPart(int channel, const std::function<void(AudioEngine::ExternalPart&)>& change)
 {
     if (!engine.isExternalTrack(track))
         return;
-    const int channel = engine.getExternalChannel(track);
     auto part = engine.getExternalPart(track, channel);
     change(part);
     engine.setExternalPart(track, channel, part);
-    refreshPatch();
+    refresh();
+}
+
+void ExternalMidiPanel::editSelectedPart(const std::function<void(AudioEngine::ExternalPart&)>& change)
+{
+    if (engine.isExternalTrack(track))
+        editPart(engine.getExternalChannel(track), change);
 }
 
 void ExternalMidiPanel::setPatchList(const juce::String& text)
@@ -268,7 +430,7 @@ void ExternalMidiPanel::setPatchList(const juce::String& text)
     undo.beginNewTransaction("Edit external MIDI patch list");
     engine.getAudioTrack(track)->state.setProperty(patchListID, text, &undo);
     undo.beginNewTransaction();
-    refreshPatch();
+    refresh();
 }
 
 void ExternalMidiPanel::choosePatchFile()
@@ -290,8 +452,11 @@ void ExternalMidiPanel::choosePatchFile()
     });
 }
 
-void ExternalMidiPanel::choosePatch()
+void ExternalMidiPanel::choosePatch(int channel, juce::Component& target)
 {
+    constexpr int loadListId = 1000000;
+    const auto current = engine.getExternalPart(track, channel).controls;
+    const MidiControlEffect::PatchAddress address { current.msb, current.lsb, current.program };
     juce::PopupMenu menu;
     juce::StringArray names;
     std::vector<juce::PopupMenu> groups;
@@ -310,25 +475,29 @@ void ExternalMidiPanel::choosePatch()
             }
             destination = &groups[(size_t) index];
         }
-        destination->addItem((int) i + 1, item.name);
+        destination->addItem((int) i + 1, item.name, true, current.sendPatch && item.address == address);
     }
     for (int i = 0; i < names.size(); ++i)
         menu.addSubMenu(names[i], groups[(size_t) i]);
-    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&patch),
+    if (patchList.patches.empty())
+        menu.addItem(loadListId, "Load Patch List...");
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&target),
                        [safe = SafePointer<ExternalMidiPanel>(this), owner = track, text = patchText,
-                        edit = engine.getEdit(), channel = engine.getExternalChannel(track)](int result)
+                        edit = engine.getEdit(), channel](int result)
     {
-        if (safe == nullptr || safe->track != owner || safe->engine.getEdit() != edit
-            || safe->engine.getExternalChannel(owner) != channel || safe->patchText != text
-            || result <= 0 || (size_t) result > safe->patchList.patches.size())
+        if (safe == nullptr || safe->track != owner || safe->engine.getEdit() != edit || safe->patchText != text)
             return;
-        const auto address = safe->patchList.patches[(size_t) result - 1].address;
-        safe->editSelectedPart([&](auto& part)
+        if (result == loadListId)
+            return safe->choosePatchFile();
+        if (result <= 0 || (size_t) result > safe->patchList.patches.size())
+            return;
+        const auto chosen = safe->patchList.patches[(size_t) result - 1].address;
+        safe->editPart(channel, [&](auto& part)
         {
             part.controls.sendPatch = true;
-            part.controls.msb = address.msb;
-            part.controls.lsb = address.lsb;
-            part.controls.program = address.program;
+            part.controls.msb = chosen.msb;
+            part.controls.lsb = chosen.lsb;
+            part.controls.program = chosen.program;
         });
     });
 }
@@ -341,14 +510,13 @@ void ExternalMidiPanel::resized()
     patches.setBounds(getLocalBounds());
     auto area = getLocalBounds().reduced(10, 4);
     incoming.setBounds(area.removeFromTop(26).removeFromLeft(268));
-    const auto labels = area.removeFromTop(22);
-    for (size_t i = 0; i < std::size(mixerLabels); ++i)
-        mixerLabels[i].setBounds(cell(labels, i));
+    area.removeFromTop(4);
     scroll.setBounds(area);
-    constexpr int minWidth = 676;
-    partRows.setSize(juce::jmax(minWidth, scroll.getMaximumVisibleWidth()), partRowHeight * AudioEngine::kExternalParts);
+    const int width = stripWidth * AudioEngine::kExternalParts;
+    const int height = juce::jmax(stripMinHeight, area.getHeight() - (width > area.getWidth() ? scroll.getScrollBarThickness() : 0));
+    partRows.setSize(width, height);
     for (size_t i = 0; i < rows.size(); ++i)
-        rows[i]->setBounds(0, (int) i * partRowHeight, partRows.getWidth(), partRowHeight);
+        rows[i]->setBounds((int) i * stripWidth, 0, stripWidth, height);
 
     area = getLocalBounds().reduced(14, 8);
     auto header = area.removeFromTop(28);
