@@ -2235,7 +2235,12 @@ void AudioEngine::setExternalPart(int track, int channel, const ExternalPart& pa
 
 bool AudioEngine::externalPartReceivesInput(int track, int channel) const
 {
-    return getExternalChannel(track) == channel || recordsByIncomingChannel(track);
+    // The selected channel always listens; so does every armed one, so several channels can
+    // record at once (each from its own source, or with incoming-channel routing, its own channel).
+    if (getExternalChannel(track) == channel || recordsByIncomingChannel(track))
+        return true;
+    auto* lane = getExternalPartTrack(track, channel);
+    return lane != nullptr && (bool) lane->state["recordArm"];
 }
 
 void AudioEngine::updateExternalOutput(int track)

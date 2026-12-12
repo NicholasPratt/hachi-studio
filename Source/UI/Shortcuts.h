@@ -4,7 +4,7 @@
 
 namespace Shortcuts
 {
-    enum class Context { Global, Arrangement, PianoRoll, DrumEditor, Songwriting, Text, Mixer };
+    enum class Context { Global, Arrangement, PianoRoll, DrumEditor, Songwriting, Text, Mixer, ExternalArranger };
 
     enum Command
     {
@@ -82,6 +82,19 @@ namespace Shortcuts
         { Context::PianoRoll, cmdOctaveUp, "Raise selected notes by one octave", juce::KeyPress::upKey, juce::ModifierKeys::shiftModifier },
         { Context::PianoRoll, cmdOctaveDown, "Lower selected notes by one octave", juce::KeyPress::downKey, juce::ModifierKeys::shiftModifier },
         { Context::PianoRoll, cmdCloseEditor, "Close piano roll", juce::KeyPress::escapeKey },
+        { Context::ExternalArranger, cmdCut, "Cut selected clips", 'X', juce::ModifierKeys::commandModifier },
+        { Context::ExternalArranger, cmdCopy, "Copy selected clips", 'C', juce::ModifierKeys::commandModifier },
+        { Context::ExternalArranger, cmdPaste, "Paste clips at playhead on the selected channel", 'V', juce::ModifierKeys::commandModifier },
+        { Context::ExternalArranger, cmdDuplicate, "Duplicate selected clips", 'D', juce::ModifierKeys::commandModifier },
+        { Context::ExternalArranger, cmdSelectAll, "Select all clips", 'A', juce::ModifierKeys::commandModifier },
+        { Context::ExternalArranger, cmdDelete, "Delete selected clips", juce::KeyPress::backspaceKey, 0, juce::KeyPress::deleteKey },
+        { Context::ExternalArranger, cmdSplit, "Split clips at playhead", 'S' },
+        { Context::ExternalArranger, cmdJoin, "Join selected clips (one clip: join it with the next)", 'J', juce::ModifierKeys::commandModifier },
+        { Context::ExternalArranger, cmdPrevious, "Move playhead left by one grid step", juce::KeyPress::leftKey },
+        { Context::ExternalArranger, cmdNext, "Move playhead right by one grid step", juce::KeyPress::rightKey },
+        { Context::ExternalArranger, cmdPreviousBar, "Move playhead left by one bar", juce::KeyPress::leftKey, juce::ModifierKeys::shiftModifier },
+        { Context::ExternalArranger, cmdNextBar, "Move playhead right by one bar", juce::KeyPress::rightKey, juce::ModifierKeys::shiftModifier },
+        { Context::ExternalArranger, cmdCloseEditor, "Close the external MIDI editor", juce::KeyPress::escapeKey },
         { Context::DrumEditor, cmdCloseEditor, "Close drum editor", juce::KeyPress::escapeKey },
         { Context::Songwriting, cmdEditSongNote, "Add or edit a chord or lyric", juce::KeyPress::returnKey },
         { Context::Songwriting, cmdCut, "Cut selected chord or lyric", 'X', juce::ModifierKeys::commandModifier },

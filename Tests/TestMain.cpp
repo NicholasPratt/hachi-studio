@@ -2066,7 +2066,6 @@ public:
             juce::TextButton* mixer = nullptr;
             juce::TextButton* patches = nullptr;
             juce::TextButton* arranger = nullptr;
-            juce::TextButton* capture = nullptr;
             for (auto* child : roll.getChildren())
             {
                 if (auto* box = dynamic_cast<juce::ComboBox*>(child); box != nullptr && box->getText() == "MIDI 1")
@@ -2076,7 +2075,6 @@ public:
                     if (button->getButtonText() == "MIDI Mixer") mixer = button;
                     if (button->getButtonText() == "Patches") patches = button;
                     if (button->getButtonText() == "Arranger") arranger = button;
-                    if (button->getButtonText() == "Capture Clip...") capture = button;
                 }
             }
             expect(selector != nullptr && mixer != nullptr && patches != nullptr);
@@ -2094,128 +2092,163 @@ public:
                 patches->onClick();
                 expect(roll.createComponentSnapshot(roll.getLocalBounds()).isValid());
             }
-            expect(arranger != nullptr && capture != nullptr);
-            if (arranger != nullptr && capture != nullptr)
+            expect(arranger != nullptr);
+            if (arranger != nullptr)
             {
                 arranger->onClick();
-                expect(capture->isVisible() && capture->isEnabled());
                 expect(roll.createComponentSnapshot(roll.getLocalBounds()).isValid());
-                ExternalArranger* overview = nullptr;
-                for (auto* child : roll.getChildren())
-                    if (auto* panel = dynamic_cast<ExternalArranger*>(child))
-                        overview = panel;
-                expect(overview != nullptr);
-                if (overview != nullptr)
+                auto* channels = roll.getExternalArranger();
+                expect(channels != nullptr, "the arranger page shows the channel lanes");
+                if (channels != nullptr)
                 {
-                    juce::Viewport* grid = nullptr;
-                    for (auto* child : overview->getChildren())
-                        if (auto* viewport = dynamic_cast<juce::Viewport*>(child))
-                            grid = viewport;
-                    expect(grid != nullptr);
-                    if (grid != nullptr)
+                    const auto click = [&](juce::Component& target, juce::Point<int> at, bool twice = false)
                     {
-                        const int gridHeight = grid->getViewedComponent()->getHeight();
-                        const int rowHeight = gridHeight / 17;
-                        expect(gridHeight <= grid->getHeight(), "all channel rows fit vertically");
-                        const auto selectRow = [&](int localY)
+                        const auto point = at.toFloat();
+                        const auto now = juce::Time::getCurrentTime();
+                        const juce::MouseEvent event(juce::Desktop::getInstance().getMainMouseSource(), point,
+                            juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier), 0, 0, 0, 0, 0,
+                            &target, &target, now, point, now, twice ? 2 : 1, false);
+                        if (twice)
+                            target.mouseDoubleClick(event);
+                        else
                         {
-                            const juce::Point<float> point(10.0f, static_cast<float>(grid->getY() + localY));
-                            const auto now = juce::Time::getCurrentTime();
-                            overview->mouseDown(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), point,
-                                juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier), 0, 0, 0, 0, 0,
-                                overview, overview, now, point, now, 1, false));
-                        };
-                        selectRow(gridHeight - 1);
-                        expectEquals(engine.getExternalChannel(track), 16);
-                        selectRow(gridHeight - 16 * rowHeight);
-                        expectEquals(engine.getExternalChannel(track), 1);
-                    }
+                            target.mouseDown(event);
+                            target.mouseUp(event.withNewPosition(point));
+                        }
+                    };
+                    const int rowHeight = channels->getRowHeight();
+                    auto& lanes = channels->getLanes();
+
+                    // A row header selects its channel; R arms it without changing the selection.
+                    expect(16 * rowHeight > lanes.getHeight(), "taller rows than fit scroll");
+                    click(*channels, { 20, lanes.getY() + 7 * rowHeight + rowHeight / 2 });
+                    expectEquals(engine.getExternalChannel(track), 8);
+                    click(*channels, channels->armButton(3).getCentre());
+                    expect(engine.getExternalPart(track, 3).armed, "R arms channel 3");
+                    expectEquals(engine.getExternalChannel(track), 8);
+                    click(*channels, channels->armButton(5).getCentre());
+                    expect(engine.getExternalPart(track, 3).armed && engine.getExternalPart(track, 5).armed,
+                           "several channels can be armed at once");
+                    click(*channels, channels->armButton(3).getCentre());
+                    click(*channels, channels->armButton(5).getCentre());
+                    expect(!engine.getExternalPart(track, 3).armed && !engine.getExternalPart(track, 5).armed);
+
+                    // Both channels' clips are there, each on its own lane.
+                    int lane = -1;
+                    expect(project.getExternalLanes(track).findClip(firstId, &lane) != nullptr);
+                    expectEquals(lane, 0);
+                    expect(project.getExternalLanes(track).findClip(secondId, &lane) != nullptr);
+                    expectEquals(lane, 5);
+
+                    // Double-clicking a clip on another channel opens its notes on that channel.
+                    const auto& view = channels->getView();
+                    const auto* second = project.getExternalLanes(track).findClip(secondId);
+                    const int x = juce::roundToInt(view.xFor(second->start + second->length / 2));
+                    click(lanes, { x, 5 * rowHeight + rowHeight / 2 }, true);
+                    expectEquals(engine.getExternalChannel(track), 6);
+                    expectEquals(roll.getClipId(), secondId);
+                    expect(roll.getExternalArranger() == nullptr, "back on the notes page");
+                    arranger->onClick();
+
+                    // Double-clicking an empty lane adds a one-bar clip on that channel.
+                    const int emptyX = juce::roundToInt(view.xFor(engine.getSamplesPerBar() * 3 + 10));
+                    click(lanes, { emptyX, 9 * rowHeight + rowHeight / 2 }, true);
+                    expectEquals(engine.getExternalPartTrack(track, 10)->getClips().size(), 1);
+                    if (auto* added = dynamic_cast<te::MidiClip*>(engine.getExternalPartTrack(track, 10)->getClips().getFirst()))
+                        expectEquals(added->getMidiChannel().getChannelNumber(), 10);
+                    expect(project.undo());
+                    expect(engine.getExternalPartTrack(track, 10)->getClips().isEmpty());
+                    engine.setExternalChannel(track, 1);
+                    project.refreshExternalParts();
                 }
             }
         }
 
-        beginTest("External block banks are independent and export MIDI copies in one undo step");
-        const auto beat = [](double value) { return te::BeatPosition::fromBeats(value); };
-        const std::vector<int> blocks { 7, 7 };
-        first->getSequence().addControllerEvent(beat(0.5), 64, 127 << 7, nullptr);
-        expect(project.captureExternalPattern(track, 7, firstId));
-        expect(!project.captureExternalPattern(track, 0, secondId));
-        project.setExternalArrangement(track, blocks);
-        engine.setExternalChannel(track, 6);
-        expect(project.getExternalArrangement(track).empty());
-        expectEquals(project.getExternalPattern(track, 7).beats, 0.0);
-        expect(project.captureExternalPattern(track, 7, secondId));
-        project.setExternalArrangement(track, { 7 });
-        engine.setExternalChannel(track, 1);
-        expect(project.getExternalArrangement(track) == blocks);
-        const auto length = project.getExternalPattern(track, 7).beats;
-        expect(length > 0);
-        expect(project.exportExternalArrangement(track, beat(0)).isNotEmpty());
-        expectEquals(partOne->getClips().size(), 1);
-        const auto exportError = project.exportExternalArrangement(track, beat(12));
-        expect(exportError.isEmpty(), exportError);
-        const auto exported = partOne->getClips();
-        expectEquals(exported.size(), 3);
-        if (exported.size() == 3)
-        {
-            for (int i = 1; i < exported.size(); ++i)
-            {
-                auto* midi = dynamic_cast<te::MidiClip*>(exported[i]);
-                expect(midi != nullptr);
-                if (midi != nullptr)
-                {
-                    expectEquals(midi->getMidiChannel().getChannelNumber(), 1);
-                    expectEquals(midi->getSequence().getNumNotes(), 1);
-                    expect(midi->getSequence().getControllerEventAt(beat(0.5), 64) != nullptr);
-                    expect(midi->itemID != first->itemID);
-                }
-                const auto& tempo = project.getEdit().tempoSequence;
-                expectWithinAbsoluteError(tempo.toBeats(exported[i]->getPosition().getStart()).inBeats(),
-                                          12.0 + (i - 1) * length, 1.0e-6);
-            }
-            expect(exported[1]->itemID != exported[2]->itemID);
-        }
-        expect(project.undo());
-        expectEquals(partOne->getClips().size(), 1);
-        expect(project.getExternalArrangement(track) == blocks);
-
-        beginTest("Blocks paste across channels and export all rows with rests and destination channels");
-        const auto copied = project.copyExternalBlock(track, 1, 0);
-        expect(copied.isValid());
-        expect(project.pasteExternalBlock(track, 16, 0, copied).isEmpty());
-        expect(project.undo());
-        expect(project.getExternalArrangement(track, 16).empty());
-        expectEquals(project.getExternalPattern(track, 0, 16).beats, 0.0);
-        expect(project.redo());
-        expect(project.pasteExternalBlock(track, 16, 1, copied).isEmpty());
-        expect(project.getExternalArrangement(track, 16) == std::vector<int>({ 0, 0 }));
-        expectEquals(project.getExternalPattern(track, 1, 16).beats, 0.0);
-        expectEquals(engine.getExternalChannel(track), 1);
-        project.setExternalArrangement(track, { Project::kExternalRest, 0, 0 }, 16);
+        beginTest("Channel lanes edit the arrangement's clips in place, one undo step each");
+        const auto bar = engine.getSamplesPerBar();
         auto* partSixteen = engine.getExternalPartTrack(track, 16);
-        expect(project.exportAllExternalArrangements(track, beat(0)).isNotEmpty());
-        expect(partSixteen->getClips().isEmpty(), "a collision on another channel prevents any export");
-        const auto allError = project.exportAllExternalArrangements(track, beat(12));
-        expect(allError.isEmpty(), allError);
-        expectEquals(partOne->getClips().size(), 3);
-        expectEquals(partSix->getClips().size(), 2);
-        expectEquals(partSixteen->getClips().size(), 2);
-        if (!partSixteen->getClips().isEmpty())
+        expect(partSixteen != nullptr && partSixteen->getClips().isEmpty());
+        expect(project.performExternal(track, [&](Arrangement& a) { return a.moveClip(firstId, 15, 2 * bar); }));
+        expect(partOne->getClips().isEmpty());
+        expectEquals(partSixteen->getClips().size(), 1);
+        if (auto* moved = project.getMidiClip(firstId))
         {
-            const auto* midi = dynamic_cast<te::MidiClip*>(partSixteen->getClips().getFirst());
-            expect(midi != nullptr);
-            if (midi != nullptr)
-            {
-                expectEquals(midi->getMidiChannel().getChannelNumber(), 16);
-                expect(midi->getSequence().getControllerEventAt(beat(0.5), 64) != nullptr);
-                expectWithinAbsoluteError(project.getEdit().tempoSequence.toBeats(midi->getPosition().getStart()).inBeats(),
-                                          13.0, 1.0e-6);
-            }
+            expect(moved->getTrack() == partSixteen);
+            expectEquals(moved->getMidiChannel().getChannelNumber(), 16, "a clip moved to another lane plays on its channel");
+            expectEquals(moved->getSequence().getNumNotes(), 1);
+            expectEquals(engine.toSamples(moved->getPosition().getStart()), 2 * bar);
         }
+        else
+            expect(false, "the moved clip keeps its id");
+        expect(project.getArrangement().findClip(firstId) == nullptr, "the main lane shows the selected channel");
+        expect(project.undo());
+        expectEquals(partOne->getClips().size(), 1);
+        expect(partSixteen->getClips().isEmpty());
+        expect(project.getArrangement().findClip(firstId) != nullptr);
+        expectEquals(project.getMidiClip(firstId)->getMidiChannel().getChannelNumber(), 1);
+
+        beginTest("Channel lanes split, trim, join, paste and add clips on any channel");
+        expect(project.performExternal(track, [&](Arrangement& a) { return a.splitClip(secondId, bar / 2); }));
+        expectEquals(partSix->getClips().size(), 2);
+        std::set<juce::int64> halves;
+        for (const auto& c : project.getExternalLanes(track).tracks[5])
+            halves.insert(c.id);
+        expectEquals((int) halves.size(), 2);
+        const auto joined = project.joinExternalClips(track, halves);
+        expectEquals((int) joined.size(), 1);
+        expectEquals(partSix->getClips().size(), 1);
+        if (auto* whole = joined.empty() ? nullptr : project.getMidiClip(*joined.begin()))
+        {
+            expectEquals(whole->getMidiChannel().getChannelNumber(), 6);
+            expectEquals(whole->getSequence().getNumNotes(), 1);
+            expectEquals(engine.toSamples(whole->getPosition().getLength()), bar);
+        }
+        expect(project.undo());
+        expectEquals(partSix->getClips().size(), 2, "undoing the join brings back both halves");
+        expect(project.undo());
+        expectEquals(partSix->getClips().size(), 1, "undoing the split brings back the clip");
+        expect(project.getMidiClip(secondId) != nullptr);
+
+        expect(project.performExternal(track, [&](Arrangement& a) { return a.trimEnd(secondId, bar / 4); }));
+        expectEquals(engine.toSamples(project.getMidiClip(secondId)->getPosition().getLength()), bar / 4);
+        expect(project.undo());
+
+        const auto copied = project.getExternalLanes(track).copyClips({ firstId });
+        expect(project.performExternal(track, [&](Arrangement& a) { return !a.pasteToLanes(copied, 15, 4 * bar).empty(); }));
+        expectEquals(partOne->getClips().size(), 1, "the original stays");
+        expectEquals(partSixteen->getClips().size(), 1);
+        if (auto* pasted = dynamic_cast<te::MidiClip*>(partSixteen->getClips().getFirst()))
+        {
+            expectEquals(pasted->getMidiChannel().getChannelNumber(), 16);
+            expectEquals(pasted->getSequence().getNumNotes(), 1);
+            expect((juce::int64) pasted->itemID.getRawID() != firstId);
+        }
+        const auto made = project.createExternalClip(track, 3, 8 * bar, bar);
+        expect(made != 0);
+        if (auto* empty = project.getMidiClip(made))
+        {
+            expectEquals(empty->getMidiChannel().getChannelNumber(), 3);
+            expect(empty->getTrack() == engine.getExternalPartTrack(track, 3));
+        }
+        expect(project.undo());
         expect(project.undo());
         expect(partSixteen->getClips().isEmpty());
-        expectEquals(partOne->getClips().size(), 1);
-        expectEquals(partSix->getClips().size(), 1);
+        expect(engine.getExternalPartTrack(track, 3)->getClips().isEmpty());
+
+        beginTest("An armed channel listens for input when it isn't the selected one");
+        {
+            auto part = engine.getExternalPart(track, 9);
+            part.armed = true;
+            engine.setExternalPart(track, 9, part);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(300);
+            engine.syncNow();
+            bool found = false;
+            for (const auto& device : devices.getMidiInDevices())
+                found = found || device->getName() == "Hachi Studio External 3 Channel 9";
+            expect(found, "channel 9 has its own input while armed");
+            part.armed = false;
+            engine.setExternalPart(track, 9, part);
+        }
 
         beginTest("Selected-channel recording remaps, incoming-channel mode arms separate input targets");
         auto settings = engine.getExternalPart(track, 6);
@@ -2337,11 +2370,9 @@ public:
         expectEquals(engine.getExternalPart(track, 6).controls.volume, 82);
         expect(project.getMidiClip(firstId) != nullptr && project.getMidiClip(secondId) != nullptr);
         engine.setExternalChannel(track, 1);
-        expect(project.getExternalArrangement(track) == blocks);
-        expectWithinAbsoluteError(project.getExternalPattern(track, 7).beats, length, 1.0e-6);
-        engine.setExternalChannel(track, 6);
-        expect(project.getExternalArrangement(track) == std::vector<int> { 7 });
-        expect(project.getExternalArrangement(track, 16) == std::vector<int>({ Project::kExternalRest, 0, 0 }));
+        project.refreshExternalParts();
+        expectEquals(project.getExternalLanes(track).laneCount(), AudioEngine::kExternalParts);
+        expect(project.getExternalLanes(track).findClip(secondId) != nullptr, "every channel's clips reopen");
         beginTest("Populated external tracks convert to MIDI or audio with undoable clip removal");
         engine.setExternalChannel(track, 1);
         const auto midiPlan = engine.planExternalConversion(track, true);

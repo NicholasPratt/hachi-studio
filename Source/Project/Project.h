@@ -76,17 +76,17 @@ public:
     /** Exports the current block sequence as one undoable edit. Returns an error on failure. */
     juce::String exportDrumArrangement(int track, te::BeatPosition start);
     static juce::String drumPatternName(int slot) { return "Drum Pattern " + juce::String(slot + 1); }
-    static constexpr int kExternalPatternSlots = 8;
-    static constexpr int kExternalRest = -1;
-    struct ExternalPattern { juce::String name; double beats = 0.0; };
-    ExternalPattern getExternalPattern(int track, int slot, int channel = 0) const;
-    bool captureExternalPattern(int track, int slot, juce::int64 clipId);
-    std::vector<int> getExternalArrangement(int track, int channel = 0) const;
-    void setExternalArrangement(int track, const std::vector<int>&, int channel = 0);
-    juce::ValueTree copyExternalBlock(int track, int channel, int block) const;
-    juce::String pasteExternalBlock(int track, int channel, int index, const juce::ValueTree&);
-    juce::String exportExternalArrangement(int track, te::BeatPosition start);
-    juce::String exportAllExternalArrangements(int track, te::BeatPosition start);
+
+    /** An external MIDI track's channels as an Arrangement with one lane per channel: lane i
+        is MIDI channel i + 1. Empty (no lanes) for other tracks. Rebuilt with the arrangement. */
+    const Arrangement& getExternalLanes(int track) const;
+    /** Runs an edit on an external track's channel lanes as one undo step, like perform(). A
+        clip moved to another lane is moved to that channel and plays on it. */
+    bool performExternal(int track, const std::function<bool(Arrangement&)>& edit);
+    /** Adds an empty MIDI clip on one channel (1..16) of an external track. Returns its id, or 0. */
+    juce::int64 createExternalClip(int track, int channel, juce::int64 start, juce::int64 length);
+    /** Joins the clips on each channel lane into one clip, as one undo step. Returns the joined clips. */
+    std::set<juce::int64> joinExternalClips(int track, const std::set<juce::int64>& ids);
 
     // Clip operations on a selection, each one undo step.
     /** True if some track has two or more of these clips, so joinClips would do something. */
@@ -249,8 +249,10 @@ public:
     static inline const juce::Identifier keyRootID { "hachiKeyRoot" }, keyScaleID { "hachiKeyScale" };   // likewise
 
 private:
-    te::AudioTrack* externalArrangementLane(int track, int channel) const;
-    juce::String exportExternalArrangements(int track, te::BeatPosition, int channel);
+    void readClips(te::AudioTrack&, std::vector<Clip>& lane, juce::int64& maxId);
+    /** Writes the lanes back to the Edit: lane i to laneTrack(i), its MIDI clips on laneChannel(i) (0: unchanged). */
+    void writeLanes(const Arrangement&, const std::function<te::AudioTrack*(int)>& laneTrack,
+                    const std::function<int(int)>& laneChannel);
     te::MidiClip* insertDrumPattern(int track, int slot, const DrumPattern&, te::TimeRange);
     void writeDrumPattern(int slot, DrumPattern);   // inside an undo transaction
     /** Why this export can't go ahead, or an empty string. */
@@ -286,6 +288,7 @@ private:
     std::unique_ptr<te::Edit> edit;
     juce::ValueTree editState;
     Arrangement arrangement;
+    std::array<Arrangement, kNumTracks> externalLanes;   // set by rebuild(): 16 lanes for an external track, none otherwise
     juce::File folder;
     bool untitled = true;
     bool dirty = false;

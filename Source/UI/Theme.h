@@ -22,6 +22,12 @@ namespace Theme
     inline const juce::Colour monitor    { 0xff34c79a };
     inline const juce::Colour playhead   { 0xfff5f7fa };
 
+    /** A MIDI channel's colour (1..16), as the external arranger and track lanes show it. */
+    inline juce::Colour midiChannel(int channel)
+    {
+        return accent.withRotatedHue(static_cast<float>(channel - 1) / 16.0f);
+    }
+
     inline juce::Font heading(float size)
     {
         return juce::Font(juce::FontOptions(size, juce::Font::bold | juce::Font::italic));

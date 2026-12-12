@@ -8,6 +8,7 @@ namespace
         { Context::Global, "General" },
         { Context::Arrangement, "Arrangement" },
         { Context::PianoRoll, "Piano Roll" },
+        { Context::ExternalArranger, "External MIDI Arranger" },
         { Context::DrumEditor, "Drum Editor" },
         { Context::Songwriting, "Songwriting" }
     };

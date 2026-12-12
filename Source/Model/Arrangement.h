@@ -25,7 +25,13 @@ struct ClipboardClip
 */
 struct Arrangement
 {
-    std::array<std::vector<Clip>, kNumTracks> tracks;
+    Arrangement() = default;
+    /** An arrangement with this many lanes instead of one per track: an external MIDI
+        track's channels use one lane per channel. */
+    explicit Arrangement(int lanes) : tracks((size_t) juce::jmax(0, lanes)) {}
+
+    std::vector<std::vector<Clip>> tracks = std::vector<std::vector<Clip>>(kNumTracks);
+    int laneCount() const { return (int) tracks.size(); }
     juce::int64 nextClipId = 1;
 
     static constexpr juce::int64 kMinClipLength = 64;
@@ -54,6 +60,9 @@ struct Arrangement
         other kind (MIDI on audio, audio on MIDI), are left out. Returns the new clips' ids. */
     std::vector<juce::int64> pasteClips(const std::vector<ClipboardClip>& clips, int track, juce::int64 position,
                                         const std::array<bool, kNumTracks>& midiTracks);
+    /** The same without the track-kind check, for lanes that all hold the same kind of clip
+        (an external track's channels). Clips that would land past the last lane are left out. */
+    std::vector<juce::int64> pasteToLanes(const std::vector<ClipboardClip>& clips, int track, juce::int64 position);
 
     /** The end of the last copied clip, relative to the start of the copy. */
     static juce::int64 lengthOf(const std::vector<ClipboardClip>& clips);

@@ -30,13 +30,6 @@ namespace
     const juce::Identifier songTitleID { "hachiSongTitle" };
     const juce::Identifier drumPatternsID { "hachiDrumPatterns" };
     const juce::Identifier drumArrangementID { "hachiDrumArrangement" };
-    const juce::Identifier externalPatternsID { "hachiExternalPatterns" };
-    const juce::Identifier externalPatternID { "externalPattern" };
-    const juce::Identifier externalSequenceID { "sequence" };
-    const juce::Identifier externalRestID { "externalRest" };
-    const juce::Identifier patternSourceID { "sourcePattern" };
-    const juce::Identifier patternLengthID { "lengthBeats" };
-    const juce::Identifier patternOffsetID { "offsetBeats" };
     const juce::Identifier drumPatternID { "drumPattern" };
     const juce::Identifier drumSlotID { "slot" };
     const juce::Identifier drumStepsID { "steps" };
@@ -94,6 +87,8 @@ namespace
 
     bool sameClips(const Arrangement& a, const Arrangement& b)
     {
+        if (a.tracks.size() != b.tracks.size())
+            return false;
         for (size_t t = 0; t < a.tracks.size(); ++t)
         {
             if (a.tracks[t].size() != b.tracks[t].size())
@@ -182,6 +177,50 @@ void Project::setEdit(std::unique_ptr<te::Edit> newEdit, bool fresh)
         onChanged();
 }
 
+void Project::readClips(te::AudioTrack& track, std::vector<Clip>& lane, juce::int64& maxId)
+{
+    for (auto* teClip : track.getClips())
+    {
+        if (auto* midiClip = dynamic_cast<te::MidiClip*>(teClip))
+        {
+            const auto pos = midiClip->getPosition();
+            Clip c;
+            c.id = (juce::int64) midiClip->itemID.getRawID();
+            c.midi = true;
+            c.midiState = midiClip->state;
+            c.sourceLength = Clip::kMidiSourceLength;
+            c.start = engine.toSamples(pos.getStart());
+            c.length = engine.toSamples(pos.getLength());
+            c.sourceOffset = engine.toSamples(pos.getOffset());
+            lane.push_back(c);
+            maxId = juce::jmax(maxId, c.id);
+            continue;
+        }
+
+        auto* wave = dynamic_cast<te::WaveAudioClip*>(teClip);
+        if (wave == nullptr)
+            continue;
+
+        const auto pos = wave->getPosition();
+        Clip c;
+        c.id = (juce::int64) wave->itemID.getRawID();
+        c.file = wave->getOriginalFile();
+        for (auto take : wave->state.getChildWithName(AudioEngine::takeListID))
+            c.takes.add(te::SourceFileReference(*edit, take, AudioEngine::takePathID).getFile());
+        c.activeTake = juce::jmax(0, c.takes.indexOf(c.file));
+        c.sourceLength = fileLength(c.file);
+        c.start = engine.toSamples(pos.getStart());
+        c.length = engine.toSamples(pos.getLength());
+        c.sourceOffset = engine.toSamples(pos.getOffset());
+        c.fadeIn = engine.toSamples(wave->getFadeIn());
+        c.fadeOut = engine.toSamples(wave->getFadeOut());
+        c.gain = juce::Decibels::decibelsToGain(wave->getGainDB(), -100.0f);
+        lane.push_back(c);
+        maxId = juce::jmax(maxId, c.id);
+    }
+    std::sort(lane.begin(), lane.end(), [](const Clip& a, const Clip& b) { return a.start < b.start; });
+}
+
 void Project::rebuild()
 {
     if (edit == nullptr)
@@ -189,81 +228,62 @@ void Project::rebuild()
 
     Arrangement next;
     juce::int64 maxId = 0;
+    bool externalChanged = false;
 
     for (int t = 0; t < kNumTracks; ++t)
     {
-        auto* track = engine.getSequenceTrack(t);
-        if (track == nullptr)
-            continue;
+        if (auto* track = engine.getSequenceTrack(t))
+            readClips(*track, next.tracks[(size_t) t], maxId);
 
-        for (auto* teClip : track->getClips())
-        {
-            if (auto* midiClip = dynamic_cast<te::MidiClip*>(teClip))
-            {
-                const auto pos = midiClip->getPosition();
-                Clip c;
-                c.id = (juce::int64) midiClip->itemID.getRawID();
-                c.midi = true;
-                c.midiState = midiClip->state;
-                c.sourceLength = Clip::kMidiSourceLength;
-                c.start = engine.toSamples(pos.getStart());
-                c.length = engine.toSamples(pos.getLength());
-                c.sourceOffset = engine.toSamples(pos.getOffset());
-                next.tracks[(size_t) t].push_back(c);
-                maxId = juce::jmax(maxId, c.id);
-                continue;
-            }
-
-            auto* wave = dynamic_cast<te::WaveAudioClip*>(teClip);
-            if (wave == nullptr)
-                continue;
-
-            const auto pos = wave->getPosition();
-            Clip c;
-            c.id = (juce::int64) wave->itemID.getRawID();
-            c.file = wave->getOriginalFile();
-            for (auto take : wave->state.getChildWithName(AudioEngine::takeListID))
-                c.takes.add(te::SourceFileReference(*edit, take, AudioEngine::takePathID).getFile());
-            c.activeTake = juce::jmax(0, c.takes.indexOf(c.file));
-            c.sourceLength = fileLength(c.file);
-            c.start = engine.toSamples(pos.getStart());
-            c.length = engine.toSamples(pos.getLength());
-            c.sourceOffset = engine.toSamples(pos.getOffset());
-            c.fadeIn = engine.toSamples(wave->getFadeIn());
-            c.fadeOut = engine.toSamples(wave->getFadeOut());
-            c.gain = juce::Decibels::decibelsToGain(wave->getGainDB(), -100.0f);
-            next.tracks[(size_t) t].push_back(c);
-            maxId = juce::jmax(maxId, c.id);
-        }
-        std::sort(next.tracks[(size_t) t].begin(), next.tracks[(size_t) t].end(),
-                  [](const Clip& a, const Clip& b) { return a.start < b.start; });
+        // An external track's channels, each its own lane, for the external arranger and the
+        // overview in the track's lane.
+        Arrangement lanes(engine.isExternalTrack(t) ? AudioEngine::kExternalParts : 0);
+        juce::int64 laneMax = 0;
+        for (int ch = 1; ch <= lanes.laneCount(); ++ch)
+            if (auto* part = engine.getExternalPartTrack(t, ch))
+                readClips(*part, lanes.tracks[(size_t) ch - 1], laneMax);
+        lanes.nextClipId = laneMax + 1;
+        auto& cached = externalLanes[(size_t) t];
+        if (!sameClips(lanes, cached))
+            externalChanged = true;
+        cached = std::move(lanes);
     }
     // New clips made by Arrangement edits get ids above every clip in the Edit.
     next.nextClipId = maxId + 1;
 
-    if (!sameClips(next, arrangement))
+    if (!sameClips(next, arrangement) || externalChanged)
     {
         arrangement = std::move(next);
         if (onChanged && !settingUp)
             onChanged();
     }
-    arrangement.nextClipId = next.nextClipId;
+    arrangement.nextClipId = maxId + 1;
 }
 
 void Project::writeToEdit(const Arrangement& target)
 {
-    // Clips currently in the Edit, by id, with the track they are on.
+    writeLanes(target, [this](int t) { return engine.getSequenceTrack(t); },
+               [this](int t) { return engine.isExternalTrack(t) ? engine.getExternalChannel(t) : 0; });
+}
+
+void Project::writeLanes(const Arrangement& target, const std::function<te::AudioTrack*(int)>& laneTrack,
+                         const std::function<int(int)>& laneChannel)
+{
+    // Clips currently in the Edit, by id, with the lane they are on.
     std::map<juce::int64, std::pair<te::Clip*, int>> existing;
-    for (int t = 0; t < kNumTracks; ++t)
-        if (auto* track = engine.getSequenceTrack(t))
+    for (int t = 0; t < target.laneCount(); ++t)
+        if (auto* track = laneTrack(t))
             for (auto* c : track->getClips())
                 if (dynamic_cast<te::AudioClipBase*>(c) != nullptr || dynamic_cast<te::MidiClip*>(c) != nullptr)
                     existing[(juce::int64) c->itemID.getRawID()] = { c, t };
 
     std::set<juce::int64> kept;
-    for (int t = 0; t < kNumTracks; ++t)
+    for (int t = 0; t < target.laneCount(); ++t)
     {
-        auto* track = engine.getSequenceTrack(t);
+        auto* track = laneTrack(t);
+        if (track == nullptr)
+            continue;
+        const int channel = laneChannel(t);
         for (auto& c : target.tracks[(size_t) t])
         {
             const te::ClipPosition position { { engine.toTime(c.start), engine.toTime(c.end()) },
@@ -300,10 +320,11 @@ void Project::writeToEdit(const Arrangement& target)
                 clip = made.get();
             }
 
-            if (engine.isExternalTrack(t))
+            if (channel > 0)
                 if (auto* midi = dynamic_cast<te::MidiClip*>(clip))
                 {
-                    midi->setMidiChannel(te::MidiChannel::fromChannelOrZero(engine.getExternalChannel(t)));
+                    if (midi->getMidiChannel().getChannelNumber() != channel)
+                        midi->setMidiChannel(te::MidiChannel::fromChannelOrZero(channel));
                     midi->setMPEMode(false);
                 }
 
@@ -658,237 +679,99 @@ juce::String Project::exportDrumArrangement(int track, te::BeatPosition start)
     return {};
 }
 
-namespace
+const Arrangement& Project::getExternalLanes(int track) const
 {
-    juce::String encodeExternalBlocks(const std::vector<int>& sequence)
-    {
-        juce::String encoded;
-        for (int slot : sequence)
-            if (slot >= Project::kExternalRest && slot < Project::kExternalPatternSlots)
-                encoded << juce::String(slot + 1);
-        return encoded;
-    }
-
-    juce::String externalPatternSource(const juce::ValueTree& pattern)
-    {
-        return pattern.getProperty(patternSourceID, pattern.getChild(0)[te::IDs::id]).toString();
-    }
+    static const Arrangement none(0);
+    return juce::isPositiveAndBelow(track, kNumTracks) ? externalLanes[(size_t) track] : none;
 }
 
-te::AudioTrack* Project::externalArrangementLane(int track, int channel) const
+bool Project::performExternal(int track, const std::function<bool(Arrangement&)>& fn)
 {
-    return engine.isExternalTrack(track)
-        ? engine.getExternalPartTrack(track, channel == 0 ? engine.getExternalChannel(track) : channel) : nullptr;
-}
-
-Project::ExternalPattern Project::getExternalPattern(int track, int slot, int channel) const
-{
-    auto* lane = externalArrangementLane(track, channel);
-    if (lane == nullptr || !juce::isPositiveAndBelow(slot, kExternalPatternSlots))
-        return {};
-    const auto bank = lane->state.getChildWithName(externalPatternsID);
-    const auto pattern = bank.getChildWithProperty(drumSlotID, slot);
-    const auto state = pattern.getChild(0);
-    const auto beats = static_cast<double>(pattern[patternLengthID]);
-    return state.isValid() && std::isfinite(beats) && beats > 0
-        ? ExternalPattern { state[te::IDs::name].toString(), beats } : ExternalPattern {};
-}
-
-bool Project::captureExternalPattern(int track, int slot, juce::int64 clipId)
-{
-    if (!engine.isExternalTrack(track) || !juce::isPositiveAndBelow(slot, kExternalPatternSlots)
-        || engine.getState() == AudioEngine::State::Recording)
+    if (edit == nullptr || !engine.isExternalTrack(track) || engine.getState() == AudioEngine::State::Recording)
         return false;
-    auto* lane = engine.getSequenceTrack(track);
-    auto* clip = getMidiClip(clipId);
-    if (lane == nullptr || clip == nullptr || clip->getTrack() != lane)
+    Arrangement next = getExternalLanes(track);
+    if (next.laneCount() != AudioEngine::kExternalParts || !fn(next))
         return false;
 
-    const auto& tempo = edit->tempoSequence;
-    const auto position = clip->getPosition();
-    const auto length = tempo.toBeats(position.time).getLength();
-    if (length.inBeats() <= 0)
-        return false;
-    juce::ValueTree pattern(externalPatternID);
-    pattern.setProperty(drumSlotID, slot, nullptr);
-    pattern.setProperty(patternLengthID, length.inBeats(), nullptr);
-    pattern.setProperty(patternOffsetID, tempo.getBeatsPerSecondAt(position.getStart()) * position.getOffset().inSeconds(), nullptr);
-    auto state = clip->state.createCopy();
-    te::EditItemID::remapIDs(state, nullptr, *edit);
-    pattern.appendChild(state, nullptr);
-
-    auto& undo = edit->getUndoManager();
-    undo.beginNewTransaction("Capture external MIDI pattern");
-    auto bank = lane->state.getOrCreateChildWithName(externalPatternsID, &undo);
-    if (auto previous = bank.getChildWithProperty(drumSlotID, slot); previous.isValid())
-        bank.removeChild(previous, &undo);
-    bank.appendChild(pattern, &undo);
-    undo.beginNewTransaction();
+    auto& um = edit->getUndoManager();
+    um.beginNewTransaction("Edit MIDI channels");
+    writeLanes(next, [this, track](int lane) { return engine.getExternalPartTrack(track, lane + 1); },
+               [](int lane) { return lane + 1; });
+    um.beginNewTransaction();
+    dirty = true;
+    rebuild();
+    if (onChanged)
+        onChanged();
     return true;
 }
 
-std::vector<int> Project::getExternalArrangement(int track, int channel) const
+juce::int64 Project::createExternalClip(int track, int channel, juce::int64 start, juce::int64 length)
 {
-    std::vector<int> sequence;
-    auto* lane = externalArrangementLane(track, channel);
-    if (lane != nullptr)
-    {
-        const auto encoded = lane->state.getChildWithName(externalPatternsID)[externalSequenceID].toString();
-        for (auto digit : encoded)
-            if (digit >= '0' && digit < '1' + kExternalPatternSlots)
-                sequence.push_back(static_cast<int>(digit - '1'));
-    }
-    return sequence;
+    start = std::max<juce::int64>(0, start);
+    if (!performExternal(track, [&](Arrangement& a)
+        {
+            Clip c;
+            c.midi = true;
+            c.sourceLength = Clip::kMidiSourceLength;
+            c.start = start;
+            c.length = length;
+            return a.insertClip(channel - 1, c) != 0;
+        }))
+        return 0;
+
+    // The Edit gave the new clip its own id; it's the MIDI clip now at that position.
+    for (auto& c : getExternalLanes(track).tracks[(size_t) channel - 1])
+        if (std::abs(c.start - start) <= 1)
+            return c.id;
+    return 0;
 }
 
-void Project::setExternalArrangement(int track, const std::vector<int>& sequence, int channel)
+std::set<juce::int64> Project::joinExternalClips(int track, const std::set<juce::int64>& ids)
 {
-    auto* lane = externalArrangementLane(track, channel);
-    if (lane == nullptr || engine.getState() == AudioEngine::State::Recording)
-        return;
-    const auto encoded = encodeExternalBlocks(sequence);
-    auto state = lane->state;
-    if (state.getChildWithName(externalPatternsID)[externalSequenceID].toString() == encoded)
-        return;
-    auto& undo = edit->getUndoManager();
-    undo.beginNewTransaction("Edit external MIDI arrangement");
-    state.getOrCreateChildWithName(externalPatternsID, &undo).setProperty(externalSequenceID, encoded, &undo);
-    undo.beginNewTransaction();
-}
-
-juce::String Project::exportExternalArrangement(int track, te::BeatPosition start)
-{
-    return exportExternalArrangements(track, start, engine.getExternalChannel(track));
-}
-
-juce::String Project::exportAllExternalArrangements(int track, te::BeatPosition start)
-{
-    return exportExternalArrangements(track, start, 0);
-}
-
-juce::ValueTree Project::copyExternalBlock(int track, int channel, int block) const
-{
-    auto* lane = externalArrangementLane(track, channel);
-    const auto sequence = getExternalArrangement(track, channel);
-    if (lane == nullptr || !juce::isPositiveAndBelow(block, static_cast<int>(sequence.size())))
+    if (edit == nullptr || !engine.isExternalTrack(track) || engine.getState() == AudioEngine::State::Recording)
         return {};
-    const int slot = sequence[static_cast<size_t>(block)];
-    if (slot == kExternalRest)
-        return juce::ValueTree(externalRestID);
-    return lane->state.getChildWithName(externalPatternsID).getChildWithProperty(drumSlotID, slot).createCopy();
-}
-
-juce::String Project::pasteExternalBlock(int track, int channel, int index, const juce::ValueTree& clipboard)
-{
-    auto* lane = externalArrangementLane(track, channel);
-    if (lane == nullptr || engine.getState() == AudioEngine::State::Recording)
-        return "Choose an available MIDI channel and stop recording.";
-    if (!clipboard.hasType(externalRestID) && (!clipboard.hasType(externalPatternID) || !clipboard.getChild(0).isValid()))
-        return "Copy a block first.";
-
-    auto sequence = getExternalArrangement(track, channel);
-    auto bank = lane->state.getChildWithName(externalPatternsID);
-    int slot = kExternalRest;
-    juce::ValueTree copiedPattern;
-    if (clipboard.hasType(externalPatternID))
+    const auto& lanes = getExternalLanes(track);
+    std::map<int, juce::Array<te::MidiClip*>> groups;
+    std::map<int, juce::int64> starts;
+    for (int lane = 0; lane < lanes.laneCount(); ++lane)
     {
-        const auto source = externalPatternSource(clipboard);
-        std::array<bool, kExternalPatternSlots> occupied {};
-        for (const auto& pattern : bank)
-        {
-            const int current = pattern[drumSlotID];
-            if (!juce::isPositiveAndBelow(current, kExternalPatternSlots))
-                continue;
-            occupied[static_cast<size_t>(current)] = true;
-            if (source.isNotEmpty() && externalPatternSource(pattern) == source)
-                slot = current;
-        }
-        if (slot == kExternalRest)
-        {
-            const auto empty = std::find(occupied.begin(), occupied.end(), false);
-            if (empty == occupied.end())
-                return "MIDI " + juce::String(channel) + " has no free pattern slots.";
-            slot = static_cast<int>(empty - occupied.begin());
-            copiedPattern = clipboard.createCopy();
-            copiedPattern.setProperty(drumSlotID, slot, nullptr);
-            copiedPattern.setProperty(patternSourceID, source, nullptr);
-            auto state = copiedPattern.getChild(0);
-            te::EditItemID::remapIDs(state, nullptr, *edit);
-        }
+        juce::Array<te::MidiClip*> clips;
+        for (auto& c : lanes.tracks[(size_t) lane])   // sorted by start
+            if (ids.count(c.id) != 0)
+                if (auto* midi = getMidiClip(c.id))
+                {
+                    if (clips.isEmpty())
+                        starts[lane] = c.start;
+                    clips.add(midi);
+                }
+        if (clips.size() >= 2)
+            groups[lane] = clips;
     }
-    sequence.insert(sequence.begin() + juce::jlimit(0, static_cast<int>(sequence.size()), index), slot);
-    auto& undo = edit->getUndoManager();
-    undo.beginNewTransaction("Paste external MIDI block");
-    bank = lane->state.getOrCreateChildWithName(externalPatternsID, &undo);
-    if (copiedPattern.isValid())
-        bank.appendChild(copiedPattern, &undo);
-    bank.setProperty(externalSequenceID, encodeExternalBlocks(sequence), &undo);
-    undo.beginNewTransaction();
-    return {};
-}
+    if (groups.empty())
+        return {};
 
-juce::String Project::exportExternalArrangements(int track, te::BeatPosition start, int channel)
-{
-    if (!engine.isExternalTrack(track))
-        return "Choose an external instrument track.";
-    if (engine.getState() == AudioEngine::State::Recording)
-        return "Stop recording before exporting.";
-    const auto& tempo = edit->tempoSequence;
-    struct Placement { te::AudioTrack* lane; int channel; juce::ValueTree pattern; te::ClipPosition position; };
-    std::vector<Placement> placements;
-    for (int part = channel == 0 ? 1 : channel; part <= (channel == 0 ? AudioEngine::kExternalParts : channel); ++part)
-    {
-        auto* lane = externalArrangementLane(track, part);
-        if (lane == nullptr)
-            continue;
-        const auto bank = lane->state.getChildWithName(externalPatternsID);
-        const auto existing = lane->getClips();
-        auto cursor = start;
-        for (int slot : getExternalArrangement(track, part))
-        {
-            if (slot == kExternalRest)
-            {
-                cursor = cursor + te::BeatDuration::fromBeats(1);
-                continue;
-            }
-            const auto pattern = bank.getChildWithProperty(drumSlotID, slot);
-            const auto length = static_cast<double>(pattern[patternLengthID]);
-            if (!pattern.getChild(0).isValid() || !std::isfinite(length) || length <= 0)
-                return "MIDI " + juce::String(part) + " has an empty pattern " + juce::String(slot + 1) + ".";
-            const auto end = cursor + te::BeatDuration::fromBeats(length);
-            const te::TimeRange range { tempo.toTime(cursor), tempo.toTime(end) };
-            if (range.isEmpty() || range.getStart() < te::TimePosition() || range.getEnd() > te::Edit::getMaximumEditEnd()
-                || std::any_of(existing.begin(), existing.end(), [&](auto* clip) { return clip->getPosition().time.overlaps(range); }))
-                return "MIDI " + juce::String(part) + " needs an empty span at the Arrange playhead.";
-            const auto offset = te::TimeDuration::fromSeconds(static_cast<double>(pattern[patternOffsetID])
-                                                             / tempo.getBeatsPerSecondAt(range.getStart()));
-            placements.push_back({ lane, part, pattern.getChild(0), { range, offset } });
-            cursor = end;
-        }
-    }
-    if (placements.empty())
-        return "Add a pattern block before exporting.";
-
-    auto& undo = edit->getUndoManager();
-    undo.beginNewTransaction("Export external MIDI arrangement");
-    for (const auto& [lane, part, pattern, position] : placements)
-    {
-        auto state = pattern.createCopy();
-        te::EditItemID::remapIDs(state, nullptr, *edit);
-        auto* clip = dynamic_cast<te::MidiClip*>(lane->insertClipWithState(state, state[te::IDs::name].toString(),
-                                                                         te::TrackItem::Type::midi, position, false, false));
-        if (clip == nullptr)
-        {
-            undo.undoCurrentTransactionOnly();
-            undo.beginNewTransaction();
-            return "Could not create the MIDI clips.";
-        }
-        if (clip->getMidiChannel().getChannelNumber() != part)
-            clip->setMidiChannel(te::MidiChannel::fromChannelOrZero(part));
-    }
-    undo.beginNewTransaction();
+    auto& um = edit->getUndoManager();
+    um.beginNewTransaction("Join");
+    for (auto& [lane, clips] : groups)
+        te::mergeMidiClips(clips, nullptr);
+    dirty = true;
     rebuild();
-    return {};
+
+    // The joined clip plays on its lane's channel, whatever the first clip's state said.
+    std::set<juce::int64> joined;
+    for (auto& [lane, start] : starts)
+        if (groups.count(lane) != 0)
+            for (auto& c : getExternalLanes(track).tracks[(size_t) lane])
+                if (c.start == start)
+                {
+                    joined.insert(c.id);
+                    if (auto* midi = getMidiClip(c.id); midi != nullptr && midi->getMidiChannel().getChannelNumber() != lane + 1)
+                        midi->setMidiChannel(te::MidiChannel::fromChannelOrZero(lane + 1));
+                }
+    um.beginNewTransaction();
+    if (onChanged)
+        onChanged();
+    return joined;
 }
 
 te::MidiClip* Project::getMidiClip(juce::int64 clipId) const

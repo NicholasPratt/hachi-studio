@@ -5,7 +5,7 @@
 
 const Clip* Arrangement::findClip(juce::int64 id, int* trackOut) const
 {
-    for (int t = 0; t < kNumTracks; ++t)
+    for (int t = 0; t < laneCount(); ++t)
         for (auto& c : tracks[(size_t) t])
             if (c.id == id)
             {
@@ -58,7 +58,7 @@ void Arrangement::clampFades(Clip& c)
 
 void Arrangement::clearRange(int track, juce::int64 a, juce::int64 b)
 {
-    if (track < 0 || track >= kNumTracks || b <= a)
+    if (track < 0 || track >= laneCount() || b <= a)
         return;
 
     auto& lane = tracks[(size_t) track];
@@ -102,7 +102,7 @@ void Arrangement::clearRange(int track, juce::int64 a, juce::int64 b)
 
 juce::int64 Arrangement::insertClip(int track, Clip clip)
 {
-    if (track < 0 || track >= kNumTracks || clip.length <= 0 || clip.sourceLength <= 0)
+    if (track < 0 || track >= laneCount() || clip.length <= 0 || clip.sourceLength <= 0)
         return 0;
 
     if (clip.id == 0)
@@ -135,7 +135,7 @@ bool Arrangement::moveClip(juce::int64 id, int newTrack, juce::int64 newStart)
 {
     int oldTrack = -1;
     auto* c = findClip(id, &oldTrack);
-    if (c == nullptr || newTrack < 0 || newTrack >= kNumTracks)
+    if (c == nullptr || newTrack < 0 || newTrack >= laneCount())
         return false;
 
     newStart = std::max<juce::int64>(0, newStart);
@@ -273,9 +273,9 @@ std::vector<ClipboardClip> Arrangement::copyClips(const std::set<juce::int64>& i
 {
     std::vector<ClipboardClip> out;
     juce::int64 first = std::numeric_limits<juce::int64>::max();
-    int top = kNumTracks;
+    int top = laneCount();
 
-    for (int t = 0; t < kNumTracks; ++t)
+    for (int t = 0; t < laneCount(); ++t)
         for (auto& c : tracks[(size_t) t])
             if (ids.count(c.id) != 0)
             {
@@ -299,11 +299,23 @@ std::vector<ClipboardClip> Arrangement::copyClips(const std::set<juce::int64>& i
 std::vector<juce::int64> Arrangement::pasteClips(const std::vector<ClipboardClip>& clips, int track, juce::int64 position,
                                                  const std::array<bool, kNumTracks>& midiTracks)
 {
+    std::vector<ClipboardClip> fitting;
+    for (auto& c : clips)
+    {
+        const int t = track + c.trackOffset;
+        if (t >= 0 && t < kNumTracks && midiTracks[(size_t) t] == c.clip.midi)
+            fitting.push_back(c);
+    }
+    return pasteToLanes(fitting, track, position);
+}
+
+std::vector<juce::int64> Arrangement::pasteToLanes(const std::vector<ClipboardClip>& clips, int track, juce::int64 position)
+{
     std::vector<juce::int64> ids;
     for (auto& c : clips)
     {
         const int t = track + c.trackOffset;
-        if (t < 0 || t >= kNumTracks || midiTracks[(size_t) t] != c.clip.midi)
+        if (t < 0 || t >= laneCount())
             continue;
 
         auto clip = c.clip;

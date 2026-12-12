@@ -44,8 +44,10 @@ public:
     std::function<void()> onClose;
     std::function<void()> onExternalPageChanged;
     bool isExternalArrangerVisible() const { return externalTrack >= 0 && externalPage == 3; }
-    bool hasSelectedBlock() const { return externalArranger != nullptr && externalArranger->hasSelectedBlock(); }
-    bool canPasteBlock() const { return externalArranger != nullptr && externalArranger->canPasteBlock(); }
+    /** The external track's channel arranger while it's showing, else nullptr. */
+    ExternalArranger* getExternalArranger() const { return isExternalArrangerVisible() ? externalArranger.get() : nullptr; }
+    /** The arrangement's view, whose snap setting the channel arranger follows. */
+    void setArrangeView(const TimelineView* view) { arrangeView = view; }
     /** Opens the drum editor instead. The button for it shows while canShowDrums says so. */
     std::function<void(juce::int64)> onShowDrums;
     std::function<bool(juce::int64)> canShowDrums;
@@ -159,12 +161,11 @@ private:
     juce::int64 externalAnchor = 0;
     juce::ComboBox partSelector, clipSelector;
     juce::TextButton notesPage { "Notes & CC" }, patchesPage { "Patches" },
-                     mixerPage { "MIDI Mixer" }, arrangerPage { "Arranger" }, addPartClip { "Add Clip" },
-                     capturePattern { "Capture Clip..." };
+                     mixerPage { "MIDI Mixer" }, arrangerPage { "Arranger" }, addPartClip { "Add Clip" };
     std::vector<juce::int64> partClips;
     std::unique_ptr<ExternalMidiPanel> externalPanel;
     std::unique_ptr<ExternalArranger> externalArranger;
-    void showExternalPatternSlots();
+    const TimelineView* arrangeView = nullptr;
 
     // Vertical layout: the notes shown, top to bottom (all 128, or with Fold only those in the
     // scale and any the clip uses), the first one visible, and how tall each row is.

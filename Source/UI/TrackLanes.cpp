@@ -148,6 +148,26 @@ void TrackLanes::paint(juce::Graphics& g)
         g.drawVerticalLine((int) r.getRight(), 0.0f, contentBottom);
     }
 
+    // An external track's channels: every channel's clips as a thin stripe in its colour, so
+    // the lane shows the whole part; the selected channel's clips are drawn over them to edit.
+    for (int t = 0; t < kNumTracks; ++t)
+        if (engine.isExternalTrack(t))
+        {
+            const auto& channels = project.getExternalLanes(t);
+            const float top = (float) (trackTop(t) - scrollY) + 3.0f, height = (float) rowHeight - 6.0f;
+            const float stripe = height / (float) juce::jmax(1, channels.laneCount());
+            for (int lane = 0; lane < channels.laneCount(); ++lane)
+                for (auto& c : channels.tracks[(size_t) lane])
+                {
+                    const float x0 = view.xFor(c.start), x1 = view.xFor(c.end());
+                    if (x1 < 0.0f || x0 > width)
+                        continue;
+                    g.setColour(Theme::midiChannel(lane + 1).withAlpha(0.55f));
+                    g.fillRect(juce::Rectangle<float>(x0, top + (float) lane * stripe, juce::jmax(1.0f, x1 - x0),
+                                                      juce::jmax(1.0f, stripe - 0.5f)));
+                }
+        }
+
     // Clips
     for (int t = 0; t < kNumTracks; ++t)
         for (auto& c : arr.tracks[(size_t) t])
