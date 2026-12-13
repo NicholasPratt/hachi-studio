@@ -2089,6 +2089,47 @@ public:
             {
                 mixer->onClick();
                 expect(roll.createComponentSnapshot(roll.getLocalBounds()).isValid());
+                // The global CC switch keeps all channel meters live in both layouts.
+                juce::TextButton* cc = nullptr;
+                int meters = 0, controllers = 0, faders = 0;
+                const auto inspect = [&](auto&& visit, juce::Component& parent) -> void
+                {
+                    for (auto* child : parent.getChildren())
+                    {
+                        if (!child->isVisible())
+                            continue;
+                        if (auto* button = dynamic_cast<juce::TextButton*>(child); button && button->getButtonText() == "CC")
+                            cc = button;
+                        if (child->getName() == "MIDI velocity" && !child->getBounds().isEmpty())
+                            ++meters;
+                        if (auto* slider = dynamic_cast<juce::Slider*>(child))
+                        {
+                            if (slider->getMinimum() == -1 && slider->getMaximum() == 127)
+                                ++controllers;
+                            if (slider->getSliderStyle() == juce::Slider::LinearVertical)
+                                ++faders;
+                        }
+                        visit(visit, *child);
+                    }
+                };
+                const auto checkView = [&](bool showingCC)
+                {
+                    meters = controllers = faders = 0;
+                    inspect(inspect, roll);
+                    expectEquals(meters, 16);
+                    expectEquals(controllers, showingCC ? 112 : 0);
+                    expectEquals(faders, showingCC ? 0 : 16);
+                };
+                checkView(false);
+                expect(cc != nullptr);
+                if (cc != nullptr)
+                {
+                    cc->setToggleState(true, juce::sendNotificationSync);
+                    checkView(true);
+                    expect(roll.createComponentSnapshot(roll.getLocalBounds()).isValid());
+                    cc->setToggleState(false, juce::sendNotificationSync);
+                    checkView(false);
+                }
                 patches->onClick();
                 expect(roll.createComponentSnapshot(roll.getLocalBounds()).isValid());
             }
@@ -2125,6 +2166,9 @@ public:
                     expectEquals(engine.getExternalChannel(track), 8);
                     click(*channels, channels->armButton(3).getCentre());
                     expect(engine.getExternalPart(track, 3).armed, "R arms channel 3");
+                    expect(engine.audioTracksArmedWithMidi().isEmpty(), "MIDI alone needs no warning");
+                    engine.getTrack(0).armed = true;
+                    expectEquals(engine.audioTracksArmedWithMidi().size(), 1, "unselected armed channel and audio");
                     expectEquals(engine.getExternalChannel(track), 8);
                     click(*channels, channels->armButton(5).getCentre());
                     expect(engine.getExternalPart(track, 3).armed && engine.getExternalPart(track, 5).armed,
@@ -2132,6 +2176,9 @@ public:
                     click(*channels, channels->armButton(3).getCentre());
                     click(*channels, channels->armButton(5).getCentre());
                     expect(!engine.getExternalPart(track, 3).armed && !engine.getExternalPart(track, 5).armed);
+
+                    expect(engine.audioTracksArmedWithMidi().isEmpty(), "audio alone needs no warning");
+                    engine.getTrack(0).armed = false;
 
                     // Both channels' clips are there, each on its own lane.
                     int lane = -1;
@@ -2259,6 +2306,7 @@ public:
         settings.controls.lsb = 11;
         settings.controls.program = 42;
         settings.controls.volume = 82;
+        settings.controls.extras[3] = 37;   // cutoff
         engine.setExternalPart(track, 6, settings);
         engine.setExternalChannel(track, 6);
         juce::MessageManager::getInstance()->runDispatchLoopUntil(300);
@@ -2368,6 +2416,8 @@ public:
         expect(engine.recordsByIncomingChannel(track));
         expectEquals(engine.getExternalPart(track, 6).controls.program, 42);
         expectEquals(engine.getExternalPart(track, 6).controls.volume, 82);
+        expectEquals(engine.getExternalPart(track, 6).controls.extras[3], 37);
+        expectEquals(engine.getExternalPart(track, 6).controls.extras[0], -1, "an untouched controller stays unsent");
         expect(project.getMidiClip(firstId) != nullptr && project.getMidiClip(secondId) != nullptr);
         engine.setExternalChannel(track, 1);
         project.refreshExternalParts();
@@ -2675,6 +2725,108 @@ public:
 
 static RecordingWriterTests recordingWriterTests;
 static RecordingPreviewTests recordingPreviewTests;
+class OverwriteTakeTests : public juce::UnitTest
+{
+public:
+    OverwriteTakeTests() : UnitTest("Overwrite takes", "hachi") {}
+    void runTest() override
+    {
+        beginTest("Overwriting a trimmed recording keeps the correct source times and both files");
+        auto dir = juce::File::createTempFile("overwrites");
+        dir.createDirectory();
+        {
+            AudioEngine engine;
+            Project project(engine);
+            const int sr = (int) engine.getSampleRate();
+            juce::String setupError;
+            expect(project.saveAs(dir.getChildFile("Original"), setupError), setupError);
+            auto old = writeWav(dir.getChildFile("old.wav"), sr, sr * 6, 0.25f);
+            auto fresh = writeWav(dir.getChildFile("new.wav"), sr, sr * 5, 0.75f);
+            auto* track = engine.getAudioTrack(0);
+            auto time = [](double s) { return te::TimePosition::fromSeconds(s); };
+            auto first = track->insertWaveClip("old", old, {{time(1), time(4)}, engine.toDuration(sr)}, false);
+            engine.capturePreviousTakes(*track);
+            auto wave = track->insertWaveClip("new", fresh, {{time(2), time(7)}, {}}, true);
+            engine.preservePreviousTakes(*wave);
+            const auto id = (juce::int64) wave->itemID.getRawID();
+            project.chooseTake(id, 1);
+            auto find = [&] { return project.getArrangement().findClip(id); };
+            expect(find() != nullptr);
+            if (find() == nullptr) return;
+            expect(find()->file == old);
+            expectEquals(find()->sourceOffset, (juce::int64) sr * 2);
+            expectEquals(find()->length, (juce::int64) sr * 2);
+            expect(project.undo());
+            expect(find()->file == fresh && find()->sourceOffset == 0);
+            project.chooseTake(id, 1);
+            juce::String error;
+            auto song = dir.getChildFile("Song");
+            expect(project.saveAs(song, error), error);
+            first = nullptr;
+            wave = nullptr;
+            expect(project.load(song, error), error);
+            if (find() == nullptr) { expect(false); return; }
+            expectEquals(find()->activeTake, 1);
+            project.chooseTake(id, 0);
+            expectEquals(find()->sourceOffset, (juce::int64) 0);
+            project.chooseTake(id, 1);
+            expectEquals(find()->sourceOffset, (juce::int64) sr * 2);
+
+            beginTest("History matches the precise track and time after deletion and Save As");
+            expect(project.takesAt(0, 3 * sr).empty(), "attached takes are already in the clip picker");
+            expect(project.perform([&](Arrangement& a) { return a.removeClip(id); }));
+            auto copy = dir.getChildFile("Copy");
+            expect(project.saveAs(copy, error), error);
+            expect(project.load(copy, error), error);
+            auto matches = project.takesAt(0, 3 * sr);
+            expectEquals((int) matches.size(), 2);
+            expect(project.takesAt(1, 3 * sr).empty());
+            expect(project.takesAt(0, 2 * sr - 1).empty());
+            expect(project.takesAt(0, 4 * sr).empty());
+            bool restored = false;
+            for (const auto& take : matches)
+            {
+                expect(take.file.isAChildOf(copy));
+                expectEquals(take.start, (juce::int64) sr * 2);
+                expectEquals(take.length, (juce::int64) sr * 2);
+                if (take.sourceOffset != 2 * sr)
+                    continue;
+                restored = true;
+                expect(!project.restoreTake(1, 3 * sr, take));
+                expect(project.restoreTake(0, 3 * sr, take));
+                expectEquals((int) project.takesAt(0, 3 * sr).size(), 1);
+                expect(project.undo());
+                expectEquals((int) project.takesAt(0, 3 * sr).size(), 2);
+            }
+            expect(restored, "the old recording retained its source offset");
+
+            beginTest("Restore inside an occupied clip keeps adjacent audio and the displaced take");
+            auto other = writeWav(dir.getChildFile("other.wav"), sr, sr, 0.5f);
+            expect(project.importAudio(other, 0, 3 * sr, error), error);
+            const auto choices = project.takesAt(0, 3 * sr);
+            expectEquals((int) choices.size(), 2);
+            if (!choices.empty())
+            {
+                expectEquals(choices.front().start, (juce::int64) 3 * sr);
+                expectEquals(choices.front().length, (juce::int64) sr);
+                expect(project.restoreTake(0, 3 * sr, choices.front()));
+                const auto& lane = project.getArrangement().tracks[0];
+                expectEquals((int) lane.size(), 3);
+                if (lane.size() == 3)
+                {
+                    expectEquals(lane[1].takes.size(), 2);
+                    expectEquals(lane[2].start, (juce::int64) 4 * sr);
+                    expectEquals(lane[2].sourceOffset, (juce::int64) 2 * sr);
+                }
+                expect(project.undo());
+                expectEquals((int) project.takesAt(0, 3 * sr).size(), 2);
+            }
+        }
+        dir.deleteRecursively();
+    }
+};
+static OverwriteTakeTests overwriteTakeTests;
+
 class SongwritingTests : public juce::UnitTest
 {
 public:
@@ -2782,6 +2934,66 @@ public:
             expect(project.save(error), error);
             expect(project.load(song, error), error);
             expectEquals(project.getEdit().getArrangerTrack()->getClips().getFirst()->getName(), juce::String("Verse"));
+
+            beginTest("A copied section inserts or pastes anywhere, cutting the clips at its edges");
+            sections = project.getEdit().getArrangerTrack();
+            te::ArrangerClip* verse = nullptr;
+            for (auto* label : sections->getClips())
+                if (label->getName() == "Verse")
+                    verse = dynamic_cast<te::ArrangerClip*>(label);
+            expect(verse != nullptr);
+            if (verse == nullptr) return;
+            const auto copy = project.copySection(*verse);   // 1 s to 3 s: part of the 0-5 s wave, the 1-2 s MIDI clip
+            expectEquals((int) copy->clips.size(), 2);
+            expectEquals(project.getArrangement().tracks[1].front().start, (juce::int64) sr);
+
+            project.pasteSection(*copy, time(6), true);
+            const auto& audio = project.getArrangement().tracks[0];
+            expectEquals((int) audio.size(), 2);
+            if (audio.size() == 2)
+            {
+                expectEquals(audio[1].start, (juce::int64) sr * 6);
+                expectEquals(audio[1].end(), (juce::int64) sr * 8);
+                expectEquals(audio[1].sourceOffset, (juce::int64) sr, "the copy starts where the section did in the audio");
+            }
+            const auto& notes = project.getArrangement().tracks[1];
+            expectEquals((int) notes.size(), 2);
+            if (notes.size() == 2)
+                expectEquals(notes[1].start, (juce::int64) sr * 6);
+            expectEquals(sections->getClips().size(), 3);
+            expect(project.undo(), "one undo step");
+            expectEquals((int) project.getArrangement().tracks[0].size(), 1);
+            expectEquals(sections->getClips().size(), 2);
+
+            // Inserting inside the wave splits it and moves the rest later.
+            project.pasteSection(*copy, time(4), true);
+            expectEquals((int) audio.size(), 3);
+            if (audio.size() == 3)
+            {
+                expectEquals(audio[0].end(), (juce::int64) sr * 4);
+                expectEquals(audio[1].start, (juce::int64) sr * 4);
+                expectEquals(audio[1].sourceOffset, (juce::int64) sr);
+                expectEquals(audio[2].start, (juce::int64) sr * 6);
+                expectEquals(audio[2].sourceOffset, (juce::int64) sr * 4);
+            }
+            expect(project.undo());
+
+            // Pasting over the chorus replaces its clips and its label.
+            project.pasteSection(*copy, time(3), false);
+            expectEquals((int) audio.size(), 2);
+            if (audio.size() == 2)
+            {
+                expectEquals(audio[0].end(), (juce::int64) sr * 3);
+                expectEquals(audio[1].start, (juce::int64) sr * 3);
+                expectEquals(audio[1].end(), (juce::int64) sr * 5);
+                expectEquals(audio[1].sourceOffset, (juce::int64) sr);
+            }
+            int verses = 0;
+            for (auto* label : sections->getClips())
+                verses += label->getName() == "Verse" ? 1 : 0;
+            expectEquals(sections->getClips().size(), 2);
+            expectEquals(verses, 2);
+            expect(project.undo());
         }
         dir.deleteRecursively();
         beginTest("Chord and lyric entries follow beats, copy with sections, and survive reopening");

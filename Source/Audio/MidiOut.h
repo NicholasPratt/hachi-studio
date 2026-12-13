@@ -97,11 +97,20 @@ public:
     /** Points the plugin at the sender port for deviceName. Message thread. */
     void connect(MidiOutSender&, int port);
 
+    /** Controllers a part can send besides volume, pan and expression, in the mixer's order. */
+    struct ExtraControl { int cc; const char* caption; const char* name; };
+    static constexpr std::array<ExtraControl, 7> extraControls { {
+        { 91, "REV", "Reverb send" }, { 93, "CHO", "Chorus send" }, { 94, "VAR", "Variation (DSP) send" },
+        { 74, "CUT", "Filter cutoff" }, { 71, "RES", "Filter resonance" },
+        { 73, "ATK", "Attack time" }, { 72, "REL", "Release time" } } };
+
     struct Part
     {
         int msb = 0, lsb = 0, program = 0;
         int volume = 100, pan = 64, expression = 127;
         bool sendPatch = false, muted = false;
+        /** Values for extraControls, 0..127, or -1 to leave the instrument's own setting alone. */
+        std::array<int, extraControls.size()> extras { -1, -1, -1, -1, -1, -1, -1 };
     };
     void setParts(const std::array<Part, 16>*);
     void releasePart(int channel);
@@ -115,6 +124,9 @@ private:
     bool wasPlaying = false;
     std::array<std::atomic<uint64_t>, 16> parts {};
     std::array<uint64_t, 16> sentParts {};
+    // Each part's extras, 8 bits apiece: value + 1, or 0 when not sent.
+    std::array<std::atomic<uint64_t>, 16> extraParts {};
+    std::array<uint64_t, 16> sentExtras {};
     std::array<std::atomic<float>, 16> activity {};
     std::atomic<unsigned> connectionRevision { 0 };
     unsigned sentRevision = 0;

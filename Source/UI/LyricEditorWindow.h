@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ApplianceWindow.h"
 #include "../Project/Project.h"
 
 struct LyricLineDrag final : juce::ReferenceCountedObject
@@ -20,5 +21,6 @@ public:
     void visibilityChanged() override;
 
 private:
+    ApplianceWindowLayer layer;
     LyricEditor* editor = nullptr; // owned by the window's content
 };

@@ -147,6 +147,13 @@ TrackHeader::TrackHeader(AudioEngine& e, Project& pr, int trackIndex)
     pan.onDragEnd = [this] { project.markDirty(); };
     addAndMakeVisible(pan);
 
+    midiMixer.setTooltip("Open this external instrument's MIDI mixer: volume, pan and sends for each channel");
+    midiMixer.onClick = [this] { if (onOpenExternal) onOpenExternal(ExternalPage::Mixer); };
+    midiArranger.setTooltip("Open this external instrument's arranger: every channel's clips");
+    midiArranger.onClick = [this] { if (onOpenExternal) onOpenExternal(ExternalPage::Arranger); };
+    addChildComponent(midiMixer);
+    addChildComponent(midiArranger);
+
     addAndMakeVisible(meter);
     refresh();
 }
@@ -189,7 +196,7 @@ void TrackHeader::showTrackMenu()
             safe->project.refreshExternalParts();
             safe->updateKind();
             if (safe->engine.isExternalTrack(safe->index) && safe->onOpenExternal)
-                safe->onOpenExternal();
+                safe->onOpenExternal(ExternalPage::Notes);
         }
         else if (result == 1 || result == 2)
         {
@@ -366,7 +373,7 @@ void TrackHeader::showInstrumentMenu()
         if (result == -6)
         {
             if (safe->onOpenExternal)
-                safe->onOpenExternal();
+                safe->onOpenExternal(ExternalPage::Notes);
             return;
         }
         if (result > kExternalPart && result <= kExternalPart + AudioEngine::kExternalParts)
@@ -565,6 +572,10 @@ void TrackHeader::updateKind()
 
     input.setVisible(!midi);
     instrument.setVisible(midi);
+    volume.setVisible(!external);
+    pan.setVisible(!external);
+    midiMixer.setVisible(external);
+    midiArranger.setVisible(external);
     // A track that only plays hardware shows where it goes.
     const auto shown = routing.output.isNotEmpty() && (routing.replaceInstrument || instName.isEmpty())
                            ? juce::String::fromUTF8("\xe2\x86\x92 ") + routing.output
@@ -666,9 +677,13 @@ void TrackHeader::resized()
     instrument.setBounds(input.getBounds());
 
     auto row3 = nextRow(18);
+    auto buttons = row3;
     pan.setBounds(row3.removeFromRight(20));
     row3.removeFromRight(4);
     volume.setBounds(row3);
+    midiMixer.setBounds(buttons.removeFromLeft((buttons.getWidth() - 4) / 2));
+    buttons.removeFromLeft(4);
+    midiArranger.setBounds(buttons);
 
     meter.setBounds(row3.isEmpty() ? juce::Rectangle<int>() : r.withTrimmedTop(2).withHeight(4));
 }

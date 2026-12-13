@@ -35,7 +35,8 @@ public:
 
     /** Shows this clip (an Arrangement clip id). */
     void setClip(juce::int64 clipId);
-    void setExternalTrack(int track);
+    /** Opens an external track's sequencer on one of its pages (0 notes, 1 patches, 2 mixer, 3 arranger). */
+    void setExternalTrack(int track, int page = 0);
     juce::int64 getClipId() const { return clipId; }
 
     /** Call after the project changes: closes if the clip has gone. */

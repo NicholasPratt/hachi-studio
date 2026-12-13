@@ -148,14 +148,18 @@ void MidiOutPlugin::setParts(const std::array<Part, 16>* settings)
 {
     for (size_t i = 0; i < parts.size(); ++i)
     {
-        uint64_t packed = 0;
+        uint64_t packed = 0, extras = 0;
         if (settings != nullptr)
         {
             const auto& part = (*settings)[i];
+            for (size_t c = 0; c < extraControls.size(); ++c)
+                if (const int amount = part.extras[c]; amount >= 0)
+                    extras |= (uint64_t) (juce::jmin(amount, 127) + 1) << (8 * c);
             packed = (uint64_t) part.msb | ((uint64_t) part.lsb << 7) | ((uint64_t) part.program << 14)
                    | ((uint64_t) part.volume << 21) | ((uint64_t) part.pan << 28) | ((uint64_t) part.expression << 35)
                    | ((uint64_t) part.sendPatch << 42) | ((uint64_t) part.muted << 43) | (uint64_t { 1 } << 44);
         }
+        extraParts[i].store(extras, std::memory_order_relaxed);
         parts[i].store(packed, std::memory_order_relaxed);
     }
 }
@@ -175,6 +179,7 @@ void MidiOutPlugin::initialise(const te::PluginInitialisationInfo&)
 {
     wasPlaying = false;
     sentParts.fill(0);
+    sentExtras.fill(0);
 }
 
 void MidiOutPlugin::deinitialise()
@@ -225,8 +230,11 @@ void MidiOutPlugin::applyToBuffer(const te::PluginRenderContext& fc)
     {
         const auto current = parts[i].load(std::memory_order_relaxed);
         const auto previous = sentParts[i];
+        const auto extras = extraParts[i].load(std::memory_order_relaxed);
+        const auto previousExtras = sentExtras[i];
         sentParts[i] = current;
-        if (current == 0 || (!resend && current == previous))
+        sentExtras[i] = extras;
+        if (current == 0 || (!resend && current == previous && extras == previousExtras))
             continue;
         const int channel = (int) i + 1;
         const auto cc = [&](int number, int amount)
@@ -249,6 +257,13 @@ void MidiOutPlugin::applyToBuffer(const te::PluginRenderContext& fc)
         if (first || value(current, 21) != value(previous, 21)) cc(7, value(current, 21));
         if (first || value(current, 28) != value(previous, 28)) cc(10, value(current, 28));
         if (first || value(current, 35) != value(previous, 35)) cc(11, value(current, 35));
+        for (size_t c = 0; c < extraControls.size(); ++c)
+        {
+            const auto shift = 8 * c;
+            const int amount = (int) ((extras >> shift) & 255u);
+            if (amount > 0 && (first || amount != (int) ((previousExtras >> shift) & 255u)))
+                cc(extraControls[c].cc, amount - 1);
+        }
     }
 
     for (auto& m : midi)

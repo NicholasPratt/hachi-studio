@@ -117,21 +117,35 @@ void Ruler::paint(juce::Graphics& g)
     g.fillRect(sectionStrip);
     g.setFont(Theme::font(12.0f, true));
     auto* sections = project.getEdit().getArrangerTrack();
-    if (sections == nullptr || sections->getClips().isEmpty())
+    if (sections != nullptr)
+        for (auto* clip : sections->getClips())
+        {
+            auto range = clip->getPosition().time;
+            auto area = sectionStrip.withX(view.xFor(engine.toSamples(range.getStart())))
+                                    .withRight(view.xFor(engine.toSamples(range.getEnd()))).reduced(1, 1);
+            const bool isSelected = clip->itemID == selectedSection;
+            g.setColour(Theme::accent.withAlpha(isSelected ? 0.7f : 0.35f));
+            g.fillRoundedRectangle(area, 3);
+            if (isSelected)
+            {
+                g.setColour(Theme::text);
+                g.drawRoundedRectangle(area.reduced(0.5f), 3, 1.0f);
+            }
+            g.setColour(Theme::text);
+            g.drawText(clip->getName(), area.getIntersection(sectionStrip).reduced(4, 0), juce::Justification::centredLeft);
+        }
+    if (const auto button = nameButtonBounds(); !button.isEmpty())
+    {
+        const bool hover = isMouseOver() && button.contains(getMouseXYRelative().toFloat());
+        g.setColour(Theme::accent.withAlpha(hover ? 0.45f : 0.2f));
+        g.fillRoundedRectangle(button, 3);
+        g.setColour(hover ? Theme::text : Theme::textDim);
+        g.drawText("+ Name selected range", button.reduced(5, 0), juce::Justification::centredLeft, true);
+    }
+    else if (sections == nullptr || sections->getClips().isEmpty())
     {
         g.setColour(Theme::textDim);
-        g.drawText(engine.hasRange() ? "+ Name selected range" : "Drag a range above to name a section",
-                   sectionStrip.reduced(5, 0), juce::Justification::centredLeft);
-    }
-    else for (auto* clip : sections->getClips())
-    {
-        auto range = clip->getPosition().time;
-        auto area = sectionStrip.withX(view.xFor(engine.toSamples(range.getStart())))
-                                .withRight(view.xFor(engine.toSamples(range.getEnd()))).reduced(1, 1);
-        g.setColour(Theme::accent.withAlpha(0.35f));
-        g.fillRoundedRectangle(area, 3);
-        g.setColour(Theme::text);
-        g.drawText(clip->getName(), area.getIntersection(sectionStrip).reduced(4, 0), juce::Justification::centredLeft);
+        g.drawText("Drag a range above to name a section", sectionStrip.reduced(5, 0), juce::Justification::centredLeft);
     }
 
     if (songwritingExpanded)
@@ -188,6 +202,28 @@ void Ruler::mouseMove(const juce::MouseEvent& e)
         else
             setTooltip(kind == Project::SongEntry::Chord ? "Double-click to add a chord" : "Double-click to add a lyric line");
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        return;
+    }
+    if (e.position.y >= baseHeight - kSectionHeight)
+    {
+        repaint();   // the name button's hover
+        if (nameButtonBounds().contains(e.position))
+        {
+            setTooltip("Name the selected range as a song section");
+            setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        }
+        else if (auto* section = sectionAt(e.position.x))
+        {
+            setTooltip(section->getName() + ": click to select it and jump there. Right-click to copy it, "
+                       "then right-click where it should go to paste or insert it");
+            setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        }
+        else
+        {
+            if (copiedSection != nullptr)
+                setTooltip("Right-click to paste or insert " + copiedSection->name);
+            setMouseCursor(juce::MouseCursor::NormalCursor);
+        }
         return;
     }
     if (!inPunchStrip(e.position.y))
@@ -823,46 +859,94 @@ void Ruler::editSongNote(Project::SongEntry kind, te::BeatPosition beat, juce::S
         }), true);
 }
 
+te::ArrangerClip* Ruler::sectionAt(float x) const
+{
+    te::ArrangerClip* found = nullptr;
+    if (auto* track = project.getEdit().getArrangerTrack())
+        for (auto* clip : track->getClips())
+            if (clip->getPosition().time.contains(engine.toTime(view.sampleAt(x))))
+                found = dynamic_cast<te::ArrangerClip*>(clip);
+    return found;
+}
+
+juce::Rectangle<float> Ruler::nameButtonBounds() const
+{
+    if (!engine.hasRange() || engine.getState() != AudioEngine::State::Stopped)
+        return {};
+    const te::TimeRange range { engine.toTime(engine.punchIn.load()), engine.toTime(engine.punchOut.load()) };
+    if (auto* track = project.getEdit().getArrangerTrack())
+        for (auto* clip : track->getClips())
+            if (clip->getPosition().time.overlaps(range))
+                return {};   // the range is already (partly) a section
+    const float left = juce::jmax(0.0f, view.xFor(engine.punchIn.load()));
+    const auto strip = juce::Rectangle<float>(0, baseHeight - kSectionHeight, (float) getWidth(), kSectionHeight);
+    return strip.withX(left).withWidth(150.0f).getIntersection(strip).reduced(1, 1);
+}
+
 void Ruler::sectionClick(const juce::MouseEvent& e)
 {
     if (engine.getState() == AudioEngine::State::Recording)
         return;
-    te::ArrangerClip::Ptr section;
-    if (auto* track = project.getEdit().getArrangerTrack())
-        for (auto* clip : track->getClips())
-            if (clip->getPosition().time.contains(engine.toTime(view.sampleAt(e.position.x))))
-                section = dynamic_cast<te::ArrangerClip*>(clip);
+    te::ArrangerClip::Ptr section = sectionAt(e.position.x);
+    const te::TimeRange range {engine.toTime(engine.punchIn.load()), engine.toTime(juce::jmax(engine.punchIn.load(), engine.punchOut.load()))};
 
-    if (section && !e.mods.isPopupMenu())
+    if (!e.mods.isPopupMenu())
     {
-        engine.setPosition(engine.toSamples(section->getPosition().getStart()));
-        if (onViewChanged) onViewChanged();
+        if (nameButtonBounds().contains(e.position))
+            nameSection(range);
+        else if (section)
+        {
+            selectedSection = section->itemID;
+            engine.setPosition(engine.toSamples(section->getPosition().getStart()));
+            if (onViewChanged) onViewChanged();
+        }
+        else
+            selectedSection = {};
+        repaint();
         return;
     }
     if (engine.getState() != AudioEngine::State::Stopped)
         return;
-    const te::TimeRange range {engine.toTime(engine.punchIn.load()), engine.toTime(juce::jmax(engine.punchIn.load(), engine.punchOut.load()))};
-    if (!e.mods.isPopupMenu())
-    {
-        if (engine.hasRange()) nameSection(range);
-        return;
-    }
-    juce::PopupMenu menu;
-    menu.addItem(1, "Name selected range...", engine.hasRange());
     if (section)
     {
+        selectedSection = section->itemID;
+        repaint();
+    }
+    // A copy goes at the start of the section that was right-clicked, else where the click was.
+    const auto target = section ? section->getPosition().getStart()
+                                : engine.toTime(juce::jmax<juce::int64>(0, snapped(view.sampleAt(e.position.x), e.mods)));
+    juce::PopupMenu menu;
+    menu.addItem(1, "Name selected range...", engine.hasRange() && !nameButtonBounds().isEmpty());
+    if (section)
+    {
+        menu.addItem(4, "Copy " + section->getName());
         menu.addItem(2, "Duplicate " + section->getName());
         menu.addItem(3, "Remove section label");
     }
-    menu.showMenuAsync({}, [safe = juce::Component::SafePointer<Ruler>(this), id = section ? section->itemID : te::EditItemID(), range](int result)
+    if (copiedSection != nullptr)
+    {
+        menu.addSeparator();
+        const auto& name = copiedSection->name;
+        menu.addItem(5, section ? "Insert " + name + " before " + section->getName() : "Insert " + name + " here");
+        menu.addItem(6, section ? "Paste " + name + " over " + section->getName() : "Paste " + name + " here (replaces what's there)");
+    }
+    menu.showMenuAsync({}, [safe = juce::Component::SafePointer<Ruler>(this), id = section ? section->itemID : te::EditItemID(), range, target](int result)
     {
         if (!safe || safe->engine.getState() != AudioEngine::State::Stopped)
             return;
         if (result == 1) safe->nameSection(range);
+        if ((result == 5 || result == 6) && safe->copiedSection != nullptr)
+        {
+            const auto copy = safe->copiedSection;   // keeps it alive while it's pasted
+            safe->project.pasteSection(*copy, target, result == 5);
+            safe->selectedSection = {};
+            if (safe->onViewChanged) safe->onViewChanged();
+        }
         if (!id.isValid()) return;
         if (auto* clip = dynamic_cast<te::ArrangerClip*>(te::findClipForID(safe->project.getEdit(), id)))
         {
             if (result == 2) safe->project.duplicateSection(*clip);
+            if (result == 4) safe->copiedSection = safe->project.copySection(*clip);
             if (result == 3)
             {
                 safe->project.getEdit().getUndoManager().beginNewTransaction("Remove section label");

@@ -29,7 +29,10 @@ public:
     std::function<void()> onClicked;
     /** The height of the clip row beside this header (and of its automation lane). */
     void setRowHeight(int h) { if (rowHeight != h) { rowHeight = h; resized(); } }
-    std::function<void()> onShowMidiSettings, onOpenExternal;
+    /** The external sequencer's pages a header can open. */
+    enum class ExternalPage { Notes, Mixer, Arranger };
+    std::function<void()> onShowMidiSettings;
+    std::function<void(ExternalPage)> onOpenExternal;
 
 private:
     void edited();
@@ -59,6 +62,8 @@ private:
     enum { kAllInputs = 1000, kFirstInput, kMissingInput = 1999, kAnyChannel = 2000, kNoOutput = 3000, kFirstOutput,
            kMissingOutput = 3998, kBothPlay = 3999, kMidiSettings = 4000, kFirstBuiltIn = 5000, kExternalPart = 6000 };
     juce::Slider volume, pan;
+    // An external track shows these instead of the volume and pan: its sound is set on the instrument.
+    juce::TextButton midiMixer { "MIDI Mixer" }, midiArranger { "Arranger" };
     LevelMeter meter { false };
 
     /** A lane's tab beside the automation row: what it controls and its value now. Click to

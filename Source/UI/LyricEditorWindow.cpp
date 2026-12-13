@@ -517,7 +517,7 @@ LyricEditorWindow::LyricEditorWindow(Project& project, juce::Rectangle<int> anch
     : DocumentWindow("Lyric Editor", Theme::panel, closeButton)
 {
     setUsingNativeTitleBar(true);
-    setAlwaysOnTop(true);
+    layer.attach(*this);
     editor = new LyricEditor(project);
     setContentOwned(editor, true);
     setResizable(true, false);

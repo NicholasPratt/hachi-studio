@@ -111,10 +111,29 @@ public:
     bool importAudio(const juce::File& file, int track, juce::int64 position, juce::String& error);
 
     void chooseTake(juce::int64 clipID, int index);
+    std::vector<Clip> takesAt(int track, juce::int64 sample) const;
+    bool restoreTake(int track, juce::int64 sample, const Clip& take);
     bool canRecall(int track) const;
     bool recall(int track, juce::String& error);
     juce::Result addSection(const juce::String&, te::TimeRange);
     void duplicateSection(te::ArrangerClip&);
+    /** A song section's contents as they were when copied: the clips that overlap it (trimmed
+        to it when pasted), its automation, chords and lyrics. */
+    struct SectionCopy
+    {
+        struct ClipState { int track, channel; bool midi, external; te::ClipCopy clip; te::TimeRange position; };
+        juce::String name;
+        te::TimeRange range;
+        double beatLength = 0;
+        std::vector<ClipState> clips;   // channel 0: the track itself, else an external track's channel
+        std::vector<std::pair<te::AutomatableParameter::Ptr, te::AutomationCurve>> automation;
+        std::vector<std::pair<double, juce::ValueTree>> songEntries;   // beats from the section's start
+    };
+    std::shared_ptr<const SectionCopy> copySection(const te::ArrangerClip&);
+    /** Puts a copied section at `at`, as one undo step. Insert moves everything from there on
+        later to make room; otherwise the section replaces what's there. Clips that cross the
+        section's start or end are cut there. */
+    void pasteSection(const SectionCopy&, te::TimePosition at, bool insert);
 
     enum class SongEntry { Chord, Lyric };
     struct SongNote { te::BeatPosition beat; juce::String text; juce::ValueTree entry; };
@@ -287,6 +306,7 @@ private:
     AudioEngine& engine;
     std::unique_ptr<te::Edit> edit;
     juce::ValueTree editState;
+    void rememberTakes(int track, const std::vector<Clip>&);
     Arrangement arrangement;
     std::array<Arrangement, kNumTracks> externalLanes;   // set by rebuild(): 16 lanes for an external track, none otherwise
     juce::File folder;

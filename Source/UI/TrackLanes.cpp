@@ -954,6 +954,24 @@ bool TrackLanes::performSelectionAction(int result)
     return true;
 }
 
+void TrackLanes::addTakeHistory(juce::PopupMenu& menu, int track, juce::int64 sample)
+{
+    juce::PopupMenu history;
+    for (const auto& take : project.takesAt(track, sample))
+    {
+        auto label = take.file.getFileNameWithoutExtension() + "  (from "
+                   + juce::String(engine.toDuration(take.sourceOffset).inSeconds(), 3) + " s)";
+        history.addItem(label, [safe = juce::Component::SafePointer<TrackLanes>(this), track, sample, take]
+        {
+            if (safe != nullptr && !safe->project.restoreTake(track, sample, take))
+                juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Restore Take",
+                    "This take is no longer available here. Stop recording and check the track again.");
+        });
+    }
+    if (history.getNumItems() > 0)
+        menu.addSubMenu("Restore take here", history, engine.getState() != AudioEngine::State::Recording);
+}
+
 void TrackLanes::showEmptyMenu(int track, juce::int64 position, juce::int64 clicked)
 {
     juce::PopupMenu menu;
@@ -962,6 +980,7 @@ void TrackLanes::showEmptyMenu(int track, juce::int64 position, juce::int64 clic
         menu.addItem(2, "Add MIDI Clip", engine.getState() != AudioEngine::State::Recording);
         menu.addSeparator();
     }
+    addTakeHistory(menu, track, clicked);
     menu.addItem(1, "Paste Here", canPaste != nullptr && canPaste());
     menu.showMenuAsync(juce::PopupMenu::Options(), [safe = juce::Component::SafePointer<TrackLanes>(this), track, position, clicked](int result)
     {
@@ -989,9 +1008,12 @@ void TrackLanes::showClipMenu(juce::int64 clipId, int track, juce::int64 positio
     {
         juce::PopupMenu takes;
         for (int i = 0; i < c->takes.size(); ++i)
-            takes.addItem(1000 + i, "Take " + juce::String(i + 1), true, i == c->activeTake);
+            takes.addItem(1000 + i, "Take " + juce::String(i + 1) + "  " + c->takes[i].getFileNameWithoutExtension(),
+                          c->takes[i].existsAsFile(), i == c->activeTake);
         menu.addSubMenu("Choose take", takes);
     }
+    if (!c->midi && !several)
+        addTakeHistory(menu, track, dragDownSample);
     if (c->midi && !several)
     {
         menu.addItem(7, dynamic_cast<DrumSampler*>(engine.getInstrument(track)) != nullptr ? "Edit Drums..." : "Edit Notes...");

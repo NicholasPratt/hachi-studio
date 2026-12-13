@@ -35,6 +35,7 @@ private:
     std::array<std::unique_ptr<PartRow>, AudioEngine::kExternalParts> rows;
     juce::ToggleButton incoming { "Route by incoming MIDI channel" }, sendPatch { "Send Bank and Program" };
     juce::Label instrument, patchLabels[3];
+    juce::TextButton ccView { "CC" };
     juce::TextButton load { "Load Patch List..." }, clear { "Clear" }, patch;
     juce::Slider numbers[3];
     std::unique_ptr<juce::FileChooser> chooser;

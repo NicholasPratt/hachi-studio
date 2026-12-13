@@ -120,6 +120,7 @@ private:
     juce::Rectangle<float> duplicateButton(const Clip&, int track) const;
     void showClipMenu(juce::int64 clipId, int track, juce::int64 position);
     /** position is snapped, for pasting; clicked is exactly where the mouse was. */
+    void addTakeHistory(juce::PopupMenu&, int track, juce::int64 sample);
     void showEmptyMenu(int track, juce::int64 position, juce::int64 clicked);
     /** Join, normalise and transpose, for the selection. */
     void addSelectionActions(juce::PopupMenu&) const;

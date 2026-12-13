@@ -80,6 +80,7 @@ private:
 
     void togglePlay();
     void toggleRecord();
+    void recordArmedTracks();
     void splitSelection();
     void deleteSelection();
     void copySelection();

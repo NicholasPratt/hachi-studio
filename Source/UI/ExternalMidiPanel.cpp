@@ -4,7 +4,7 @@
 namespace
 {
     const juce::Identifier patchListID { "hachiExternalPatchList" };
-    constexpr int stripWidth = 78, stripMinHeight = 340;
+    constexpr int stripWidth = 78, stripMinHeight = 400;
 
     void styleLabel(juce::Label& label, const juce::String& text)
     {
@@ -181,11 +181,48 @@ struct ExternalMidiPanel::PartRow final : juce::Component
                     commit();
             };
         };
+        for (size_t c = 0; c < extras.size(); ++c)
+        {
+            const auto& control = MidiOutPlugin::extraControls[c];
+            auto knob = std::make_unique<PartKnob>(control.caption, Theme::accent);
+            auto& slider = knob->slider;
+            slider.setRange(-1, 127, 1);   // -1: not sent
+            slider.setDoubleClickReturnValue(true, -1);
+            slider.textFromValueFunction = [](double v) { return v < 0 ? juce::String("Off") : juce::String(juce::roundToInt(v)); };
+            slider.setTooltip(juce::String(control.name) + " (CC " + juce::String(control.cc) + "). Off until you move it, "
+                              "so the patch keeps its own setting; double-click to turn it off again");
+            auto commit = [this, &slider, c]
+            {
+                edit([&](auto& p) { p.controls.extras[c] = (int) slider.getValue(); });
+            };
+            slider.onDragEnd = commit;
+            slider.onValueChange = [this, &slider, c, commit]
+            {
+                styleExtra(c);
+                if (!slider.isMouseButtonDown())
+                    commit();
+            };
+            addChildComponent(*knob);
+            extras[c] = std::move(knob);
+            styleExtra(c);
+        }
+
         connect(volume, &MidiOutPlugin::Part::volume);
         connect(pan.slider, &MidiOutPlugin::Part::pan);
         connect(expression.slider, &MidiOutPlugin::Part::expression);
         addAndMakeVisible(volume);
+        meter.setName("MIDI velocity");
         addAndMakeVisible(meter);
+    }
+
+    void showControllers(bool show)
+    {
+        for (auto* control : std::array<juce::Component*, 10> { &patch, &source, &mode, &pan, &expression,
+                                                               &arm, &mute, &solo, &volume, &volumeValue })
+            control->setVisible(!show);
+        for (auto& knob : extras)
+            knob->setVisible(show);
+        resized();
     }
 
     void refresh(const juce::StringArray& inputs)
@@ -213,6 +250,12 @@ struct ExternalMidiPanel::PartRow final : juce::Component
         if (!volume.isMouseButtonDown()) volume.setValue(part.controls.volume, juce::dontSendNotification);
         if (!pan.slider.isMouseButtonDown()) pan.slider.setValue(part.controls.pan, juce::dontSendNotification);
         if (!expression.slider.isMouseButtonDown()) expression.slider.setValue(part.controls.expression, juce::dontSendNotification);
+        for (size_t c = 0; c < extras.size(); ++c)
+            if (auto& slider = extras[c]->slider; !slider.isMouseButtonDown())
+            {
+                slider.setValue(part.controls.extras[c], juce::dontSendNotification);
+                styleExtra(c);
+            }
         volumeValue.setText(juce::String((int) volume.getValue()), juce::dontSendNotification);
         const bool editInput = owner.engine.getState() != AudioEngine::State::Recording;
         arm.setEnabled(editInput);
@@ -223,16 +266,26 @@ struct ExternalMidiPanel::PartRow final : juce::Component
     void resized() override
     {
         auto r = getLocalBounds().reduced(5, 0).withTrimmedTop(24).withTrimmedBottom(6);
+        if (owner.ccView.getToggleState())
+        {
+            meter.setBounds(r.removeFromRight(8));
+            r.removeFromRight(4);
+            const int rowHeight = juce::jmin(70, r.getHeight() / (int) extras.size());
+            for (auto& knob : extras)
+                knob->setBounds(r.removeFromTop(rowHeight).reduced(0, 2));
+            return;
+        }
+
         patch.setBounds(r.removeFromTop(20));
         r.removeFromTop(4);
         source.setBounds(r.removeFromTop(20));
         r.removeFromTop(2);
         mode.setBounds(r.removeFromTop(20));
         r.removeFromTop(4);
-        auto knobs = r.removeFromTop(46);
+        auto knobs = r.removeFromTop(48);
         pan.setBounds(knobs.removeFromLeft(knobs.getWidth() / 2));
         expression.setBounds(knobs);
-        r.removeFromTop(4);
+        r.removeFromTop(6);
         arm.setBounds(r.removeFromTop(20));
         r.removeFromTop(2);
         auto buttons = r.removeFromTop(20);
@@ -264,6 +317,14 @@ struct ExternalMidiPanel::PartRow final : juce::Component
 
 private:
     void edit(const std::function<void(AudioEngine::ExternalPart&)>& change) { owner.editPart(channel, change); }
+    /** An extra controller that isn't sent shows as an empty, dim knob. */
+    void styleExtra(size_t c)
+    {
+        auto& slider = extras[c]->slider;
+        const bool sent = slider.getValue() >= 0;
+        slider.setColour(juce::Slider::rotarySliderFillColourId, sent ? Theme::accent : Theme::control);
+        extras[c]->setAlpha(sent ? 1.0f : 0.6f);
+    }
 
     ExternalMidiPanel& owner;
     int channel;
@@ -272,6 +333,7 @@ private:
     juce::Slider volume;
     juce::Label volumeValue;
     PartKnob pan { "PAN", Theme::accent }, expression { "EXP", Theme::monitor };
+    std::array<std::unique_ptr<PartKnob>, MidiOutPlugin::extraControls.size()> extras;
     juce::StringArray sourceNames;
 };
 
@@ -282,6 +344,15 @@ ExternalMidiPanel::ExternalMidiPanel(AudioEngine& e) : engine(e)
     mixer.addAndMakeVisible(incoming);
     incoming.setTooltip("When enabled, a part hears its matching input channel. Otherwise all incoming channels are routed to the selected part.");
     incoming.onClick = [this] { engine.setRecordsByIncomingChannel(track, incoming.getToggleState()); };
+    styleToggle(ccView, Theme::accent, "Switch all 16 channels between mixer controls and MIDI CC knobs");
+    ccView.onClick = [this]
+    {
+        const bool show = ccView.getToggleState();
+        ccView.setButtonText(show ? "Mixer" : "CC");
+        for (auto& row : rows)
+            row->showControllers(show);
+    };
+    mixer.addAndMakeVisible(ccView);
     mixer.addAndMakeVisible(scroll);
     scroll.setViewedComponent(&partRows, false);
     scroll.setScrollBarsShown(true, true);
@@ -509,7 +580,9 @@ void ExternalMidiPanel::resized()
     mixer.setBounds(getLocalBounds());
     patches.setBounds(getLocalBounds());
     auto area = getLocalBounds().reduced(10, 4);
-    incoming.setBounds(area.removeFromTop(26).removeFromLeft(268));
+    auto toolbar = area.removeFromTop(26);
+    ccView.setBounds(toolbar.removeFromRight(72).reduced(0, 2));
+    incoming.setBounds(toolbar.removeFromLeft(268));
     area.removeFromTop(4);
     scroll.setBounds(area);
     const int width = stripWidth * AudioEngine::kExternalParts;

@@ -8,6 +8,9 @@ MidiSettingsDialog::MidiSettingsDialog(AudioEngine& e) : engine(e)
             window->exitModalState(0);
     };
     addAndMakeVisible(closeButton);
+    refreshButton.setTooltip("Look for MIDI devices again now, for one that was just plugged in or switched on");
+    refreshButton.onClick = [this] { refreshDevices(); };
+    addAndMakeVisible(refreshButton);
 
     engine.addChangeListener(this);
     rebuild();
@@ -17,6 +20,26 @@ MidiSettingsDialog::MidiSettingsDialog(AudioEngine& e) : engine(e)
 MidiSettingsDialog::~MidiSettingsDialog()
 {
     engine.removeChangeListener(this);
+}
+
+void MidiSettingsDialog::refreshDevices()
+{
+    // Tracktion rescans on its timer and tells the engine if anything changed, which rebuilds
+    // this; give it a moment, then say what's there.
+    refreshButton.setEnabled(false);
+    refreshStatus = "Looking for devices...";
+    repaint(refreshStatusArea);
+    engine.getTracktion().getDeviceManager().rescanMidiDeviceList();
+    juce::Timer::callAfterDelay(800, [safe = SafePointer<MidiSettingsDialog>(this)]
+    {
+        if (safe == nullptr)
+            return;
+        safe->rebuild();
+        const auto count = [](int n, const char* what) { return juce::String(n) + " " + what + (n == 1 ? "" : "s"); };
+        safe->refreshStatus = "Found " + count(safe->inputs.size(), "input") + " and " + count(safe->outputs.size(), "output");
+        safe->refreshButton.setEnabled(true);
+        safe->repaint();
+    });
 }
 
 void MidiSettingsDialog::changeListenerCallback(juce::ChangeBroadcaster*)
@@ -145,6 +168,7 @@ void MidiSettingsDialog::paint(juce::Graphics& g)
     if (outputs.isEmpty())
         g.drawText("No MIDI outputs found. (On a Mac, the IAC Driver in Audio MIDI Setup adds one.)", noOutputs,
                    juce::Justification::centredLeft, false);
+    g.drawText(refreshStatus, refreshStatusArea, juce::Justification::centredLeft, true);
     g.drawFittedText("Each MIDI track picks its input, channel and output from its instrument button.",
                      footer, juce::Justification::centredLeft, 2);
 }
@@ -152,7 +176,10 @@ void MidiSettingsDialog::paint(juce::Graphics& g)
 void MidiSettingsDialog::resized()
 {
     auto r = getLocalBounds().reduced(14, 12);
-    closeButton.setBounds(r.removeFromBottom(30).removeFromRight(80));
+    auto buttons = r.removeFromBottom(30);
+    closeButton.setBounds(buttons.removeFromRight(80));
+    refreshButton.setBounds(buttons.removeFromLeft(130));
+    refreshStatusArea = buttons.withTrimmedLeft(10);
     footer = r.removeFromBottom(34);
     r.removeFromBottom(18);
 

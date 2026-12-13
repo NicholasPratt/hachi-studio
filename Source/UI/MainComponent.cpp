@@ -132,10 +132,11 @@ MainComponent::MainComponent()
     arrange->getLanes().onCopy = [this] { perform(cmdCopy, Context::Arrangement); };
     arrange->getLanes().onDuplicate = [this] { askToDuplicate(); };
     arrange->getLanes().onDuplicateOnce = [this] { perform(cmdDuplicate, Context::Arrangement); };
-    arrange->onOpenExternal = [this](int track)
+    arrange->onOpenExternal = [this](int track, TrackHeader::ExternalPage page)
     {
         showNoteEditor(true, false);
-        pianoRoll->setExternalTrack(track);
+        pianoRoll->setExternalTrack(track, page == TrackHeader::ExternalPage::Mixer      ? 2
+                                         : page == TrackHeader::ExternalPage::Arranger ? 3 : 0);
         pianoRoll->grabKeyboardFocus();
     };
     arrange->onShowMidiSettings = [this] { perform(cmdMidiSettings); };
@@ -223,6 +224,12 @@ void MainComponent::paint(juce::Graphics& g)
 
 void MainComponent::mouseDown(const juce::MouseEvent& e)
 {
+    // JUCE calls descendant listeners after the clicked control. It may
+    // already have opened another window or focused a popup.
+    auto* focused = juce::Component::getCurrentlyFocusedComponent();
+    if (focused != nullptr && focused->getTopLevelComponent() != getTopLevelComponent())
+        return;
+
     auto* clicked = e.eventComponent;
     if (textEditorAt(clicked) != nullptr)
         return;
@@ -378,6 +385,34 @@ void MainComponent::toggleRecord()
         return;
     }
 
+    if (engine.getLoopRecord() == AudioEngine::LoopRecord::Off)
+    {
+        const auto audio = engine.audioTracksArmedWithMidi();
+        if (!audio.isEmpty())
+        {
+            auto* warning = new juce::AlertWindow("Audio and MIDI are both armed",
+                "Recording both can replace existing audio on these tracks:\n"
+                + audio.joinIntoString(", ") + "\n\nFor MIDI only, cancel and disarm the audio tracks.",
+                juce::MessageBoxIconType::WarningIcon, this);
+            warning->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey),
+                               juce::KeyPress(juce::KeyPress::returnKey));
+            warning->addButton("Record Both", 1);
+            juce::Component::SafePointer<MainComponent> safe(this);
+            warning->enterModalState(true, juce::ModalCallbackFunction::create([safe, audio](int result)
+            {
+                if (result == 1 && safe != nullptr && safe->engine.getState() != AudioEngine::State::Recording
+                    && safe->engine.getLoopRecord() == AudioEngine::LoopRecord::Off
+                    && safe->engine.audioTracksArmedWithMidi() == audio)
+                    safe->recordArmedTracks();
+            }), true);
+            return;
+        }
+    }
+    recordArmedTracks();
+}
+
+void MainComponent::recordArmedTracks()
+{
     juce::String error;
     if (!project.prepareFolder(error) || !engine.record(project.getAudioFolder(), error))
         showError("Can't record", error);

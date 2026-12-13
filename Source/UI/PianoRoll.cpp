@@ -176,16 +176,15 @@ void PianoRoll::setClip(juce::int64 id)
     refreshExternalControls();
 }
 
-void PianoRoll::setExternalTrack(int track)
+void PianoRoll::setExternalTrack(int track, int page)
 {
     if (!engine.isExternalTrack(track))
         return;
     externalTrack = track;
     externalChannel = 0;
     externalAnchor = engine.getPosition();
-    externalPage = 0;
     followExternalPart();
-    refreshExternalControls();
+    setExternalPage(page);   // tells the main window, which gives the arranger more height
 }
 
 void PianoRoll::followExternalPart()

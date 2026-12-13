@@ -1,5 +1,5 @@
 #include "PluginWindows.h"
-#include "Appliance.h"
+#include "ApplianceWindow.h"
 #include "Busy.h"
 #include "EffectEditor.h"
 #include "SamplerEditors.h"
@@ -553,21 +553,7 @@ namespace
             };
             constrainer.setMinimumOnscreenAmounts(80, 80, 80, 80);
             setConstrainer(&constrainer);
-            // Floats above the main window until closed: but only while Hachi Studio is the active app
-            // and no dialog is up, so it never covers other apps or an alert. Popup menus (drop-down
-            // lists) and call-outs are modal too, but aren't dialogs: dropping the window for one would
-            // let the full-screen main window cover it. In appliance mode there are no other apps, and
-            // Linux's idea of the active app flickers as focus moves between our own windows.
-            floating.tick = [this]
-            {
-                auto* modal = juce::Component::getCurrentlyModalComponent();
-                const bool dialogUp = dynamic_cast<juce::TopLevelWindow*>(modal) != nullptr;
-                const bool shouldFloat = (Appliance::isOn() || juce::Process::isForegroundProcess()) && !dialogUp;
-                if (shouldFloat != isAlwaysOnTop())
-                    setAlwaysOnTop(shouldFloat);
-            };
-            floating.tick();
-            floating.startTimer(250);
+            layer.attach(*this);
             setStatus("Opening plugin editor…");
             setTopLeftPosition(plugin.windowState->choosePositionForPluginWindow());
             ensureOnScreen();
@@ -579,7 +565,7 @@ namespace
 
         ~PluginWindow() override
         {
-            floating.stopTimer();
+            layer.detach();
             stopTimer();
             trackBounds = false;
             plugin.edit.flushPluginStateIfNeeded(plugin);
@@ -715,11 +701,7 @@ namespace
         ScaledWindowConstrainer constrainer;
         bool trackBounds = false;
         bool showPatternsWhenReady = false;
-        struct Floating : juce::Timer
-        {
-            std::function<void()> tick;
-            void timerCallback() override { tick(); }
-        } floating;
+        ApplianceWindowLayer layer;
     };
 }
 

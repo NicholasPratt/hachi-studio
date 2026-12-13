@@ -102,6 +102,11 @@ private:
 
     void sectionClick(const juce::MouseEvent&);
     void nameSection(te::TimeRange);
+    te::ArrangerClip* sectionAt(float x) const;
+    /** Where "+ Name selected range" is drawn, and can be clicked; empty when there's nothing to name. */
+    juce::Rectangle<float> nameButtonBounds() const;
+    te::EditItemID selectedSection;
+    std::shared_ptr<const Project::SectionCopy> copiedSection;
     static constexpr float kSectionHeight = 20;
     static constexpr float kPunchStripHeight = 14.0f;
 

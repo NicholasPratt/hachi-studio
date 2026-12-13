@@ -97,7 +97,7 @@ namespace
             {
                 const auto& x = a.tracks[t][i];
                 const auto& y = b.tracks[t][i];
-                if (x.id != y.id || x.takes != y.takes || x.activeTake != y.activeTake || x.midi != y.midi || x.file != y.file || x.start != y.start || x.length != y.length
+                if (x.id != y.id || x.takes != y.takes || x.takeOffsets != y.takeOffsets || x.activeTake != y.activeTake || x.midi != y.midi || x.file != y.file || x.start != y.start || x.length != y.length
                     || x.sourceOffset != y.sourceOffset || x.sourceLength != y.sourceLength
                     || x.fadeIn != y.fadeIn || x.fadeOut != y.fadeOut || std::abs(x.gain - y.gain) > 1.0e-5f)
                     return false;
@@ -204,10 +204,7 @@ void Project::readClips(te::AudioTrack& track, std::vector<Clip>& lane, juce::in
         const auto pos = wave->getPosition();
         Clip c;
         c.id = (juce::int64) wave->itemID.getRawID();
-        c.file = wave->getOriginalFile();
-        for (auto take : wave->state.getChildWithName(AudioEngine::takeListID))
-            c.takes.add(te::SourceFileReference(*edit, take, AudioEngine::takePathID).getFile());
-        c.activeTake = juce::jmax(0, c.takes.indexOf(c.file));
+        engine.readTakes(*wave, c);
         c.sourceLength = fileLength(c.file);
         c.start = engine.toSamples(pos.getStart());
         c.length = engine.toSamples(pos.getLength());
@@ -253,6 +250,9 @@ void Project::rebuild()
 
     if (!sameClips(next, arrangement) || externalChanged)
     {
+        for (int t = 0; t < kNumTracks; ++t)
+            if (!next.tracks[(size_t) t].empty() && !engine.isTrackMidi(t))
+                rememberTakes(t, next.tracks[(size_t) t]);
         arrangement = std::move(next);
         if (onChanged && !settingUp)
             onChanged();
@@ -316,7 +316,7 @@ void Project::writeLanes(const Arrangement& target, const std::function<te::Audi
                 if (made == nullptr)
                     continue;
                 made->getSourceFileReference().setToFile(c.file, te::SourceFileReference::PathStyle::chooseBest, false);
-                engine.storeTakes(*made, c.takes);
+                engine.storeTakes(*made, c.takes, c.takeOffsets, c.activeTake);
                 clip = made.get();
             }
 
@@ -1385,6 +1385,133 @@ bool Project::recover(const juce::File& file, juce::String& error)
     return true;
 }
 
+namespace
+{
+    const juce::Identifier historyID { "hachiTakeHistory" };
+}
+
+// History belongs to the track, independently of clip lifetime and undo. Store
+// seconds so reopening a song at a different device rate preserves alignment.
+void Project::rememberTakes(int track, const std::vector<Clip>& clips)
+{
+    auto lane = engine.getAudioTrack(track)->state;
+    auto history = lane.getOrCreateChildWithName(historyID, nullptr);
+    const auto rate = engine.getSampleRate();
+    std::set<std::tuple<juce::String, juce::int64, juce::int64, juce::int64>> known;
+    for (auto entry : history)
+        known.emplace(entry[AudioEngine::takePathID].toString(), std::llround((double) entry["at"] * rate),
+                      std::llround((double) entry["until"] * rate), std::llround((double) entry["from"] * rate));
+
+    for (const auto& c : clips)
+    {
+        if (c.midi || c.length <= 0)
+            continue;
+        for (int i = 0; i < juce::jmax(1, c.takes.size()); ++i)
+        {
+            const auto file = c.takes.isEmpty() ? c.file : c.takes[i];
+            if (file == juce::File())
+                continue;
+            const double delta = c.takes.isEmpty() ? 0.0 : c.takeOffsets[i] - c.takeOffsets[c.activeTake];
+            const auto offset = c.sourceOffset + std::llround(delta * rate);
+            auto path = file.getRelativePathFrom(folder);
+            if (!known.emplace(path, c.start, c.end(), offset).second)
+                continue;
+            juce::ValueTree entry("placement");
+            entry.setProperty(AudioEngine::takePathID, path, nullptr);
+            entry.setProperty("at", (double) c.start / rate, nullptr);
+            entry.setProperty("until", (double) c.end() / rate, nullptr);
+            entry.setProperty("from", (double) offset / rate, nullptr);
+            history.appendChild(entry, nullptr);
+        }
+    }
+}
+
+std::vector<Clip> Project::takesAt(int track, juce::int64 sample) const
+{
+    std::vector<Clip> matches;
+    if (!juce::isPositiveAndBelow(track, kNumTracks) || engine.isTrackMidi(track) || sample < 0)
+        return matches;
+
+    // Stay inside the clicked clip or gap. Attached alternatives already have
+    // their own picker, so don't list the same file and alignment twice.
+    using Key = std::pair<juce::File, juce::int64>;
+    std::set<Key> attached;
+    juce::int64 left = 0, right = std::numeric_limits<juce::int64>::max();
+    const auto rate = engine.getSampleRate();
+    for (const auto& c : arrangement.tracks[(size_t) track])
+    {
+        if (c.end() <= sample)
+            left = std::max(left, c.end());
+        else if (c.start > sample)
+            right = std::min(right, c.start);
+        else
+        {
+            left = c.start;
+            right = c.end();
+            attached.emplace(c.file, c.sourceOffset - c.start);
+            for (int i = 0; i < c.takes.size(); ++i)
+                attached.emplace(c.takes[i], c.sourceOffset - c.start
+                    + std::llround((c.takeOffsets[i] - c.takeOffsets[c.activeTake]) * rate));
+            break;
+        }
+    }
+
+    std::map<Key, size_t> seen;
+    auto history = engine.getAudioTrack(track)->state.getChildWithName(historyID);
+    for (auto entry : history)
+    {
+        const juce::int64 start = std::llround((double) entry["at"] * rate);
+        const juce::int64 end = std::llround((double) entry["until"] * rate);
+        if (sample < start || sample >= end)
+            continue;
+        const juce::int64 origin = start - std::llround((double) entry["from"] * rate);
+        const auto file = folder.getChildFile(entry[AudioEngine::takePathID].toString());
+        Key key { file, -origin };
+        if (attached.count(key) || !file.existsAsFile())
+            continue;
+        const auto length = fileLength(file);
+        if (sample < origin || sample >= origin + length)
+            continue;
+        auto [it, added] = seen.emplace(key, matches.size());
+        if (added)
+            matches.emplace_back();
+        auto& c = matches[it->second];
+        c.file = file;
+        c.sourceLength = length;
+        const auto last = std::min({right, origin + length, added ? end : std::max(end, c.end())});
+        c.start = std::max({left, origin, added ? start : std::min(start, c.start)});
+        c.length = last - c.start;
+        c.sourceOffset = c.start - origin;
+    }
+    return matches;
+}
+
+bool Project::restoreTake(int track, juce::int64 sample, const Clip& take)
+{
+    if (engine.getState() == AudioEngine::State::Recording)
+        return false;
+    for (auto c : takesAt(track, sample))
+    {
+        if (c.file != take.file || c.start != take.start || c.length != take.length || c.sourceOffset != take.sourceOffset)
+            continue;
+        for (const auto& old : arrangement.tracks[(size_t) track])
+            if (old.start <= sample && sample < old.end())
+            {
+                c.takes.add(c.file);
+                c.takeOffsets.add(0);
+                const double delta = engine.toDuration(old.sourceOffset + c.start - old.start - c.sourceOffset).inSeconds();
+                for (int i = 0; i < juce::jmax(1, old.takes.size()); ++i)
+                {
+                    c.takes.add(old.takes.isEmpty() ? old.file : old.takes[i]);
+                    c.takeOffsets.add(old.takes.isEmpty() ? delta : delta + old.takeOffsets[i] - old.takeOffsets[old.activeTake]);
+                }
+                break;
+            }
+        return perform([&](Arrangement& a) { return a.insertClip(track, c) != 0; });
+    }
+    return false;
+}
+
 void Project::chooseTake(juce::int64 id, int index)
 {
     auto* clip = dynamic_cast<te::WaveAudioClip*>(te::findClipForID(*edit, te::EditItemID::fromRawID((juce::uint64) id)));
@@ -1394,7 +1521,15 @@ void Project::chooseTake(juce::int64 id, int index)
     if (!take.isValid())
         return;
     auto& um = edit->getUndoManager();
+    Clip current;
+    engine.readTakes(*clip, current);
+    const auto offset = clip->getPosition().getOffset().inSeconds()
+                      + current.takeOffsets[index] - current.takeOffsets[current.activeTake];
+    if (offset < -0.5 / engine.getSampleRate() || !current.takes[index].existsAsFile())
+        return;
     um.beginNewTransaction("Choose take");
+    take.getParent().setProperty("activeIndex", index, &um);
+    clip->setOffset(te::TimeDuration::fromSeconds(juce::jmax(0.0, offset)));
     clip->state.setProperty(te::IDs::source, take[AudioEngine::takePathID], &um);
     um.beginNewTransaction();
     rebuild();
@@ -1912,6 +2047,118 @@ void Project::duplicateSection(te::ArrangerClip& section)
     rebuild();
 }
 
+namespace
+{
+    /** The beat at a time, as a whole beat when the time is a sample away from one. */
+    te::BeatPosition sectionBeat(AudioEngine& engine, const te::TempoSequence& tempo, te::TimePosition time)
+    {
+        const auto beat = tempo.toBeats(time);
+        const auto wholeBeat = te::BeatPosition::fromBeats(std::round(beat.inBeats()));
+        return engine.toSamples(time) == engine.toSamples(tempo.toTime(wholeBeat)) ? wholeBeat : beat;
+    }
+}
+
+std::shared_ptr<const Project::SectionCopy> Project::copySection(const te::ArrangerClip& section)
+{
+    auto copy = std::make_shared<SectionCopy>();
+    copy->name = section.getName();
+    copy->range = section.getPosition().time;
+    const auto startBeat = sectionBeat(engine, edit->tempoSequence, copy->range.getStart());
+    copy->beatLength = (sectionBeat(engine, edit->tempoSequence, copy->range.getEnd()) - startBeat).inBeats();
+
+    const auto take = [&](te::ClipTrack& track, int t, int channel)
+    {
+        for (auto* clip : track.getClips())
+            if (clip->getPosition().time.overlaps(copy->range))
+                copy->clips.push_back({ t, channel, engine.isTrackMidi(t), engine.isExternalTrack(t),
+                                        te::ClipCopy::fromClip(*clip), clip->getPosition().time });
+    };
+    for (int t = 0; t < kNumTracks; ++t)
+    {
+        take(*engine.getAudioTrack(t), t, 0);
+        if (engine.isExternalTrack(t))
+            for (int ch = 1; ch <= AudioEngine::kExternalParts; ++ch)
+                if (auto* part = engine.getExternalPartTrack(t, ch))
+                    take(*part, t, ch);
+    }
+    for (auto* item : te::getAllAutomatableEditItems(*edit))
+        for (auto* param : item->getAutomatableParameters())
+            if (auto& curve = param->getCurve(); curve.getNumPoints() > 0)
+                copy->automation.emplace_back(param, te::AutomationCurve(*edit, curve.timeBase, {}, curve.state.createCopy()));
+    for (auto entry : edit->state.getChildWithName(songwritingID))
+        if (const auto beat = (songBeat(entry) - startBeat).inBeats(); beat >= 0 && beat < copy->beatLength)
+            copy->songEntries.emplace_back(beat, entry.createCopy());
+    return copy;
+}
+
+void Project::pasteSection(const SectionCopy& copy, te::TimePosition at, bool insert)
+{
+    if (copy.range.isEmpty())
+        return;
+    auto& um = edit->getUndoManager();
+    um.beginNewTransaction((insert ? "Insert " : "Paste ") + copy.name);
+    const te::TimeRange destination(at, copy.range.getLength());
+    const auto destinationBeat = sectionBeat(engine, edit->tempoSequence, at).inBeats();
+
+    // Chords and lyrics: make room, or clear the range, then add the section's.
+    auto song = edit->state.getOrCreateChildWithName(songwritingID, &um);
+    for (int i = song.getNumChildren(); --i >= 0;)
+    {
+        auto entry = song.getChild(i);
+        const auto beat = songBeat(entry).inBeats();
+        if (beat < destinationBeat)
+            continue;
+        if (insert)
+            entry.setProperty(songBeatID, beat + copy.beatLength, &um);
+        else if (beat < destinationBeat + copy.beatLength)
+            song.removeChild(i, &um);
+    }
+
+    if (insert)
+        te::insertSpaceIntoEdit(*edit, destination);
+    else
+        te::deleteRegionOfTracks(*edit, destination, false, te::CloseGap::no, nullptr);
+
+    const auto shift = at - copy.range.getStart();
+    for (const auto& state : copy.clips)
+    {
+        // A track that has changed kind since the copy can't take its clips.
+        if (engine.isTrackMidi(state.track) != state.midi || engine.isExternalTrack(state.track) != state.external)
+            continue;
+        te::ClipTrack* track = state.channel == 0 ? engine.getAudioTrack(state.track)
+                                                  : engine.getExternalPartTrack(state.track, state.channel);
+        if (track == nullptr)
+            continue;
+        auto* clip = te::insertClipCopy(*track, state.clip.withNewItemID(*edit));
+        if (clip == nullptr)
+            continue;
+        clip->setStart(state.position.getStart() + shift, false, true);
+        if (clip->getPosition().getStart() < destination.getStart())
+        {
+            auto* inside = track->splitClip(*clip, destination.getStart());
+            clip->removeFromParent();
+            clip = inside;
+        }
+        if (clip != nullptr && clip->getPosition().getEnd() > destination.getEnd())
+            if (auto* after = track->splitClip(*clip, destination.getEnd()))
+                after->removeFromParent();
+    }
+
+    for (const auto& [param, source] : copy.automation)
+        te::mergeCurve(param->getCurve(), destination, source, copy.range.getStart(), param->getCurrentBaseValue(),
+                       te::TimeDuration(), false, false);
+    for (const auto& [beat, entry] : copy.songEntries)
+    {
+        auto added = entry.createCopy();
+        added.setProperty(songBeatID, destinationBeat + beat, nullptr);
+        song.appendChild(added, &um);
+    }
+    edit->ensureArrangerTrack();
+    edit->getArrangerTrack()->insertNewClip(te::TrackItem::Type::arranger, copy.name, destination, nullptr);
+    um.beginNewTransaction();
+    rebuild();
+}
+
 bool Project::saveAs(const juce::File& newFolder, juce::String& error)
 {
     auto audioDir = newFolder.getChildFile("Audio");
@@ -1937,6 +2184,10 @@ bool Project::saveAs(const juce::File& newFolder, juce::String& error)
                 for (auto take : wave->state.getChildWithName(AudioEngine::takeListID))
                     collect(take, AudioEngine::takePathID);
             }
+    for (int t = 0; t < kNumTracks; ++t)
+        for (auto entry : engine.getAudioTrack(t)->state.getChildWithName(historyID))
+            if (folder.getChildFile(entry[AudioEngine::takePathID].toString()).existsAsFile())
+                collect(entry, AudioEngine::takePathID);
     for (auto& ref : EffectPlugin::findFileReferences(*edit))   // samples and impulse responses
         if (ref.state[ref.property].toString().isNotEmpty())
             collect(ref.state, ref.property);

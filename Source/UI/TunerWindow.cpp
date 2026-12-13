@@ -1,3 +1,4 @@
+#include "ApplianceWindow.h"
 #include "TunerWindow.h"
 #include "../Audio/AudioEngine.h"
 #include "../Audio/TunerCapture.h"
@@ -119,7 +120,7 @@ namespace
             : DocumentWindow("Tuner", Theme::panel, closeButton), engine(audio)
         {
             setUsingNativeTitleBar(true);
-            setAlwaysOnTop(true);
+            layer.attach(*this);
             setContentOwned(new TunerPanel(engine), true);
             setResizable(true, false);
             setResizeLimits(230, 124, 2000, 1200);
@@ -161,6 +162,7 @@ namespace
         }
 
         AudioEngine& engine;
+        ApplianceWindowLayer layer;
     };
 }
 

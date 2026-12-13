@@ -24,6 +24,8 @@ struct Clip
     // an edit (e.g. the right half of a split) is created from a copy of midiState, the
     // state of the clip it came from.
     juce::Array<juce::File> takes;
+    // Source time differences in seconds survive trims, splits and sample-rate changes.
+    juce::Array<double> takeOffsets;
     int activeTake = 0;
     bool midi = false;
     juce::ValueTree midiState;

@@ -340,7 +340,11 @@ public:
 
     inline static const juce::Identifier takeListID { "hachiTakes" };
     inline static const juce::Identifier takePathID { "takeFile" };
-    void storeTakes(te::WaveAudioClip&, const juce::Array<juce::File>&);
+    void storeTakes(te::WaveAudioClip&, const juce::Array<juce::File>&,
+                    const juce::Array<double>& offsets = {}, int active = -1);
+    void readTakes(te::WaveAudioClip&, Clip&) const;
+    void capturePreviousTakes(te::AudioTrack&);
+    void preservePreviousTakes(te::WaveAudioClip&);
     void keepLastFullPass(te::WaveAudioClip&);
 
     double getSamplesPerBeat() const { return getSampleRate() * 60.0 / bpm.load(); }
@@ -355,6 +359,9 @@ public:
     /** MIDI panic: every note off, on every instrument (Hachi Studio's and plugins) and every
         hardware MIDI output, and the sustain pedal up. Message thread. */
     void allNotesOff();
+    /** Audio tracks at risk when MIDI is also armed. */
+    juce::StringArray audioTracksArmedWithMidi() const;
+
     /** Starts recording on the armed tracks. New takes are written into takeFolder.
         In loop mode this also moves the looper on: see LoopRecord. */
     bool record(const juce::File& takeFolder, juce::String& error);
@@ -519,6 +526,8 @@ private:
     // Looper: watches for the playhead wrapping to the loop start, often, while the looper
     // is waiting to start or finish.
     void checkLoopWrap();
+    std::vector<Clip> previousTakes;
+    void recordingAboutToStop(te::InputDeviceInstance&, te::EditItemID) override;
     void recordingFinished(te::InputDeviceInstance&, te::EditItemID, const juce::ReferenceCountedArray<te::Clip>&) override;
     struct LoopWatcher : juce::Timer
     {

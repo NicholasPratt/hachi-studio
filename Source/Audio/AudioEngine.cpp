@@ -2164,6 +2164,15 @@ void AudioEngine::setRecordsByIncomingChannel(int track, bool enabled)
     sync();
 }
 
+namespace
+{
+    /** Where a part saves an extra controller: by CC number, so the mixer's order can change. */
+    juce::Identifier extraControlKey(size_t control)
+    {
+        return "partCC" + juce::String(MidiOutPlugin::extraControls[control].cc);
+    }
+}
+
 AudioEngine::ExternalPart AudioEngine::getExternalPart(int track, int channel) const
 {
     ExternalPart part;
@@ -2183,6 +2192,8 @@ AudioEngine::ExternalPart AudioEngine::getExternalPart(int track, int channel) c
         part.controls.volume = byte("partVolume", 100);
         part.controls.pan = byte("partPan", 64);
         part.controls.expression = byte("partExpression", 127);
+        for (size_t c = 0; c < part.controls.extras.size(); ++c)
+            part.controls.extras[c] = juce::jlimit(-1, 127, (int) state.getProperty(extraControlKey(c), -1));
     }
     return part;
 }
@@ -2216,6 +2227,8 @@ void AudioEngine::setExternalPart(int track, int channel, const ExternalPart& pa
     set("partVolume", part.controls.volume, 100);
     set("partPan", part.controls.pan, 64);
     set("partExpression", part.controls.expression, 127);
+    for (size_t c = 0; c < part.controls.extras.size(); ++c)
+        set(extraControlKey(c).toString().toRawUTF8(), part.controls.extras[c], -1);
     undo.beginNewTransaction();
     if (inputChanged)
     {
@@ -2229,6 +2242,7 @@ void AudioEngine::setExternalPart(int track, int channel, const ExternalPart& pa
         || part.controls.lsb != before.controls.lsb || part.controls.program != before.controls.program
         || part.controls.volume != before.controls.volume || part.controls.pan != before.controls.pan
         || part.controls.expression != before.controls.expression || part.controls.muted != before.controls.muted
+        || part.controls.extras != before.controls.extras
         || part.solo != before.solo)
         updateExternalOutput(track);
 }
@@ -2698,6 +2712,30 @@ void AudioEngine::allNotesOff()
         midiOutSender.allNotesOff(port);   // unopened ports are skipped
 }
 
+juce::StringArray AudioEngine::audioTracksArmedWithMidi() const
+{
+    juce::StringArray audio;
+    bool midi = false;
+    for (int t = 0; t < kNumTracks; ++t)
+    {
+        const auto& track = tracks[(size_t) t];
+        if (isExternalTrack(t))
+        {
+            // External channels have independent arm buttons, including unselected channels.
+            for (int ch = 1; !midi && ch <= kExternalParts; ++ch)
+                midi = externalPartReceivesInput(t, ch) && getExternalPart(t, ch).armed;
+        }
+        else if (track.armed.load())
+        {
+            if (isTrackMidi(t))
+                midi = true;
+            else
+                audio.add(juce::String(t + 1) + " (" + track.name + ")");
+        }
+    }
+    return midi ? audio : juce::StringArray{};
+}
+
 bool AudioEngine::record(const juce::File& takeFolder, juce::String& error)
 {
     chordPreview.stop();
@@ -2862,24 +2900,120 @@ void AudioEngine::checkLoopWrap()
     }
 }
 
+void AudioEngine::readTakes(te::WaveAudioClip& wave, Clip& c) const
+{
+    c.file = wave.getOriginalFile();
+    auto list = wave.state.getChildWithName(takeListID);
+    for (auto take : list)
+    {
+        c.takes.add(te::SourceFileReference(*edit, take, takePathID).getFile());
+        c.takeOffsets.add((double) take["sourceDelta"]);
+    }
+    c.activeTake = (int) list.getProperty("activeIndex", c.takes.indexOf(c.file));
+    if (!juce::isPositiveAndBelow(c.activeTake, c.takes.size()) || c.takes[c.activeTake] != c.file)
+        c.activeTake = juce::jmax(0, c.takes.indexOf(c.file));
+}
+
+// Tracktion calls these listeners immediately either side of applying each input's
+// recording. Capture the source positions before replace mode trims the old clips.
+void AudioEngine::recordingAboutToStop(te::InputDeviceInstance&, te::EditItemID target)
+{
+    previousTakes.clear();
+    if (auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, target)))
+        capturePreviousTakes(*track);
+}
+
+void AudioEngine::capturePreviousTakes(te::AudioTrack& track)
+{
+    previousTakes.clear();
+    for (auto* item : track.getClips())
+        if (auto* wave = dynamic_cast<te::WaveAudioClip*>(item))
+        {
+            Clip c;
+            readTakes(*wave, c);
+            const auto pos = wave->getPosition();
+            c.start = toSamples(pos.getStart());
+            c.length = toSamples(pos.getEnd()) - c.start;
+            c.sourceOffset = toSamples(pos.getOffset());
+            if (c.takes.isEmpty())
+            {
+                c.takes.add(c.file);
+                c.takeOffsets.add(0);
+            }
+            previousTakes.push_back(std::move(c));
+        }
+    std::sort(previousTakes.begin(), previousTakes.end(), [](const Clip& x, const Clip& y) { return x.start < y.start; });
+}
+
+void AudioEngine::preservePreviousTakes(te::WaveAudioClip& recording)
+{
+    auto* part = &recording;
+    for (const auto& old : previousTakes)
+    {
+        const auto end = toSamples(part->getPosition().getEnd());
+        if (old.start >= end)
+            break;
+        const auto start = toSamples(part->getPosition().getStart());
+        if (old.end() <= start)
+            continue;
+
+        // Split only the new recording at old clip boundaries. Gaps keep playing
+        // the new file and every overlap can be switched independently.
+        if (old.start > start)
+            if (auto* right = dynamic_cast<te::WaveAudioClip*>(te::split(*part, toTime(old.start))))
+                part = right;
+        auto* next = old.end() < end ? dynamic_cast<te::WaveAudioClip*>(te::split(*part, toTime(old.end()))) : nullptr;
+        Clip current;
+        readTakes(*part, current);
+        if (current.takes.isEmpty())
+        {
+            current.takes.add(current.file);
+            current.takeOffsets.add(0);
+        }
+        const auto pos = part->getPosition();
+        const double delta = toDuration(old.sourceOffset + toSamples(pos.getStart()) - old.start).inSeconds()
+                           - pos.getOffset().inSeconds() + current.takeOffsets[current.activeTake]
+                           - old.takeOffsets[old.activeTake];
+        for (int i = 0; i < old.takes.size(); ++i)
+        {
+            current.takes.add(old.takes[i]);
+            current.takeOffsets.add(old.takeOffsets[i] + delta);
+        }
+        storeTakes(*part, current.takes, current.takeOffsets, current.activeTake);
+        if (next == nullptr)
+            break;
+        part = next;
+    }
+}
+
 void AudioEngine::recordingFinished(te::InputDeviceInstance&, te::EditItemID, const juce::ReferenceCountedArray<te::Clip>& clips)
 {
     for (auto& clip : clips)
         if (auto* wave = dynamic_cast<te::WaveAudioClip*>(clip))
+        {
             keepLastFullPass(*wave);
+            preservePreviousTakes(*wave);
+        }
+    previousTakes.clear();
 }
 
-void AudioEngine::storeTakes(te::WaveAudioClip& clip, const juce::Array<juce::File>& passes)
+void AudioEngine::storeTakes(te::WaveAudioClip& clip, const juce::Array<juce::File>& passes,
+                             const juce::Array<double>& offsets, int active)
 {
     if (passes.size() < 2)
         return;
     juce::ValueTree alternatives(takeListID);
+    if (active >= 0)
+        alternatives.setProperty("activeIndex", active, nullptr);
     for (const auto& file : passes)
     {
         juce::ValueTree take(te::IDs::TAKE);
+        take.setProperty("sourceDelta", offsets[alternatives.getNumChildren()], nullptr);
         te::SourceFileReference(*edit, take, takePathID).setToFile(file, te::SourceFileReference::PathStyle::chooseBest, false);
         alternatives.appendChild(take, nullptr);
     }
+    if (auto prior = clip.state.getChildWithName(takeListID); prior.isValid())
+        clip.state.removeChild(prior, &edit->getUndoManager());
     clip.state.appendChild(alternatives, &edit->getUndoManager());
 }
 

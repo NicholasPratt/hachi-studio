@@ -6,7 +6,8 @@
 /**
     The MIDI devices: inputs (on/off, with a light that flashes on incoming messages) and
     outputs (on/off, MIDI clock, MMC, MIDI timecode, and a delay to line a device up with
-    the audio). Rebuilds itself when devices are plugged in or unplugged.
+    the audio). Rebuilds itself when devices are plugged in or unplugged; Refresh Devices
+    looks again straight away, for a device that was switched on after it was plugged in.
 
     Which input and channel each MIDI track records from, and which output it plays, are
     chosen from the track's instrument button.
@@ -48,7 +49,10 @@ private:
     AudioEngine& engine;
     juce::OwnedArray<InputRow> inputs;
     juce::OwnedArray<OutputRow> outputs;
-    juce::TextButton closeButton { "Close" };
+    juce::TextButton closeButton { "Close" }, refreshButton { "Refresh Devices" };
+    juce::String refreshStatus;   // what the last refresh found, beside its button
+    juce::Rectangle<int> refreshStatusArea;
+    void refreshDevices();
     juce::Rectangle<int> inputsHeading, outputsHeading, delayHeading, noInputs, noOutputs, footer;
 
     static constexpr int kWidth = 640, kRow = 28;

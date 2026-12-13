@@ -29,7 +29,7 @@ ArrangeView::ArrangeView(AudioEngine& e, Project& p)
         headers[(size_t) t] = std::make_unique<TrackHeader>(e, p, t);
         headers[(size_t) t]->onChanged = [this] { lanes.repaint(); };
         headers[(size_t) t]->onClicked = [this, t] { selectTrack(t); };
-        headers[(size_t) t]->onOpenExternal = [this, t] { if (onOpenExternal) onOpenExternal(t); };
+        headers[(size_t) t]->onOpenExternal = [this, t](TrackHeader::ExternalPage page) { if (onOpenExternal) onOpenExternal(t, page); };
         headers[(size_t) t]->onShowMidiSettings = [this] { if (onShowMidiSettings) onShowMidiSettings(); };
         headerColumn.addAndMakeVisible(*headers[(size_t) t]);
     }
