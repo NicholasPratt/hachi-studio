@@ -179,6 +179,7 @@ target_sources(HachiStudioTests PRIVATE
     Source/Audio/MasterAnalysis.cpp
     Source/Audio/ChordDetect.cpp
     Source/Audio/PitchCorrect.cpp
+    Source/Audio/NoiseReduction.cpp
     Source/Project/Project.cpp
     Source/Project/DrumClip.cpp
     Source/Model/DrumPresets.cpp
@@ -189,6 +190,7 @@ target_sources(HachiStudioTests PRIVATE
     Source/UI/EffectEditor.cpp
     Source/UI/AutomationMenus.cpp
     Source/UI/EqEditor.cpp
+    Source/UI/NoiseReductionEditor.cpp
     Source/UI/ExternalArranger.cpp
     Source/UI/ExternalMidiPanel.cpp
     Source/UI/PianoRoll.cpp

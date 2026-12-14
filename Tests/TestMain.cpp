@@ -35,6 +35,7 @@
 #include "../Source/Audio/DrumSampler.h"
 #include "../Source/Audio/KeySampler.h"
 #include "../Source/Audio/PitchCorrect.h"
+#include "../Source/Audio/NoiseReduction.h"
 #include "../Source/Audio/SpringReverb.h"
 #include "../Source/Audio/ChordDetect.h"
 #include "../Source/Audio/ChordPreview.h"
@@ -5409,6 +5410,111 @@ public:
                 for (int i = offset; i < b.getNumSamples(); ++i)
                     worst = juce::jmax(worst, std::abs(b.getSample(0, i) - in.getSample(0, i - offset)));
                 expect(worst < 1.0e-6f, "dry is the input, delayed by the reported latency");
+            }
+
+            beginTest("Noise Reduction: learns a noise profile from a quiet bit and takes the noise out");
+            {
+                const auto noise = [](double seconds, int seed, float level)
+                {
+                    juce::AudioBuffer<float> b(2, (int) (seconds * kRate));
+                    juce::Random random(seed);
+                    for (int ch = 0; ch < 2; ++ch)
+                        for (int i = 0; i < b.getNumSamples(); ++i)
+                            b.setSample(ch, i, level * (2.0f * random.nextFloat() - 1.0f));
+                    return b;
+                };
+                // The level of a sine at hz, from its projection over [from, to).
+                const auto toneLevel = [](const juce::AudioBuffer<float>& b, double hz, double from, double to)
+                {
+                    double re = 0, im = 0;
+                    const int start = (int) (from * kRate), end = (int) (to * kRate);
+                    for (int i = start; i < end; ++i)
+                    {
+                        const double ph = juce::MathConstants<double>::twoPi * hz * i / kRate;
+                        re += b.getSample(0, i) * std::cos(ph);
+                        im += b.getSample(0, i) * std::sin(ph);
+                    }
+                    return 2.0 * std::sqrt(re * re + im * im) / (end - start);
+                };
+
+                Standalone<NoiseReductionEffect> p(fresh);
+                const int latency = juce::roundToInt(p.plugin->getLatencySeconds() * kRate);
+                expectEquals(latency, NoiseReductionEffect::kFftSize);
+
+                // Without a profile it lets everything through, a frame late.
+                const auto in = noise(1.0, 1, 0.3f);
+                auto b = in;
+                render(*p.plugin, b);
+                float worst = 0.0f;
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = latency; i < b.getNumSamples(); ++i)
+                        worst = juce::jmax(worst, std::abs(b.getSample(ch, i) - in.getSample(ch, i - latency)));
+                expect(worst < 1.0e-4f, "no profile: the input, delayed by the latency (" + juce::String(worst) + ")");
+
+                // Learning from silence keeps nothing.
+                p.plugin->reset();
+                p->startLearning();
+                juce::AudioBuffer<float> silence(2, (int) kRate);
+                silence.clear();
+                render(*p.plugin, silence);
+                expect(!p->stopLearning() && !p->hasProfile(), "silence isn't a noise profile");
+
+                // Learn the hiss.
+                p->startLearning();
+                b = noise(2.0, 2, 0.05f);
+                render(*p.plugin, b);
+                expectNear(p->getSecondsLearnt(), 2.0, 0.1, "seconds heard");
+                expect(p->stopLearning() && p->hasProfile(), "learnt");
+                expect(!p->isLearning());
+                expectNear(p->getProfileSeconds(), 2.0, 0.1, "seconds kept");
+                fresh.getUndoManager().undo();
+                expect(!p->hasProfile(), "Learn is one undo step");
+                fresh.getUndoManager().redo();
+                expect(p->hasProfile(), "and redo brings it back");
+
+                // Hiss alone (not the same hiss it learnt from) comes down by about Reduction.
+                p.plugin->reset();
+                const auto hiss = noise(3.0, 3, 0.05f);
+                b = hiss;
+                render(*p.plugin, b);
+                const float hissDb = juce::Decibels::gainToDecibels(rms(hiss, 0, 1.0, 3.0));
+                const float leftDb = juce::Decibels::gainToDecibels(rms(b, 0, 1.0, 3.0));
+                logMessage("hiss " + juce::String(hissDb, 1) + " dB, left " + juce::String(leftDb, 1) + " dB");
+                expect(hissDb - leftDb > 14.0f && hissDb - leftDb < 20.0f, "Reduction 18 dB takes it down about that much");
+
+                // A tone over the hiss keeps its level.
+                p.plugin->reset();
+                auto mixed = sine(1000.0, 3.0, 0.3f);
+                for (int ch = 0; ch < 2; ++ch)
+                    mixed.addFrom(ch, 0, hiss, ch, 0, mixed.getNumSamples());
+                b = mixed;
+                render(*p.plugin, b);
+                const double kept = toneLevel(b, 1000.0, 1.0, 3.0);
+                logMessage("tone " + juce::String(kept, 4));
+                expectNear(kept, 0.3, 0.3 * 0.06, "the tone comes through");
+
+                // Listen plays what it takes away: most of the hiss, none of the tone.
+                set(p->listen, 1.0f);
+                p.plugin->reset();
+                b = mixed;
+                render(*p.plugin, b);
+                expect(toneLevel(b, 1000.0, 1.0, 3.0) < 0.3 * 0.1, "the tone isn't in what's removed");
+                expect(rms(b, 0, 1.0, 3.0) > 0.5f * rms(hiss, 0, 1.0, 3.0), "the hiss is");
+                set(p->listen, 0.0f);
+
+                // Kept with the effect, and read back at another sample rate.
+                const auto stored = p->state["noiseProfile"].toString();
+                expectEquals((int) NoiseReductionEffect::decodeProfile(stored).size(), NoiseReductionEffect::kBins);
+                const float at1k = p->noisePower(juce::roundToInt(1000.0 * NoiseReductionEffect::kFftSize / kRate));
+                p.plugin->baseClassDeinitialise();
+                p.plugin->baseClassInitialise({ te::TimePosition(), kRate * 2, 512 });
+                const float at1kDouble = p->noisePower(juce::roundToInt(1000.0 * NoiseReductionEffect::kFftSize / (kRate * 2)));
+                expectNear(at1kDouble, at1k, at1k * 0.5f, "the profile is read by frequency at another rate");
+                p.plugin->baseClassDeinitialise();
+                p.plugin->baseClassInitialise({ te::TimePosition(), kRate, 512 });
+
+                p->clearProfile();
+                expect(!p->hasProfile(), "Clear forgets it");
             }
 
             beginTest("Pitch Correct: finds a voice's pitch, picks the scale's nearest note, and tunes to it");

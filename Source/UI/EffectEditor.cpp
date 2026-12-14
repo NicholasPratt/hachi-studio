@@ -1,6 +1,7 @@
 #include "EffectEditor.h"
 #include "SamplerEditors.h"
 #include "EqEditor.h"
+#include "NoiseReductionEditor.h"
 #include "../Audio/AnalogSynth.h"
 #include "../Audio/MidiControl.h"
 #include "../Model/TrackPalette.h"
@@ -1485,6 +1486,8 @@ void EffectEditor::install(AudioEngine* engine, Project* project)
             return std::make_unique<MidiControlEditor>(*midi);
         if (auto* eq = dynamic_cast<EqEffect*>(&e))
             return std::make_unique<EqEditor>(*eq);
+        if (auto* noise = dynamic_cast<NoiseReductionEffect*>(&e))
+            return std::make_unique<NoiseReductionEditor>(*noise);
         return std::make_unique<EffectEditor>(e);
     };
 }
