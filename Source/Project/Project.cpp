@@ -168,7 +168,7 @@ void Project::setEdit(std::unique_ptr<te::Edit> newEdit, bool fresh)
     engine.attachEdit(edit.get(), fresh);
     editState.addListener(this);
 
-    arrangement = {};
+    replaceLanes({});
     rebuild();
     cancelPendingUpdate();
     settingUp = false;
@@ -218,6 +218,14 @@ void Project::readClips(te::AudioTrack& track, std::vector<Clip>& lane, juce::in
     std::sort(lane.begin(), lane.end(), [](const Clip& a, const Clip& b) { return a.start < b.start; });
 }
 
+void Project::replaceLanes(Arrangement next)
+{
+    jassert(next.laneCount() == arrangement.laneCount());
+    for (size_t t = 0; t < arrangement.tracks.size(); ++t)
+        arrangement.tracks[t] = t < next.tracks.size() ? std::move(next.tracks[t]) : std::vector<Clip>();
+    arrangement.nextClipId = next.nextClipId;
+}
+
 void Project::rebuild()
 {
     if (edit == nullptr)
@@ -253,7 +261,7 @@ void Project::rebuild()
         for (int t = 0; t < kNumTracks; ++t)
             if (!next.tracks[(size_t) t].empty() && !engine.isTrackMidi(t))
                 rememberTakes(t, next.tracks[(size_t) t]);
-        arrangement = std::move(next);
+        replaceLanes(std::move(next));
         if (onChanged && !settingUp)
             onChanged();
     }

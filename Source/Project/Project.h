@@ -285,6 +285,9 @@ private:
     juce::File autosaveFile;
     juce::String autosaved;   // what the recovery copy holds, so an unchanged song isn't written again
     void rebuild();
+    /** Takes `next`'s clips lane by lane, keeping the lanes themselves where they are, so a
+        reference to getArrangement().tracks[t] stays valid across edits. */
+    void replaceLanes(Arrangement next);
     void writeToEdit(const Arrangement& target);
     bool importLegacy(const juce::XmlElement& xml, const juce::File& projectFolder, juce::String& error);
     juce::File makeUntitledFolder() const;
