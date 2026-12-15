@@ -485,33 +485,109 @@ void MainComponent::paste()
     pasteClips(clipboard, arrange->getSelectedTrack(), engine.getPosition(), true);
 }
 
+namespace
+{
+    /** The Duplicate dialog: type a count (cursor up and down step it), or click a preset. */
+    struct DuplicateWindow final : juce::AlertWindow, private juce::KeyListener
+    {
+        static constexpr int maxCopies = 100;
+
+        DuplicateWindow(int count, juce::Component* parent)
+            : juce::AlertWindow("Duplicate", "How many copies? They go end to end after the selection.\n"
+                                "Cursor up and down change the number.",
+                                juce::MessageBoxIconType::NoIcon, parent)
+        {
+            // The presets sit in a row above the count box; AlertWindow's own buttons all go along the bottom.
+            for (int preset : { 3, 7 })
+            {
+                auto* button = presets.add(new juce::TextButton(juce::String(preset) + "x"));
+                button->setSize(60, 24);
+                button->setWantsKeyboardFocus(false);
+                button->onClick = [this, preset] { exitModalState(presetResult(preset)); };
+                presetRow.addAndMakeVisible(button);
+            }
+            presetRow.setSize(60 * presets.size() + 8 * (presets.size() - 1), 24);
+            for (int i = 0; i < presets.size(); ++i)
+                presets[i]->setTopLeftPosition(i * 68, 0);
+            addCustomComponent(&presetRow);
+
+            addTextEditor("count", juce::String(count), "Copies:");
+            if (auto* editor = getTextEditor("count"))
+            {
+                editor->setInputRestrictions(3, "0123456789");
+                editor->selectAll();
+                editor->addKeyListener(this);
+            }
+            addButton("Duplicate", 1, juce::KeyPress(juce::KeyPress::returnKey));
+            addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+        }
+
+        ~DuplicateWindow() override
+        {
+            removeCustomComponent(0);   // presetRow is a member, so it goes before AlertWindow's destructor runs
+            if (auto* editor = getTextEditor("count"))
+                editor->removeKeyListener(this);
+        }
+
+        static int presetResult(int copies) { return 100 + copies; }
+
+        /** The number of copies a modal result asks for, or 0 for none. */
+        int copiesFor(int result) const
+        {
+            if (result > 100)
+                return result - 100;
+            if (result == 1)
+                return juce::jlimit(0, maxCopies, getTextEditorContents("count").getIntValue());
+            return 0;
+        }
+
+    private:
+        juce::Component presetRow;
+        juce::OwnedArray<juce::TextButton> presets;
+
+        using juce::AlertWindow::keyPressed;
+
+        bool keyPressed(const juce::KeyPress& key, juce::Component* origin) override
+        {
+            const int step = key.getKeyCode() == juce::KeyPress::upKey ? 1
+                           : key.getKeyCode() == juce::KeyPress::downKey ? -1 : 0;
+            auto* editor = dynamic_cast<juce::TextEditor*>(origin);
+            if (step == 0 || editor == nullptr)
+                return false;
+            const int count = juce::jlimit(1, maxCopies, editor->getText().getIntValue() + step);
+            editor->setText(juce::String(count), false);
+            editor->selectAll();
+            return true;
+        }
+    };
+}
+
 void MainComponent::askToDuplicate()
 {
     if (arrange->getLanes().getSelection().empty())
         return;
 
-    auto* window = new juce::AlertWindow("Duplicate", "How many copies? They go end to end after the selection.",
-                                         juce::MessageBoxIconType::NoIcon, this);
-    window->addTextEditor("count", juce::String(lastDuplicateCount), "Copies:");
-    if (auto* editor = window->getTextEditor("count"))
-    {
-        editor->setInputRestrictions(3, "0123456789");
-        editor->selectAll();
-    }
-    window->addButton("Duplicate", 1, juce::KeyPress(juce::KeyPress::returnKey));
-    window->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
-
+    auto* window = new DuplicateWindow(lastDuplicateCount, this);
     juce::Component::SafePointer<MainComponent> safe(this);
     window->enterModalState(true, juce::ModalCallbackFunction::create([safe, window](int result)
     {
-        if (safe == nullptr || result != 1)
+        const int count = window->copiesFor(result);
+        if (safe == nullptr || count < 1)
             return;
-        const int count = window->getTextEditorContents("count").getIntValue();
-        if (count < 1)
-            return;
-        safe->lastDuplicateCount = juce::jmin(count, 100);
-        safe->duplicateSelection(safe->lastDuplicateCount);
+        safe->lastDuplicateCount = count;
+        safe->duplicateSelection(count);
     }), true);
+
+    // AlertWindow hands focus to its buttons; put it in the count box so the cursor keys work at once.
+    juce::Component::SafePointer<juce::TextEditor> editor(window->getTextEditor("count"));
+    juce::MessageManager::callAsync([editor]
+    {
+        if (editor != nullptr && editor->isShowing())
+        {
+            editor->grabKeyboardFocus();
+            editor->selectAll();
+        }
+    });
 }
 
 void MainComponent::duplicateSelection(int times)
