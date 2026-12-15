@@ -147,6 +147,7 @@ public:
     juce::KnownPluginList& getKnownPlugins() { return engine.getPluginManager().knownPluginList; }
     /** The track's inserts in signal order. */
     std::vector<te::Plugin*> getInserts(int track) const;
+    void getInserts(int track, std::vector<te::Plugin*>& destination) const;
     /** Loads a plugin and adds it after the track's other inserts, as one undo step. */
     te::Plugin* addInsert(int track, const juce::PluginDescription&, juce::String& error);
     /** Loads a plugin, or explains why it couldn't be. */

@@ -91,7 +91,7 @@ struct VCF
   float mCacheFrq = -1.f;
   float mCacheRes = -1.f;
   bool  mCacheJ106 = false;
-  float mCacheK = 0.f;
+  float mPeakCompensation = 1.f;
   float mCacheG = 0.f;
 
   // ----- per-UpdateCoeffs() derived coefficients -----
@@ -104,7 +104,7 @@ struct VCF
     float invKFbScale;
     float noiseLevel;    // adaptive thermal noise (control-rate)
     float otaScale;      // per-stage OTA drive (constant kOTAScaleBase)
-  } mC;
+  } mC {};
 
   VCF() {}
 
@@ -131,15 +131,6 @@ struct VCF
     if (x < -3.f) return -1.f;
     float x2 = x * x;
     return x * (27.f + x2) / (27.f + 9.f * x2);
-  }
-
-  // Derivative of OTASat (sech² approximant), for Newton-Raphson.
-  static float OTASatDeriv(float x)
-  {
-    if (x > 3.f || x < -3.f) return 0.f;
-    float x2 = x * x;
-    float d = 27.f + 9.f * x2;
-    return 27.f * (27.f - 3.f * x2) / (d * d);
   }
 
   // Resonance slider → feedback gain k.
@@ -220,10 +211,22 @@ struct VCF
     float y = s + g1 * (x - s);
     float diff = x - y;
     float sd = diff * otaScale;
-    float t = OTASat(sd) / otaScale;
-    float f = y - s - g * t;
-    float df = 1.f + g * OTASatDeriv(sd);
-    y -= f / df;
+    // Hachi: combine the Padé saturation and derivative into one Newton
+    // quotient. Multiplying both sides by d² removes two serial divisions.
+    if (fabsf(sd) <= 3.f)
+    {
+      const float x2 = sd * sd;
+      const float d = 27.f + 9.f * x2;
+      const float d2 = d * d;
+      const float f = (y - s) * d2 - g * diff * (27.f + x2) * d;
+      const float df = d2 + g * 27.f * (27.f - 3.f * x2);
+      y -= f / df;
+    }
+    else
+    {
+      // Outside the approximation's domain the saturation is flat.
+      y -= y - s - g * (std::copysign(1.f, sd) / otaScale);
+    }
     s = 2.f * y - s;
     return y;
   }
@@ -237,28 +240,62 @@ struct VCF
 
     if (frqUnclamped != mCacheFrq || res != mCacheRes || mJ106Res != mCacheJ106)
     {
-      mCacheFrq = frqUnclamped;
-      mCacheRes = res;
-      mCacheJ106 = mJ106Res;
-
-      float k = mJ106Res ? ResK_J106(res) : ResK_J6(res);
-      if (!mJ106Res) k = SoftClipK(k);
-
-      // ---- Anti-aliasing at 1× OS ----
-      // At 1× there is no decimator after the VCF — the filter output
-      // goes straight to the 96 kHz mix bus. Any resonant peak above
-      // frq ≈ 0.7 (output Nyquist × 0.7) sits too close to Nyquist and
-      // folds audibly. Fade k to zero across frq 0.7→0.9 so even broad
-      // (non-self-oscillating) peaks collapse before reaching Nyquist.
-      // At 2× and 4× this isn't needed: the decimator's stopband catches
-      // near-Nyquist content on the way to the 96 kHz output.
-      if (mOversample == 1 && frq > 0.7f)
+      // Sweeping cutoff only changes the resonance curve in 1x mode.
+      if (mCacheFrq < 0.f || mOversample == 1 || res != mCacheRes || mJ106Res != mCacheJ106)
       {
-        float fade = std::max(1.f - (frq - 0.7f) / 0.2f, 0.f);
-        k *= fade;
-      }
+        mCacheRes = res;
+        mCacheJ106 = mJ106Res;
 
-      mCacheK = k;
+        float k = mJ106Res ? ResK_J106(res) : ResK_J6(res);
+        if (!mJ106Res) k = SoftClipK(k);
+
+        // ---- Anti-aliasing at 1× OS ----
+        // At 1× there is no decimator after the VCF — the filter output
+        // goes straight to the 96 kHz mix bus. Any resonant peak above
+        // frq ≈ 0.7 (output Nyquist × 0.7) sits too close to Nyquist and
+        // folds audibly. Fade k to zero across frq 0.7→0.9 so even broad
+        // (non-self-oscillating) peaks collapse before reaching Nyquist.
+        // At 2× and 4× this isn't needed: the decimator's stopband catches
+        // near-Nyquist content on the way to the 96 kHz output.
+        if (mOversample == 1 && frq > 0.7f)
+        {
+          float fade = std::max(1.f - (frq - 0.7f) / 0.2f, 0.f);
+          k *= fade;
+        }
+
+        mC.k = k;
+
+        // Peak-pull compensation — empirical fit from HW noise grid.
+        // A bilinear 4-pole TPT cascade intrinsically pulls its peak
+        // below nominal cutoff, but HW shows only a mild, roughly
+        // constant pull (~+150-300¢ across k=1..3.5, falling to 0 at
+        // k≥4). Theoretical linear-bilinear pull curve overcompensates
+        // at low k — likely because HW's BA662 loop has phase
+        // characteristics the ideal model doesn't capture. Fit is
+        // 3rd-order polynomial in k, calibrated directly to 10×10
+        // noise grid measurement.
+        //
+        // Edge fades: below k=1 the filter is in pure-rolloff regime
+        // with no resonant peak to compensate for, so logM fades to 0
+        // linearly. Above k=3.7, approaching self-oscillation, the
+        // natural pull collapses to 0 on HW (peak sits on dacToHz
+        // target at R=127); fade linearly to 0 by k=4.4 to avoid
+        // pushing self-osc pitch above target.
+        float kFit = std::clamp(k, 0.f, 5.0f);
+        float logM = 0.20646f + kFit * (-0.04140f + kFit * (0.00602f - kFit * 0.00127f));
+        if (k < 1.0f) logM *= std::max(k, 0.f);
+        if (k > 3.7f)
+        {
+          float fade = std::max(0.f, (4.4f - k) / 0.7f);
+          fade = std::min(1.f, fade);
+          logM *= fade;
+        }
+        mPeakCompensation = expf(logM);
+        float baseFbScale = 4.20f * std::clamp((k - 2.5f) * 1.0f, 0.3f, 1.f);
+        mC.kFbScale = baseFbScale;
+        mC.invKFbScale = 1.f / mC.kFbScale;
+      }
+      mCacheFrq = frqUnclamped;
 
       // frqOver is clamped at 0.85 as a numerical safety bound — at 0.85,
       // g = tan(0.85·π/2) ≈ 6.3, near the top of where the bilinear-
@@ -270,32 +307,7 @@ struct VCF
       float frqOver = std::min(frq * mOverScale, 0.85f);
       mCacheG = tanf(frqOver * static_cast<float>(M_PI) * 0.5f);
 
-      // Peak-pull compensation — empirical fit from HW noise grid.
-      // A bilinear 4-pole TPT cascade intrinsically pulls its peak
-      // below nominal cutoff, but HW shows only a mild, roughly
-      // constant pull (~+150-300¢ across k=1..3.5, falling to 0 at
-      // k≥4). Theoretical linear-bilinear pull curve overcompensates
-      // at low k — likely because HW's BA662 loop has phase
-      // characteristics the ideal model doesn't capture. Fit is
-      // 3rd-order polynomial in k, calibrated directly to 10×10
-      // noise grid measurement.
-      //
-      // Edge fades: below k=1 the filter is in pure-rolloff regime
-      // with no resonant peak to compensate for, so logM fades to 0
-      // linearly. Above k=3.7, approaching self-oscillation, the
-      // natural pull collapses to 0 on HW (peak sits on dacToHz
-      // target at R=127); fade linearly to 0 by k=4.4 to avoid
-      // pushing self-osc pitch above target.
-      float kFit = std::clamp(k, 0.f, 5.0f);
-      float logM = 0.20646f + kFit * (-0.04140f + kFit * (0.00602f - kFit * 0.00127f));
-      if (k < 1.0f) logM *= std::max(k, 0.f);
-      if (k > 3.7f)
-      {
-        float fade = std::max(0.f, (4.4f - k) / 0.7f);
-        fade = std::min(1.f, fade);
-        logM *= fade;
-      }
-      mCacheG *= expf(logM);
+      mCacheG *= mPeakCompensation;
       mCacheG = std::min(mCacheG, 10.f);
 
       // ---- Derived coefficients (all depend only on cached frq/res) ----
@@ -305,19 +317,14 @@ struct VCF
       const float g1_3 = g1_2 * g1;
       const float G = g1_2 * g1_2;
 
-      mC.k = k;
       mC.g = g;
       mC.g1 = g1;
       mC.g1_2 = g1_2;
       mC.g1_3 = g1_3;
       mC.G = G;
-      mC.invDen = 1.f / (1.f + k * G);
+      mC.invDen = 1.f / (1.f + mC.k * G);
 
       mC.otaScale = kOTAScaleBase;
-
-      float baseFbScale = 4.20f * std::clamp((k - 2.5f) * 1.0f, 0.3f, 1.f);
-      mC.kFbScale = baseFbScale;
-      mC.invKFbScale = 1.f / mC.kFbScale;
     }
 
     // Adaptive noise level — runs every call because mInputEnv and state

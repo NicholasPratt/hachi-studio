@@ -104,6 +104,7 @@ namespace Cloudseed
 		void SetSamplerate(int samplerate)
 		{
 			this->samplerate = samplerate;
+			preDelay.Prepare(samplerate);
 			highPass.SetSamplerate(samplerate);
 			lowPass.SetSamplerate(samplerate);
 			diffuser.SetSamplerate(samplerate);
@@ -328,7 +329,6 @@ namespace Cloudseed
 		void Process(float* input, float* output, int bufSize)
 		{
 			float tempBuffer[BUFFER_SIZE];
-			float earlyOutBuffer[BUFFER_SIZE];
 			float lineOutBuffer[BUFFER_SIZE];
 			float lineSumBuffer[BUFFER_SIZE];
 
@@ -354,7 +354,6 @@ namespace Cloudseed
 			if (diffuserEnabled)
 				diffuser.Process(tempBuffer, tempBuffer, bufSize);
 			
-			Utils::Copy(earlyOutBuffer, tempBuffer, bufSize);
 			Utils::ZeroBuffer(lineSumBuffer, bufSize);
 			for (int i = 0; i < lineCount; i++)
 			{
@@ -368,7 +367,7 @@ namespace Cloudseed
 			for (int i = 0; i < bufSize; i++)
 			{
 				output[i] = dryOut * input[i]
-					+ earlyOut * earlyOutBuffer[i]
+					+ earlyOut * tempBuffer[i]
 					+ lineOut * lineSumBuffer[i];
 			}
 		}

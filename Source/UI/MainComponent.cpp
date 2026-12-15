@@ -321,6 +321,26 @@ void MainComponent::timerCallback()
     }
     mixer->tickSpectra();   // also switches the analysers off while the mixer is hidden
 
+    // Freeze at most one idle part per interval. A render takes over the
+    // transport, so never start one during playback, a drag or a dialog.
+    if (!autoFreeze || engine.getState() != AudioEngine::State::Stopped || project.getEdit().isRendering()
+        || juce::Component::getCurrentlyModalComponent() != nullptr || juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown())
+        stoppedTicks = 0;
+    else if (++stoppedTicks >= 15 * 30)
+    {
+        stoppedTicks = 0;
+        for (int t = 0; t < kNumTracks; ++t)
+            if (t != arrange->getSelectedTrack() && project.canFreezeInstrument(t))
+            {
+                const auto result = project.freezeInstrument(t, true);
+                if (result.failed())
+                {
+                    autoFreeze = false;
+                    showError("Automatic freezing paused", result.getErrorMessage());
+                }
+                break;
+            }
+    }
     autosaveIfDue();
     transport->tick(project.canRecall(arrange->getSelectedTrack()));
     transport->setDrumPatternsAvailable(selectedDrumSampler() != nullptr);
@@ -352,6 +372,7 @@ void MainComponent::changeListenerCallback(juce::ChangeBroadcaster*)
 
 void MainComponent::projectChanged()
 {
+    stoppedTicks = 0;
     arrange->projectChanged();
     transport->refresh();
     mixer->refresh();
@@ -760,6 +781,28 @@ void MainComponent::perform(int command, Context context)
         case cmdExportStems: exportMix(true); break;
         case cmdQuit: juce::JUCEApplication::getInstance()->systemRequestedQuit(); break;
         case cmdBounce:   if (stopped) showBounce(); break;
+        case cmdAutoFreeze: autoFreeze = !autoFreeze; stoppedTicks = 0; break;
+        case cmdFreeze: case cmdFreezeAll: case cmdThawAll:
+            if (stopped)
+            {
+                if (command == cmdThawAll || (command == cmdFreeze && project.isInstrumentFrozen(arrange->getSelectedTrack())))
+                    autoFreeze = false;
+                juce::StringArray errors;
+                for (int t = 0; t < kNumTracks; ++t)
+                {
+                    if (command == cmdFreeze && t != arrange->getSelectedTrack())
+                        continue;
+                    const bool frozen = project.isInstrumentFrozen(t);
+                    if ((command == cmdFreezeAll && !project.canFreezeInstrument(t)) || (command == cmdThawAll && !frozen))
+                        continue;
+                    const auto result = project.freezeInstrument(t, !frozen);
+                    if (result.failed())
+                        errors.add(engine.getTrack(t).name + " — " + result.getErrorMessage());
+                }
+                if (!errors.isEmpty())
+                    showError("Freeze instruments", errors.joinIntoString("\n"));
+            }
+            break;
         case cmdAudioSettings: showAudioSettings(); break;
         case cmdMidiSettings: showMidiSettings(); break;
         case cmdPlugins: showPluginManager(engine); break;
@@ -886,6 +929,24 @@ juce::PopupMenu MainComponent::getMenuForIndex(int index, const juce::String&)
             m.addSeparator();
             m.addItem(item(cmdImport, "Import Audio...", stopped));
             m.addItem(item(cmdBounce, "Bounce Tracks...", stopped));
+            {
+                const int t = arrange->getSelectedTrack();
+                const bool frozen = project.isInstrumentFrozen(t);
+                bool canFreeze = false, canThaw = false;
+                for (int i = 0; i < kNumTracks; ++i)
+                {
+                    canFreeze |= project.canFreezeInstrument(i);
+                    canThaw |= project.isInstrumentFrozen(i);
+                }
+                juce::PopupMenu instruments;
+                instruments.addItem(item(cmdFreeze, frozen ? "Unfreeze Selected Instrument" : "Freeze Selected Instrument",
+                                         stopped && (frozen || project.canFreezeInstrument(t))));
+                instruments.addItem(item(cmdFreezeAll, "Freeze All Eligible Instruments", stopped && canFreeze));
+                instruments.addItem(item(cmdThawAll, "Unfreeze All Instruments", stopped && canThaw));
+                instruments.addSeparator();
+                instruments.addItem(item(cmdAutoFreeze, "Auto Freeze While Stopped", true, autoFreeze));
+                m.addSubMenu("Instrument Freezing", instruments);
+            }
             m.addItem(item(cmdExport, "Export Audio...", stopped));
             m.addItem(item(cmdExportStems, "Export Stems...", stopped));
             m.addSeparator();

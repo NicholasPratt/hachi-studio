@@ -96,12 +96,13 @@ InsertSlots::InsertSlots(AudioEngine& e, Project& p, int trackIndex) : engine(e)
 
 void InsertSlots::refresh()
 {
-    std::vector<Slot> now;
-    for (auto* plugin : engine.getInserts(index))
-        now.push_back({ plugin, plugin->getName(), plugin->isEnabled() });
-    if (now != slots)
+    engine.getInserts(index, plugins);
+    pendingSlots.clear();
+    for (auto* plugin : plugins)
+        pendingSlots.push_back({ plugin, plugin->getName(), plugin->isEnabled() });
+    if (pendingSlots != slots)
     {
-        slots = std::move(now);
+        slots.swap(pendingSlots);
         endDrag();   // what was being dragged may have gone
         repaint();
     }
@@ -517,7 +518,12 @@ void ChannelStrip::refresh()
     const auto text = dbText(fader.getValue());
     if (faderValue.getText() != text)
         faderValue.setText(text, juce::dontSendNotification);
-    repaint(0, 0, getWidth(), 22);
+    if (paintedName != params.name || paintedColour != params.colour)
+    {
+        paintedName = params.name;
+        paintedColour = params.colour;
+        repaint(0, 0, getWidth(), 22);
+    }
 }
 
 void ChannelStrip::paint(juce::Graphics& g)

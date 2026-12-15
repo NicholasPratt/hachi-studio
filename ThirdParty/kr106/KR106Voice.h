@@ -18,6 +18,9 @@
 namespace kr106
 {
 
+// Base-rate data passed to the four-voice filter kernel.
+struct FilterInput { float a, b, gain, g1, invDen, env; };
+
 // ============================================================
 // KR106Voice — complete per-voice signal chain
 // ============================================================
@@ -1130,7 +1133,7 @@ public:
   //         ACCUMULATES into mixBus[i*mOversample + k]. The DSP is
   //         responsible for clearing it and decimating afterwards.
   void ProcessSamplesAccumulating(T** inputs, float* mixBus, int nInputs, int startIdx,
-                                  int nFrames)
+                                  int nFrames, FilterInput* batch = nullptr)
   {
     double pitch     = mPitch;
     double pitchBend = mPitchBend;
@@ -1154,6 +1157,21 @@ public:
     T* noiseBuffer = (nInputs > 2 && inputs[2]) ? inputs[2] : nullptr;
     float noiseAT = (noiseBuffer && mDcoNoise > 0.f) ? mDcoNoise : 0.f;
 
+    // Hachi: these pitch terms are constant between MIDI events. Only
+    // portamento moves the keyboard tracking frequency within this span.
+    const float pitchOffset = mOctTranspose / 12.f + mPitchOffset;
+    const float pitchDepth = mDcoLfo + mBenderModAmt * mBendLfo;
+    const float bend = mRawBend * mBendDco;
+    const float fixedRatio = pitchDepth == 0.f ? exp2f(pitchOffset + bend) : 0.f;
+    const float kbdRatio = mModel != kJ106 ? exp2f(pitchOffset) : 0.f;
+    const float kbdRef = mModel == kJ6 ? 32.703f : 261.626f;
+    const float logCutoff = mModel != kJ106
+        ? logf(mModel == kJ60 ? mVcfFreqJ60 : mVcfFreq) + mVcfFreqOffset : 0.f;
+    auto trackedCutoff = [&] {
+      return logCutoff + logf(baseFreq * kbdRatio / kbdRef) * mVcfKbd;
+    };
+    float cutoff = mModel != kJ106 && baseFreq > 0.f ? trackedCutoff() : 0.f;
+
     for (int i = startIdx; i < startIdx + nFrames; i++)
     {
       if (mPortaEnabled && mGlidePitch != targetPitch)
@@ -1163,7 +1181,9 @@ public:
           mGlidePitch += (diff > 0.f) ? mPortaStep : -mPortaStep;
         else
           mGlidePitch = targetPitch;
-        baseFreq = 440.f * powf(2.f, mGlidePitch + static_cast<float>(pitchBend));
+        baseFreq = 440.f * exp2f(mGlidePitch + static_cast<float>(pitchBend));
+        if (mModel != kJ106)
+          cutoff = trackedCutoff();
       }
 
       float lfo = lfoBuffer ? static_cast<float>(lfoBuffer[i]) : 0.f;
@@ -1238,15 +1258,16 @@ public:
 
       // --- Pitch modulation ---
       // mDcoLfo is in semitones (from dcoLfoDepth6/106).
-      float lfoSemitones = lfo * (mDcoLfo + mBenderModAmt * mBendLfo);
-      float pitchMod =
-          mOctTranspose / 12.f + mPitchOffset + lfoSemitones / 12.f + mRawBend * mBendDco;
-      float freq = baseFreq * powf(2.f, pitchMod);
+      float freq = baseFreq * (pitchDepth == 0.f ? fixedRatio
+          : exp2f(pitchOffset + lfo * pitchDepth / 12.f + bend));
       float cps  = freq / mSampleRate;
 
       // Safety clamp — nothing to write, skip the inner 4× loop.
       if (cps <= 0.f || cps >= 0.5f)
+      {
+        if (batch) batch[i - startIdx] = {};
         continue;
+      }
 
       // --- VCF frequency calculation (base-rate normalized to base Nyquist) ---
       float vcfCPS;
@@ -1257,18 +1278,7 @@ public:
         static constexpr float kSemiToLogFreq = 0.05776f;
 
         float envScale = (mVcfEnvInvert > 0) ? kEnvScale : kEnvInvScale;
-        float vcfBaseHz = (mModel == kJ60) ? mVcfFreqJ60
-                        : mVcfFreq; // J6 (J106 takes the other branch)
-        // J6: KBD tracks from C1 (32.7 Hz). J60 and J106: from C4 (261.6 Hz).
-        float kbdRef    = (mModel == kJ6) ? 32.703f : 261.626f;
-        float vcfFrq = logf(vcfBaseHz) + mVcfFreqOffset;
-
-        // J6: KBD tracking sees the pitch CV (octave switch + portamento)
-        // but not LFO or pitch bend. Bend modulates the VCF separately
-        // (line 608) -- the KBD tracking tap is before the bender summing point.
-        float kbdPitch = mOctTranspose / 12.f + mPitchOffset;
-        float kbdFreq = baseFreq * powf(2.f, kbdPitch);
-        vcfFrq += logf(kbdFreq / kbdRef) * mVcfKbd;
+        float vcfFrq = cutoff;
         vcfFrq += env * mVcfEnv * envScale * float(mVcfEnvInvert);
         vcfFrq += lfo * mVcfLfo * kSemiToLogFreq;
         vcfFrq += 4.15888f * mRawBend * mBendVcf;
@@ -1357,6 +1367,12 @@ public:
           float s2_0, s2_1;
           mOscUp1.process_sample(s2_0, s2_1, oscOut);
 
+          if (batch)
+          {
+            batch[i - startIdx] = { DcBlockPostOsc(s2_0), DcBlockPostOsc(s2_1), vcaGain,
+                                    mVCF.mC.g1, mVCF.mC.invDen, mVCF.mInputEnv };
+            continue;
+          }
           mixSlot[0] += DcBlockPostVcf(mVCF.ProcessSample(DcBlockPostOsc(s2_0))) * vcaGain;
           mixSlot[1] += DcBlockPostVcf(mVCF.ProcessSample(DcBlockPostOsc(s2_1))) * vcaGain;
         }

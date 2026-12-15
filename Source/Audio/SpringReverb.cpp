@@ -69,8 +69,6 @@ struct Spring
 
     void clear()
     {
-        for (auto& ring : xs) ring.fill(0.0f);
-        for (auto& ring : ys) ring.fill(0.0f);
         std::fill(line.begin(), line.end(), 0.0f);
         feedback = 0.0f;
         damping.z1 = damping.z2 = 0.0f;
@@ -84,20 +82,8 @@ struct Spring
         return (delaySamples + kAllpasses * stretch * (1.0 - a) / (1.0 + a)) / sampleRate;
     }
 
-    float process(float input, float gain)
+    float processDispersed(float v, float gain)
     {
-        float v = input + feedback;
-
-        const int read = (pos - stretch) & (kRing - 1);
-        for (int i = 0; i < kAllpasses; ++i)
-        {
-            const float y = kDispersion * v + xs[(size_t) i][(size_t) read] - kDispersion * ys[(size_t) i][(size_t) read];
-            xs[(size_t) i][(size_t) pos] = v;
-            ys[(size_t) i][(size_t) pos] = y;
-            v = y;
-        }
-        pos = (pos + 1) & (kRing - 1);
-
         v = dcBlock.process(damping.process(v));
         line[(size_t) write] = v;
         write = (write + 1) & mask;
@@ -118,8 +104,7 @@ struct Spring
         return out;
     }
 
-    std::array<std::array<float, kRing>, kAllpasses> xs {}, ys {};
-    int pos = 0, stretch = 5;
+    int stretch = 5;
     std::vector<float> line;
     int write = 0, mask = 0;
     double sampleRate = 48000.0, delaySamples = 1000.0, wobbleDepth = 6.0, phase = 0.0, lfoIncrement = 0.0;
@@ -134,7 +119,35 @@ struct SpringReverb::Tank
     std::array<Spring, 4> springs;   // left: 0 and 1, right: 2 and 3
     std::array<HighPass, 2> inputLowCut;
     std::array<HighPass, 2> outputLowCut;
-    float lastTone = -1.0f;
+    bool sleeping = true;
+    int quietFrames = 0;
+    float lastTone = -1.0f, lastDecay = -1.0f;
+    std::array<float, 4> gains {};
+
+    // All four springs have the same stretch. Keep their values side by side
+    // so the compiler can use four-wide arithmetic even on SSE2 and NEON.
+    // Stage i's output is already stage i+1's input, including in history.
+    using Frame = std::array<float, 4>;
+    alignas(16) std::array<std::array<Frame, Spring::kAllpasses + 1>, Spring::kRing> history {};
+    int pos = 0;
+
+    Frame disperse(float input)
+    {
+        const auto& past = history[(size_t) ((pos - springs[0].stretch) & (Spring::kRing - 1))];
+        auto& now = history[(size_t) pos];
+        pos = (pos + 1) & (Spring::kRing - 1);
+        Frame v;
+        for (size_t j = 0; j < v.size(); ++j)
+            v[j] = input + springs[j].feedback;
+        now[0] = v;
+        for (size_t i = 0; i < Spring::kAllpasses; ++i)
+        {
+            for (size_t j = 0; j < v.size(); ++j)
+                v[j] = Spring::kDispersion * v[j] + past[i][j] - Spring::kDispersion * past[i + 1][j];
+            now[i + 1] = v;
+        }
+        return v;
+    }
 
     void prepare(double rate)
     {
@@ -150,6 +163,9 @@ struct SpringReverb::Tank
 
     void clear()
     {
+        sleeping = true;
+        quietFrames = 0;
+        history = {};
         for (auto& s : springs) s.clear();
         for (auto& f : inputLowCut) f.x1 = f.y1 = 0.0f;
         for (auto& f : outputLowCut) f.x1 = f.y1 = 0.0f;
@@ -174,10 +190,13 @@ void SpringReverb::process(Tank& t, float* left, float* right, int numSamples, f
         for (auto& s : t.springs) s.damping.set(hz, t.sampleRate);
         t.lastTone = toneAmount;
     }
-    std::array<float, 4> gains {};
-    const double seconds = decaySeconds(decayAmount);
-    for (size_t i = 0; i < gains.size(); ++i)
-        gains[i] = (float) std::pow(10.0, -3.0 * t.springs[i].loopSeconds() / seconds);
+    if (!juce::exactlyEqual(decayAmount, t.lastDecay))
+    {
+        const double seconds = decaySeconds(decayAmount);
+        for (size_t i = 0; i < t.gains.size(); ++i)
+            t.gains[i] = (float) std::pow(10.0, -3.0 * t.springs[i].loopSeconds() / seconds);
+        t.lastDecay = decayAmount;
+    }
 
     // Wet at 1/3, as on Bus 1, gives a tail about as loud as what goes in.
     const float wetGain = wetAmount * 3.0f * 2.4f;
@@ -188,8 +207,11 @@ void SpringReverb::process(Tank& t, float* left, float* right, int numSamples, f
         float in = t.inputLowCut[1].process(t.inputLowCut[0].process(0.5f * (l + r)));
         in = std::tanh(1.5f * in) / 1.5f;
 
-        const float springL = 0.5f * (t.springs[0].process(in, gains[0]) + t.springs[1].process(in, gains[1]));
-        const float springR = 0.5f * (t.springs[2].process(in, gains[2]) + t.springs[3].process(in, gains[3]));
+        auto out = t.disperse(in);
+        for (size_t i = 0; i < out.size(); ++i)
+            out[i] = t.springs[i].processDispersed(out[i], t.gains[i]);
+        const float springL = 0.5f * (out[0] + out[1]);
+        const float springR = 0.5f * (out[2] + out[3]);
         left[n] = dryAmount * l + wetGain * t.outputLowCut[0].process(springL);
         if (right != nullptr)
             right[n] = dryAmount * r + wetGain * t.outputLowCut[1].process(springR);
@@ -228,8 +250,19 @@ void SpringReverb::applyToBuffer(const te::PluginRenderContext& fc)
     if (buffer == nullptr || fc.bufferNumSamples == 0 || tank == nullptr || buffer->getNumChannels() == 0)
         return;
     juce::ScopedNoDenormals noDenormals;
+    const bool silent = buffer->getMagnitude(fc.bufferStartSample, fc.bufferNumSamples) <= 0.0f;
+    if (silent && tank->sleeping)
+        return;
+    tank->sleeping = false;
     float* left = buffer->getWritePointer(0, fc.bufferStartSample);
     float* right = buffer->getNumChannels() > 1 ? buffer->getWritePointer(1, fc.bufferStartSample) : nullptr;
     process(*tank, left, right, fc.bufferNumSamples, decay->getCurrentValue(), tone->getCurrentValue(),
             wet->getCurrentValue(), dry->getCurrentValue());
+    if (silent && buffer->getMagnitude(fc.bufferStartSample, fc.bufferNumSamples) < 1.0e-7f)
+    {
+        tank->quietFrames += fc.bufferNumSamples;
+        tank->sleeping = tank->quietFrames >= tank->sampleRate * 12.0;
+    }
+    else
+        tank->quietFrames = 0;
 }

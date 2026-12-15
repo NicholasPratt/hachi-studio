@@ -7,7 +7,7 @@
 /**
     A Juno-style polysynth that can also play SH-101-style mono leads and basses: one DCO
     per voice (saw, pulse with PWM, sub, noise), the high-pass switch, a resonant 24 dB
-    filter, one envelope, the LFO, and the bucket-brigade chorus. In Mono, every voice plays
+    filter, one envelope, the LFO, and the bucket-brigade chorus. In Mono, six voices play
     the one note (unison, with drift) and Glide slides between notes.
 
     The voice engine is Ultramaster KR-106 (GPL3), a circuit-level emulation of the

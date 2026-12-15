@@ -82,15 +82,18 @@ struct SawTables {
     sampleRate = sr;
     float nyquist = (bandlimitHz > 0.f) ? bandlimitHz : (sr * 0.5f);
 
+    // All harmonics land on this same periodic grid.
+    double sine[kSize];
+    for (int n = 0; n < kSize; ++n)
+      sine[n] = sin(2.0 * M_PI * n / kSize);
     for (int t = 0; t < kNumTables; t++) {
       float freqBound = kBaseFreq * powf(2.f, static_cast<float>(t + 1));
       int maxH = std::max(1, static_cast<int>(nyquist / freqBound));
 
       for (int n = 0; n < kSize; n++) {
-        double phase = static_cast<double>(n) / kSize;
         double val = 0.0;
         for (int h = 1; h <= maxH; h++)
-          val -= sin(2.0 * M_PI * h * phase) / h;
+          val -= sine[(h * n) & kMask] / h;
         val *= 2.0 / M_PI;
         tables[t][n] = static_cast<float>(val);
       }
@@ -138,7 +141,21 @@ struct SawTables {
   // Read with crossfade between two adjacent octave tables.
   // tblIdx and blend are precomputed from the pitch (see OctaveToTable).
   float ReadBlended(float phase, int tblIdx, float blend) const {
-    phase -= floorf(phase); // wrap to [0, 1)
+    phase -= floorf(phase);
+    // At high octaves the tables are smooth enough for linear interpolation.
+    // Compute the phase indices just once for both sides of the crossfade.
+    if (tblIdx >= 6) {
+      float idx = phase * kSize;
+      int i = static_cast<int>(idx);
+      float t = idx - i;
+      const int j = (i + 1) & kMask;
+      i &= kMask;
+      const auto* a = tables[tblIdx];
+      const auto* b = tables[tblIdx + 1];
+      float v0 = a[i] + t * (a[j] - a[i]);
+      float v1 = b[i] + t * (b[j] - b[i]);
+      return v0 + (v1 - v0) * blend;
+    }
     float v0 = Read(tables[tblIdx], phase);
     float v1 = Read(tables[tblIdx + 1], phase);
     return v0 + (v1 - v0) * blend;
@@ -212,7 +229,7 @@ struct OscillatorsWT {
   float mSubTarget   = 0.f;
   float mSubLevel    = 1.f;
 
-  void SetTables(const SawTables* tables) { mTables = tables; }
+  void SetTables(const SawTables* tables) { mTables = tables; mCpsCached = 0.f; }
 
   // sampleRate here is the BASE rate (used for the waveform-switch
   // crossfade time constant only — the actual clocking is determined
@@ -250,13 +267,16 @@ struct OscillatorsWT {
   void PrepareBlock(float cps, float pulseWidth,
                     float sawLevel, float pulseLevel, bool subOn, float subLevel)
   {
-    mCpsCached = cps;
+    if (cps != mCpsCached)
+    {
+      mCpsCached = cps;
 
-    // Table selection: log2f + two OctaveToTable calls, hoisted from 4×.
-    float freq = cps * mTables->sampleRate;
-    float octave = log2f(std::max(freq, 1.f) / SawTables::kBaseFreq);
-    SawTables::OctaveToTable(octave,        mSawTblIdx, mSawTblBlend);
-    SawTables::OctaveToTable(octave - 1.f,  mSubTblIdx, mSubTblBlend);
+      // Table selection: log2f + two OctaveToTable calls, hoisted from 4×.
+      float freq = cps * mTables->sampleRate;
+      float octave = log2f(std::max(freq, 1.f) / SawTables::kBaseFreq);
+      SawTables::OctaveToTable(octave,        mSawTblIdx, mSawTblBlend);
+      SawTables::OctaveToTable(octave - 1.f,  mSubTblIdx, mSubTblBlend);
+    }
 
     // Pulse width: invert + clamp
     float effPW = pulseWidth;

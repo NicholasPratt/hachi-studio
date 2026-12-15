@@ -69,6 +69,7 @@ public:
     bool takesAudioInput() override { return getKind() == Kind::Effect; }
     bool takesMidiInput() override { return getKind() != Kind::Effect; }
     bool isSynth() override { return getKind() == Kind::Instrument; }
+    bool producesAudioWhenNoAudioInput() override { return isSynth() || te::Plugin::producesAudioWhenNoAudioInput(); }
     void restorePluginStateFromValueTree(const juce::ValueTree&) override;
 
     /** MIDI panic (te::midiPanic): the next block that has MIDI is marked all-notes-off,

@@ -2678,7 +2678,7 @@ public:
         juce::WavAudioFormat wav;
         std::array<std::unique_ptr<te::AudioFileWriter>, 8> writers;
         std::array<te::RecordingThumbnailManager::Thumbnail::Ptr, 8> thumbs;
-        const int frames = 32768;
+        const int frames = 131072;
         juce::AudioBuffer<float> audio(2, frames);
         for (int sample = 0; sample < frames; ++sample)
         {
@@ -2697,9 +2697,16 @@ public:
             thumbs[t]->reset(2, 48000);
         }
 
-        for (int pos = 0; pos < frames; pos += 127)
+        // More than two wraps even at the maximum ring capacity. Bound the
+        // burst because this producer runs much faster than a device clock.
+        constexpr int chunk = 31;
+        for (int pos = 0; pos < frames; pos += chunk)
+        {
+            if (pos > 0 && pos % (8 * chunk) == 0)
+                thread.waitForWriterToFinish(*writers.back());
             for (size_t t = 0; t < writers.size(); ++t)
-                thread.addBlockToRecord(*writers[t], audio, pos, juce::jmin(127, frames - pos), thumbs[t]);
+                thread.addBlockToRecord(*writers[t], audio, pos, juce::jmin(chunk, frames - pos), thumbs[t]);
+        }
 
         for (size_t t = 0; t < writers.size(); ++t)
         {
@@ -7654,21 +7661,23 @@ public:
     BenchmarkTests() : juce::UnitTest("Benchmark", "hachi-bench") {}
 
     static constexpr double kRate = 48000.0;
-    static constexpr int kBlock = 256;
+    int blockSize = 256;
     static constexpr double kSeconds = 4.0;
 
     /** Percent of one core to process kSeconds of stereo audio (noise, or a held chord). */
-    static double measure(te::Plugin& p, bool instrument)
+    double measure(te::Plugin& p, bool instrument, const juce::String& label = {}) const
     {
-        juce::AudioBuffer<float> b(2, kBlock);
+        juce::AudioBuffer<float> b(2, blockSize);
         juce::Random random(1);
         te::MidiMessageArray midi;
-        const int blocks = (int) (kSeconds * kRate / kBlock);
+        const int blocks = (int) (kSeconds * kRate / blockSize);
+        const bool details = label.isNotEmpty() && std::getenv("HACHI_BENCH_TIMING") != nullptr;
+        std::vector<double> times(details ? (size_t) blocks : 0);
         double busy = 0.0;
         for (int k = 0; k < blocks; ++k)
         {
             for (int ch = 0; ch < 2; ++ch)
-                for (int i = 0; i < kBlock; ++i)
+                for (int i = 0; i < blockSize; ++i)
                     b.setSample(ch, i, instrument ? 0.0f : (random.nextFloat() * 2.0f - 1.0f) * 0.3f);
             midi.clear();
             if (instrument && k % 94 == 0)   // a four-note chord about every half second
@@ -7677,22 +7686,46 @@ public:
                     midi.addMidiMessage(juce::MidiMessage::noteOff(1, note), 0.0, {});
                     midi.addMidiMessage(juce::MidiMessage::noteOn(1, note, (juce::uint8) 100), 0.0, {});
                 }
-            const te::TimeRange range(te::TimePosition::fromSeconds(k * kBlock / kRate), te::TimeDuration::fromSeconds(kBlock / kRate));
-            te::PluginRenderContext fc(&b, 0, kBlock, &midi, 0.0, range, true, false, false, false);
+            const te::TimeRange range(te::TimePosition::fromSeconds(k * blockSize / kRate), te::TimeDuration::fromSeconds(blockSize / kRate));
+            te::PluginRenderContext fc(&b, 0, blockSize, &midi, 0.0, range, true, false, false, false);
             const auto start = juce::Time::getHighResolutionTicks();
             p.applyToBuffer(fc);
-            busy += juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - start);
+            const double elapsed = juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - start);
+            busy += elapsed;
+            if (details)
+                times[(size_t) k] = elapsed;
         }
-        return 100.0 * busy / kSeconds;
+        const double percent = 100.0 * busy * kRate / (blocks * blockSize);
+        if (details)
+        {
+            std::sort(times.begin(), times.end());
+            const double budget = blockSize / kRate;
+            const auto late = times.end() - std::upper_bound(times.begin(), times.end(), budget);
+            std::printf("    %s (%d frames)  mean %.2f%%  p99 %.1f us  max %.1f us  over %.1f us %d/%d\n",
+                        label.toRawUTF8(), blockSize, percent,
+                        times[(times.size() * 99 - 1) / 100] * 1e6, times.back() * 1e6, budget * 1e6, (int) late, blocks);
+        }
+        return percent;
     }
 
     void runTest() override
     {
         beginTest("CPU per effect");
+        if (auto* size = std::getenv("HACHI_BENCH_BLOCK"))
+        {
+            blockSize = juce::String(size).getIntValue();
+            if (blockSize < 16 || blockSize > 4096)
+            {
+                expect(false, "HACHI_BENCH_BLOCK must be between 16 and 4096 frames");
+                return;
+            }
+        }
+        const auto* preset = std::getenv("HACHI_BENCH_PRESET");
+        bool matched = false;
         AudioEngine engine;
         Project project(engine);
         auto& edit = project.getEdit();
-        std::cout << "\n  effect               default   heaviest preset\n";
+        std::cout << "\n  effect               default   highest measured\n";
         double total = 0.0;
         for (auto& type : EffectPlugin::getTypes())
         {
@@ -7702,10 +7735,10 @@ public:
             auto* effect = dynamic_cast<EffectPlugin*>(plugin.get());
             if (effect == nullptr)
                 continue;
-            plugin->baseClassInitialise({ te::TimePosition(), kRate, kBlock });
+            plugin->baseClassInitialise({ te::TimePosition(), kRate, blockSize });
             const bool instrument = type.kind != EffectPlugin::Kind::Effect;
             measure(*plugin, instrument);   // warm up: caches, first-use setup
-            const double base = measure(*plugin, instrument);
+            const double base = measure(*plugin, instrument, type.name + " / Default");
             if (auto* synth = dynamic_cast<AnalogSynth*>(effect))
             {
                 synth->scope.active = true;
@@ -7717,11 +7750,15 @@ public:
             juce::String worstName = "Default";
             for (auto& info : Presets::list(*effect))
             {
-                if (!info.factory)
+                if (!info.factory || (preset != nullptr && info.name != preset))
                     continue;
                 juce::String error;
-                Presets::apply(*effect, info, error);
-                const double cost = measure(*plugin, instrument);
+                matched = true;
+                const bool applied = Presets::apply(*effect, info, error);
+                expect(applied, error);
+                if (!applied)
+                    continue;
+                const double cost = measure(*plugin, instrument, type.name + " / " + info.name);
                 if (cost > worst)
                 {
                     worst = cost;
@@ -7732,8 +7769,9 @@ public:
             total += worst;
             std::printf("  %-18s %6.2f%%   %6.2f%%  (%s)\n", type.name.toRawUTF8(), base, worst, worstName.toRawUTF8());
         }
-        std::printf("  all at their heaviest: %.1f%% of one core\n", total);
+        std::printf("  sum of highest measured costs: %.1f%% of one core\n", total);
         expect(total > 0.0);
+        expect(preset == nullptr || matched, "No matching factory preset");
     }
 };
 
@@ -8365,6 +8403,225 @@ int main()
     std::cout << (failures == 0 ? "ALL TESTS PASSED" : "TESTS FAILED: " + std::to_string(failures)) << std::endl;
     return failures == 0 ? 0 : 1;
 }
+
+class InstrumentFreezeTests : public juce::UnitTest
+{
+public:
+    InstrumentFreezeTests() : juce::UnitTest("Instrument freeze", "hachi") {}
+    void runTest() override
+    {
+        beginTest("Freeze leaves the instrument editable and a change to the part thaws it");
+        const auto temp = juce::File::createTempFile("hachi-freeze");
+        const juce::ScopeGuard cleanup { [&] { temp.deleteRecursively(); } };
+        AudioEngine engine;
+        Project project(engine);
+        project.getEdit().setTempDirectory(temp);
+        const int t = 3;
+        engine.setTrackMidi(t, true);
+        juce::String error;
+        auto* synth = engine.setInstrument(t, AnalogSynth::xmlTypeName, error);
+        auto* clip = project.createMidiClip(t, 0, engine.getSamplesPerBar());
+        expect(synth != nullptr && clip != nullptr, error);
+        if (!synth || !clip)
+            return;
+        clip->getSequence().addNote(60, te::BeatPosition(), te::BeatDuration::fromBeats(1), 100, 0, nullptr);
+        engine.getTrack(t).armed = true;
+        expect(!project.canFreezeInstrument(t));
+        engine.getTrack(t).armed = false;
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
+        const auto result = project.freezeInstrument(t, true);
+        expect(result.wasOk(), result.getErrorMessage());
+        expect(project.isInstrumentFrozen(t) && synth->isFrozen());
+        const auto file = te::TemporaryFileManager::getFreezeFileForTrack(*engine.getAudioTrack(t));
+        auto& formats = engine.getTracktion().getAudioFileFormatManager().readFormatManager;
+        std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file.createInputStream()));
+        expect(reader != nullptr);
+        if (reader)
+        {
+            juce::AudioBuffer<float> rendered(2, 16384);
+            expect(reader->read(&rendered, 0, 16384, 0, true, true));
+            expect(rendered.getMagnitude(0, 16384) > 0.001f, "The cached audio contains the note");
+            reader.reset();
+        }
+        expect(engine.getInserts(t).empty());
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(100);
+        expect(project.isInstrumentFrozen(t));
+        clip->getSequence().addNote(67, te::BeatPosition(), te::BeatDuration::fromBeats(1), 100, 0, nullptr);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(100);
+        expect(!project.isInstrumentFrozen(t) && !synth->isFrozen());
+        expect(engine.getInstrument(t) == synth);
+
+        beginTest("Arming a frozen instrument restores live MIDI and preserves its inserts");
+        expect(project.freezeInstrument(t, true).wasOk());
+        engine.getTrack(t).armed = true;
+        engine.syncNow();
+        expect(!project.isInstrumentFrozen(t) && !synth->isFrozen());
+        expect(engine.getInserts(t).empty());
+    }
+};
+
+static InstrumentFreezeTests instrumentFreezeTests;
+
+class SilentProcessorTests : public juce::UnitTest
+{
+public:
+    SilentProcessorTests() : juce::UnitTest("Silent processors", "hachi") {}
+    void runTest() override
+    {
+        AudioEngine engine;
+        Project project(engine);
+        for (auto type : { AnalogSynth::xmlTypeName, SpringReverb::xmlTypeName, ReverbEffect::xmlTypeName })
+        {
+            beginTest(juce::String(type) + " wakes after silence and a sample rate change");
+            auto plugin = project.getEdit().getPluginCache().createNewPlugin(type, {});
+            const bool synth = dynamic_cast<AnalogSynth*>(plugin.get()) != nullptr;
+            for (const double rate : { 48000., 96000., 44100. })
+            {
+                constexpr int frames = 127;
+                plugin->baseClassInitialise({ te::TimePosition(), rate, frames });
+                plugin->reset();
+                juce::AudioBuffer<float> b(2, frames);
+                const int wakeAt = (int) (1.2 * rate / frames);
+                bool finite = true;
+                float peak = 0.f;
+                for (int block = 0; block < wakeAt + (int) (rate / frames); ++block)
+                {
+                    b.clear();
+                    te::MidiMessageArray midi;
+                    if (block == wakeAt)
+                    {
+                        if (synth)
+                            midi.addMidiMessage(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 100), 0.0, {});
+                        else
+                            b.setSample(0, 0, 0.5f);
+                    }
+                    const te::TimeRange range(te::TimePosition::fromSeconds(block * frames / rate),
+                                              te::TimeDuration::fromSeconds(frames / rate));
+                    te::PluginRenderContext fc(&b, 0, frames, &midi, 0., range, true, false, false, false);
+                    plugin->applyToBuffer(fc);
+                    for (int ch = 0; ch < 2; ++ch)
+                        for (int i = 0; i < frames; ++i)
+                        {
+                            const auto x = b.getSample(ch, i);
+                            finite &= std::isfinite(x);
+                            if (block > wakeAt)
+                                peak = std::max(peak, std::abs(x));
+                        }
+                }
+                expect(finite && peak > 1.e-5f, "No audible response at " + juce::String(rate));
+                plugin->baseClassDeinitialise();
+            }
+        }
+    }
+};
+
+static SilentProcessorTests silentProcessorTests;
+
+class AnalogSynthSweepTests : public juce::UnitTest
+{
+public:
+    AnalogSynthSweepTests() : juce::UnitTest("Analog Synth sweep", "hachi") {}
+
+    void runTest() override
+    {
+        beginTest("Resonant cutoff sweeps stay finite across sample rates and envelope models");
+        AudioEngine engine;
+        Project project(engine);
+        auto plugin = project.getEdit().getPluginCache().createNewPlugin(AnalogSynth::xmlTypeName, {});
+        auto& synth = dynamic_cast<AnalogSynth&>(*plugin);
+        constexpr int frames = 64;
+        juce::AudioBuffer<float> audio(2, frames);
+        for (double rate : { 44100.0, 48000.0, 96000.0 })
+        {
+            plugin->baseClassInitialise({ te::TimePosition(), rate, frames });
+            for (float model : { 0.f, 1.f })
+            {
+                synth.envModel->setParameter(model, juce::sendNotification);
+                synth.envAmount->setParameter(0.f, juce::sendNotification);
+                bool finite = true;
+                float peak = 0.f;
+                for (int block = 0; block < 400; ++block)
+                {
+                    synth.cutoff->setParameter(1.f - (float) std::abs(block - 200) / 200.f, juce::sendNotification);
+                    synth.resonance->setParameter(block < 300 ? 1.f : 0.6f, juce::sendNotification);
+                    te::MidiMessageArray midi;
+                    if (block == 0 || block == 380)
+                        for (int note : { 36, 48, 55, 60, 64, 72 })
+                            midi.addMidiMessage(block == 0 ? juce::MidiMessage::noteOn(1, note, (juce::uint8) 110)
+                                                           : juce::MidiMessage::noteOff(1, note), 0.0, {});
+                    const te::TimeRange range(te::TimePosition::fromSeconds(block * frames / rate),
+                                              te::TimeDuration::fromSeconds(frames / rate));
+                    te::PluginRenderContext fc(&audio, 0, frames, &midi, 0.0, range, true, false, false, false);
+                    audio.clear();
+                    plugin->applyToBuffer(fc);
+                    for (int ch = 0; ch < 2; ++ch)
+                        for (int i = 0; i < frames; ++i)
+                        {
+                            const float value = audio.getSample(ch, i);
+                            finite &= std::isfinite(value);
+                            peak = std::max(peak, std::abs(value));
+                        }
+                }
+                expect(finite && peak > 0.001f && peak < 32.f, "Peak " + juce::String(peak) + " at " + juce::String(rate));
+            }
+            plugin->baseClassDeinitialise();
+        }
+    }
+};
+
+static AnalogSynthSweepTests analogSynthSweepTests;
+
+class SamplePublicationTests : public juce::UnitTest
+{
+public:
+    SamplePublicationTests() : juce::UnitTest("Sample publication", "hachi") {}
+
+    void runTest() override
+    {
+        beginTest("Readers retain complete samples across replacement and timer collection");
+        SampleSlot slot;
+        auto make = [](int id)
+        {
+            juce::AudioBuffer<float> data(1, 8);
+            for (int i = 0; i < 8; ++i)
+                data.setSample(0, i, (float) (id + i));
+            return Sample::fromBuffer(std::move(data), 48000.0, {});
+        };
+        slot.set(make(1));
+        auto held = slot.get();
+        std::atomic<bool> stop { false }, valid { true };
+        std::atomic<int> reads { 0 };
+        std::thread reader([&]
+        {
+            while (!stop.load())
+            {
+                if (auto s = slot.get())
+                {
+                    if (!juce::exactlyEqual(s->read(0, 3.5), s->read(0, 0.0) + 3.5f))
+                        valid = false;
+                    ++reads;
+                }
+            }
+        });
+        for (int batch = 0; batch < 12; ++batch)
+        {
+            slot.set(held);
+            for (int i = 2; i < 502; ++i)
+                slot.set(make(i));
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+        }
+        slot.set(nullptr);
+        stop = true;
+        reader.join();
+        expect(reads.load() > 0 && valid.load());
+        expect(slot.get() == nullptr);
+        expectEquals(held->read(0, 7.0), 8.0f);
+        expectEquals(held->read(0, 8.0), 0.0f);
+        expectEquals(held->getReferenceCount(), 2); // held and one deferred reference
+    }
+};
+
+static SamplePublicationTests samplePublicationTests;
 
 class SpringReverbTests : public juce::UnitTest
 {

@@ -162,6 +162,7 @@ void Project::setEdit(std::unique_ptr<te::Edit> newEdit, bool fresh)
         editState.removeListener(this);
         engine.attachEdit(nullptr);
     }
+    thawPending.fill(false);
     edit = std::move(newEdit);   // the old Edit is deleted here, after the engine has let go of it
     editState = edit->state;
 
@@ -2851,6 +2852,60 @@ bool Project::bounce(const BounceSettings& settings, juce::String& error)
 }
 
 //==============================================================================
+bool Project::isInstrumentFrozen(int t) const
+{
+    if (!juce::isPositiveAndBelow(t, kNumTracks))
+        return false;
+    auto* track = engine.getAudioTrack(t);
+    return track != nullptr && track->isFrozen(te::Track::individualFreeze);
+}
+
+bool Project::canFreezeInstrument(int t) const
+{
+    if (!juce::isPositiveAndBelow(t, kNumTracks) || engine.isExternalTrack(t) || isInstrumentFrozen(t))
+        return false;
+    auto& params = engine.getTrack(t);
+    if (!params.midi.load() || params.armed.load() || params.monitor.load() == (int) MonitorMode::On)
+        return false;
+    auto* track = engine.getAudioTrack(t);
+    auto* instrument = engine.getInstrument(t);
+    // Live MIDI routing, side inputs and MIDI processors must keep running.
+    if (track == nullptr || instrument == nullptr || !instrument->isEnabled()
+        || track->pluginList.indexOf(instrument) != 0 || track->hasAnyTracksFeedingIn())
+        return false;
+    for (auto* clip : track->getClips())
+        if (auto* midi = dynamic_cast<te::MidiClip*>(clip); midi != nullptr && midi->getSequence().getNumNotes() > 0)
+            return true;
+    return false;
+}
+
+juce::Result Project::freezeInstrument(int t, bool freeze)
+{
+    if (!juce::isPositiveAndBelow(t, kNumTracks) || changingFreeze)
+        return juce::Result::fail("No instrument track available.");
+    if (freeze && (engine.getState() != AudioEngine::State::Stopped || !canFreezeInstrument(t)))
+        return juce::Result::fail("Stop playback and choose an unarmed MIDI track with clips and a direct instrument.");
+
+    const juce::ScopedValueSetter<bool> guard(changingFreeze, true);
+    auto* track = engine.getAudioTrack(t);
+    thawPending[(size_t) t] = false;
+    if (!freeze)
+    {
+        if (!isInstrumentFrozen(t))
+            return juce::Result::ok();
+        track->unfreeze(te::Track::individualFreeze);
+        track->removeFreezePoint();
+        return juce::Result::ok();
+    }
+
+    // Leave the strip EQ, audio inserts, fader and sends live.
+    track->insertFreezePointAfterPlugin(engine.getInstrument(t));
+    auto result = track->setFrozen(true, te::Track::individualFreeze);
+    if (result.failed())
+        track->removeFreezePoint();
+    return result;
+}
+
 void Project::valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property)
 {
     if (tree.hasType(songwritingID) && property == lyricDraftID)
@@ -2891,12 +2946,46 @@ void Project::editTreeChanged(const juce::ValueTree& tree)
         if (t.hasType(te::IDs::TRANSPORT) || t.hasType(te::IDs::INPUTDEVICES))
             return;
 
+    // Thaw after the edit notification has unwound. Changing the plugin
+    // list from inside a ValueTree listener can invalidate another listener.
+    if (!changingFreeze)
+    {
+        for (auto node = tree; node.isValid(); node = node.getParent())
+        {
+            if (node.hasType(te::IDs::TEMPOSEQUENCE))
+            {
+                for (int t = 0; t < kNumTracks; ++t)
+                    if (isInstrumentFrozen(t))
+                        thawPending[(size_t) t] = true;
+                break;
+            }
+            if (!node.hasType(te::IDs::TRACK))
+                continue;
+            for (int t = 0; t < kNumTracks; ++t)
+            {
+                auto* track = engine.getAudioTrack(t);
+                if (track == nullptr || track->state != node || !track->isFrozen(te::Track::individualFreeze))
+                    continue;
+                auto* instrument = engine.getInstrument(t);
+                if (tree == node || instrument == nullptr || tree == instrument->state || tree.isAChildOf(instrument->state))
+                    thawPending[(size_t) t] = true;
+                for (auto clip : track->getClips())
+                    if (tree == clip->state || tree.isAChildOf(clip->state))
+                        thawPending[(size_t) t] = true;
+                break;
+            }
+            break;
+        }
+    }
     dirty = true;
     triggerAsyncUpdate();   // e.g. a recording finished, or the mixer changed
 }
 
 void Project::handleAsyncUpdate()
 {
+    for (int t = 0; t < kNumTracks; ++t)
+        if (thawPending[(size_t) t])
+            freezeInstrument(t, false);
     rebuild();
     if (onChanged)
         onChanged();

@@ -56,8 +56,10 @@ private:
     juce::TextButton arm { "R" }, mute { "M" }, solo { "S" }, monitor { "I" }, automation { "A" };
     juce::ComboBox input;
     juce::TextButton instrument;   // MIDI tracks show this instead of the input
-    bool shownAsMidi = false;
-    juce::String shownInstrument, shownRouting;
+    bool shownAsMidi = false, shownFrozen = false;
+    int shownExternalChannel = 0;
+    juce::String shownInstrument;
+    AudioEngine::MidiRouting shownRouting;
     // Instrument menu items for the MIDI routing (the plugin list uses ids far above these).
     enum { kAllInputs = 1000, kFirstInput, kMissingInput = 1999, kAnyChannel = 2000, kNoOutput = 3000, kFirstOutput,
            kMissingOutput = 3998, kBothPlay = 3999, kMidiSettings = 4000, kFirstBuiltIn = 5000, kExternalPart = 6000 };

@@ -72,6 +72,10 @@ struct ReverbEffect::Engine
     Cloudseed::ReverbController reverb;
     double sent[P::COUNT];   // what CloudSeed has, so only changes are sent
     bool sentAny = false;
+    std::array<float, 11> controls {};
+    bool configured = false;
+    bool sleeping = true;
+    int quietFrames = 0;
 
     signalsmith::stretch::SignalsmithStretch<float> shifter;
     float shiftedBy = 0.0f;
@@ -170,6 +174,7 @@ void ReverbEffect::initialise(const te::PluginInitialisationInfo& info)
         b->setSize(2, e.maxBlock);
     e.shifter.configure(2, (int) (info.sampleRate * 0.05), (int) (info.sampleRate * 0.0125), true);
     e.shiftedBy = 0.0f;
+    e.configured = false;
     applySettings();
     reset();
 }
@@ -181,6 +186,8 @@ void ReverbEffect::reset()
     e.shifter.reset();
     e.tail.clear();
     e.tailWrite = 0;
+    e.sleeping = true;
+    e.quietFrames = 0;
     for (int ch = 0; ch < 2; ++ch)
     {
         e.loopHigh[ch].reset();
@@ -191,6 +198,14 @@ void ReverbEffect::reset()
 void ReverbEffect::applySettings()
 {
     auto& e = *cloud;
+    const std::array<float, 11> controls { space->getCurrentValue(), diffusion->getCurrentValue(),
+        modDepth->getCurrentValue(), modRate->getCurrentValue(), preDelay->getCurrentValue(),
+        size->getCurrentValue(), decay->getCurrentValue(), early->getCurrentValue(),
+        lowCut->getCurrentValue(), highCut->getCurrentValue(), damping->getCurrentValue() };
+    if (e.configured && e.controls == controls)
+        return;
+    e.configured = true;
+    e.controls = controls;
     e.reverb.DeferLineUpdates(true);
     const auto shape = shapeOf(choiceOf(*space));
     const double diff = diffusion->getCurrentValue();
@@ -243,9 +258,12 @@ void ReverbEffect::applyToBuffer(const te::PluginRenderContext& fc)
         return;
     juce::ScopedNoDenormals noDenormals;
     auto& e = *cloud;
-    applySettings();
-
     auto& b = *fc.destBuffer;
+    const bool silent = b.getMagnitude(fc.bufferStartSample, fc.bufferNumSamples) <= 0.0f;
+    if (e.sleeping && silent)
+        return;
+    e.sleeping = false;
+    applySettings();
     const bool stereo = b.getNumChannels() > 1;
     float* io[2] = { b.getWritePointer(0, fc.bufferStartSample), b.getWritePointer(stereo ? 1 : 0, fc.bufferStartSample) };
 
@@ -255,11 +273,11 @@ void ReverbEffect::applyToBuffer(const te::PluginRenderContext& fc)
     {
         e.shifter.setTransposeSemitones(semis);
         e.shiftedBy = semis;
-    }
-    for (int ch = 0; ch < 2; ++ch)
-    {
-        e.loopHigh[ch].set(sampleRate, semis < 0.0f ? 120.0 : 250.0, 0.7);
-        e.loopLow[ch].set(sampleRate, 7000.0, 0.7);
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            e.loopHigh[ch].set(sampleRate, semis < 0.0f ? 120.0 : 250.0, 0.7);
+            e.loopLow[ch].set(sampleRate, 7000.0, 0.7);
+        }
     }
     const auto [dryGain, wetGain] = mixGains(mix->getCurrentValue());
     const float w = width->getCurrentValue();
@@ -289,22 +307,34 @@ void ReverbEffect::applyToBuffer(const te::PluginRenderContext& fc)
         for (int ch = 0; ch < 2; ++ch)
         {
             float* rin = e.revIn.getWritePointer(ch);
+            if (shimmerAmount <= 0.0f)
+            {
+                juce::FloatVectorOperations::copy(rin, io[ch] + start, n);
+                continue;
+            }
             const float* fb = e.loopOut.getReadPointer(ch);
             for (int i = 0; i < n; ++i)
             {
-                float s = 0.0f;
-                if (shimmerAmount > 0.0f)
-                {
-                    s = e.loopHigh[ch].process(fb[i], EffectSvf::HighPass);
-                    s = e.loopLow[ch].process(s, EffectSvf::LowPass);
-                    s = std::tanh(loopGain * s);
-                }
-                rin[i] = io[ch][start + i] + s;
+                float s = e.loopHigh[ch].process(fb[i], EffectSvf::HighPass);
+                s = e.loopLow[ch].process(s, EffectSvf::LowPass);
+                rin[i] = io[ch][start + i] + std::tanh(loopGain * s);
             }
         }
 
         e.reverb.Process(e.revIn.getWritePointer(0), e.revIn.getWritePointer(1),
                          e.revOut.getWritePointer(0), e.revOut.getWritePointer(1), n);
+
+        // Test the unscaled wet signal, so Mix automation cannot hide a tail.
+        if (silent && e.revOut.getMagnitude(0, n) < 1.0e-7f)
+        {
+            e.quietFrames += n;
+            e.sleeping = e.quietFrames >= sampleRate * juce::jmax(5.0, getTailLength());
+        }
+        else
+        {
+            e.quietFrames = 0;
+            e.sleeping = false;
+        }
 
         for (int i = 0; i < n; ++i)
         {

@@ -46,7 +46,8 @@ private:
     AudioEngine& engine;
     Project& project;
     const int index;
-    std::vector<Slot> slots;
+    std::vector<Slot> slots, pendingSlots;
+    std::vector<te::Plugin*> plugins;
     int dragFrom = -1, dragTo = -1;   // the slot being dragged and where it would go; dragTo is -1 until it's dragged
 };
 
@@ -68,6 +69,8 @@ private:
     AudioEngine& engine;
     Project& project;
     TrackParams& params;
+    juce::String paintedName;
+    juce::uint32 paintedColour = 0;
     const int index;
 
     StripEq eq;

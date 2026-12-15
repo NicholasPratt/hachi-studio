@@ -22,6 +22,7 @@ THE SOFTWARE.
 
 #pragma once
 
+#include <algorithm>
 #include "Lp1.h"
 #include "ModulatedDelay.h"
 #include "AllpassDiffuser.h"
@@ -56,54 +57,40 @@ namespace Cloudseed
 			return count;
 		}
 
-		int PushZeros(float* data, int bufSize)
+		int PushZeros(float*, int bufSize)
 		{
-			int countBefore = count;
-			for (int i = 0; i < bufSize; i++)
-			{
-				buffer[idxWrite] = 0.0f;
-				idxWrite = (idxWrite + 1) % N;
-				count++;
-				if (count >= N)
-					break; // overflow
-			}
-
-			return count - countBefore;
+			return Push(nullptr, bufSize);
 		}
 
-		int Push(float* data, int bufSize)
+		int Push(const float* data, int bufSize)
 		{
-			int countBefore = count;
-			for (int i = 0; i < bufSize; i++)
+			const int n = std::min(bufSize, (int)N - count);
+			const int first = std::min(n, (int)N - idxWrite);
+			if (data)
 			{
-				buffer[idxWrite] = data[i];
-				idxWrite = (idxWrite + 1) % N;
-				count++;
-				if (count >= N)
-					break; // overflow
+				std::copy_n(data, first, buffer + idxWrite);
+				std::copy_n(data + first, n - first, buffer);
 			}
-
-			return count - countBefore;
+			else
+			{
+				std::fill_n(buffer + idxWrite, first, 0.f);
+				std::fill_n(buffer, n - first, 0.f);
+			}
+			idxWrite = (idxWrite + n) % N;
+			count += n;
+			return n;
 		}
 
 		int Pop(float* destination, int bufSize)
 		{
-			int countBefore = count;
-			for (int i = 0; i < bufSize; i++)
-			{
-				if (count > 0)
-				{
-					destination[i] = buffer[idxRead];
-					idxRead = (idxRead + 1) % N;
-					count--;
-				}
-				else
-				{
-					destination[i] = 0.0f;
-				}
-			}
-
-			return countBefore - count;
+			const int n = std::min(bufSize, count);
+			const int first = std::min(n, (int)N - idxRead);
+			std::copy_n(buffer + idxRead, first, destination);
+			std::copy_n(buffer, n - first, destination + first);
+			std::fill_n(destination + n, bufSize - n, 0.f);
+			idxRead = (idxRead + n) % N;
+			count -= n;
+			return n;
 		}
 
 	};
@@ -147,6 +134,7 @@ namespace Cloudseed
 
 		void SetSamplerate(int samplerate)
 		{
+			delay.Prepare(samplerate);
 			diffuser.SetSamplerate(samplerate);
 			lowPass.SetSamplerate(samplerate);
 			lowShelf.SetSamplerate(samplerate);

@@ -131,6 +131,25 @@ Hold Cmd as you start dragging a clip to copy it. Dragging a selected clip copie
 
 Mouse: drag a clip to move it (to other tracks too), drag its edges to trim, drag its top corners to fade, click the **+** in its bottom-right corner (shown when you point at it or select it) to put a copy straight after it, and right-click for more. With several clips selected, **+** copies them all. Drag on empty space to draw a rectangle: it selects every clip it touches (Shift adds to the selection), and right-click a selected clip for **Join Clips** (Cmd+J; each track's selected clips become one clip, so two 2-bar clips make one 4-bar clip; audio is rendered with its gain and fades into a new file, MIDI notes are merged. With one clip selected it's **Join with Next Clip**), **Normalise** (sets each audio clip's gain so it peaks at 0 dB; the file isn't touched), **Transpose** (MIDI: ±1 semitone or octave), and cut / copy / duplicate / delete. These are in the clip right-click menu too. Cmd+scroll or pinch to zoom, or drag either end of the scroll bar's thumb at the bottom (the other end of the view stays put; double-click the thumb to see the whole song). Drop audio files onto a track to import them.
 
+## Running larger sessions
+
+Use **File → Instrument Freezing** while stopped to render the selected instrument or all
+eligible instruments to temporary audio. The track header shows **Frozen**. The original
+MIDI notes and instrument stay in the song. The channel EQ, audio inserts, sends and
+fader remain live. Choose **Unfreeze Selected Instrument** to play the instrument live
+again. Editing the part, changing its instrument settings, arming the track or turning
+monitoring on also restores live processing.
+
+**Auto Freeze While Stopped** is optional and starts off each session. After about 15 seconds
+without project changes while stopped, Hachi renders one eligible part at a time, skipping the
+selected track. A render can take a while. Manually unfreezing turns automatic freezing off.
+Tracks need MIDI notes and an enabled instrument first in the chain. Armed tracks, always-on
+monitoring, external MIDI tracks and tracks receiving other tracks are excluded.
+
+Analog Synth uses six voices in Mono and keeps ten available for polyphonic patches.
+Existing mono patches can sound a little different. Hachi keeps chorus, filter and reverb
+tails running after notes end, then skips quiet processing. Hiss & Hum keeps the synth awake.
+
 ## Building
 
 Requires CMake 3.22+ and clang 16 or newer: Tracktion Engine uses C++20 features that Apple clang 15
@@ -172,6 +191,20 @@ heaviest factory preset (build the tests in Release for this):
 cmake --build build-release --target HachiStudioTests
 HACHI_BENCH=1 ./build-release/HachiStudioTests_artefacts/Release/HachiStudioTests
 ```
+
+To check short audio deadlines, time one plug-in at 48 kHz with a 64-frame buffer.
+Omit `HACHI_BENCH_PRESET` to include all its factory presets.
+
+```bash
+HACHI_BENCH=1 HACHI_BENCH_TIMING=1 HACHI_BENCH_BLOCK=64 \
+  HACHI_BENCH_ONLY="Analog Synth" HACHI_BENCH_PRESET="High Current" \
+  ./build-release/HachiStudioTests_artefacts/Release/HachiStudioTests
+```
+
+Timing includes the plug-in call and any scheduling delays during it. The report gives
+the 99th percentile, longest block and count exceeding the entire device buffer period.
+Other tracks, mixing and device I/O also need time within that period. Run on the target
+machine with other builds stopped and repeat to check for outliers.
 
 ### Linux, and the USB drive
 

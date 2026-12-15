@@ -159,6 +159,8 @@ private:
 
     std::vector<ClipboardClip> clipboard;
 
+    bool autoFreeze = false;
+    int stoppedTicks = 0;
     bool mixerVisible = false;
     bool pianoRollVisible = false, drumEditorVisible = false;   // one at most
     int mixerHeight = MixerPanel::kHeight, pianoRollHeight = MixerPanel::kHeight;

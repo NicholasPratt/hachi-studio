@@ -208,7 +208,7 @@ index 912a57e5417..fb840518546 100644
                  clips.add (clip);
 
 diff --git a/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp b/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp
-index 55cefedd947..2492c13e9fd 100644
+index 55cefedd947..4baa02e8e63 100644
 --- a/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp
 +++ b/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp
 @@ -160,7 +160,7 @@ struct RetrospectiveRecordBuffer
@@ -292,13 +292,13 @@ index 55cefedd947..2492c13e9fd 100644
 -                {
 -                    int numReady;
 -                    juce::AudioBuffer<float> scratchBuffer (recordBuffer->numChannels, 1000);
-+                if (! writer.isOpen())
-+                    return clips;
-
+-
 -                    while ((numReady = recordBuffer->fifo.getNumReady()) > 0)
 -                    {
 -                        auto toRead = std::min (numReady, scratchBuffer.getNumSamples());
--
++                if (! writer.isOpen())
++                    return clips;
+
 -                        if (! recordBuffer->fifo.read (scratchBuffer, 0, toRead)
 -                             || ! writer.appendBuffer (scratchBuffer, toRead))
 -                            return nullptr;
@@ -391,7 +391,20 @@ index 55cefedd947..2492c13e9fd 100644
 
      return new WaveInputDeviceInstance (*this, ed);
  }
-@@ -1838,7 +1843,7 @@ struct WaveInputRecordingThread::BlockQueue
+@@ -1825,12 +1830,6 @@ void WaveInputDevice::updateRetrospectiveBufferLength (double length)
+ //==============================================================================
+ struct WaveInputRecordingThread::BlockQueue
+ {
+-    BlockQueue()
+-    {
+-        for (int i = 32; --i >= 0;)
+-            addToFreeQueue (new QueuedBlock());
+-    }
+-
+     struct QueuedBlock
+     {
+         QueuedBlock() = default;
+@@ -1838,7 +1837,7 @@ struct WaveInputRecordingThread::BlockQueue
          void load (AudioFileWriter& w, const juce::AudioBuffer<float>& newBuffer,
                     int start, int numSamples, const RecordingThumbnailManager::Thumbnail::Ptr& thumb)
          {
@@ -400,42 +413,177 @@ index 55cefedd947..2492c13e9fd 100644
 
              for (int i = buffer.getNumChannels(); --i >= 0;)
                  buffer.copyFrom (i, 0, newBuffer, i, start, numSamples);
-@@ -1860,14 +1865,33 @@ struct WaveInputRecordingThread::BlockQueue
-     QueuedBlock* lastPending = nullptr;
-     QueuedBlock* firstFree = nullptr;
-     std::atomic<int> numPending { 0 };
-+    int blockCapacity = 512;
+@@ -1848,105 +1847,90 @@ struct WaveInputRecordingThread::BlockQueue
+         }
+
+         std::atomic<AudioFileWriter*> writer { nullptr };
+-        QueuedBlock* next = nullptr;
+-        juce::AudioBuffer<float> buffer { 2, 512 };
++        std::atomic<bool> ready { false };
++        juce::AudioBuffer<float> buffer;
+         RecordingThumbnailManager::Thumbnail::Ptr thumbnail;
+
+         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (QueuedBlock)
+     };
+
+-    juce::CriticalSection freeQueueLock, pendingQueueLock;
+-    QueuedBlock* firstPending = nullptr;
+-    QueuedBlock* lastPending = nullptr;
+-    QueuedBlock* firstFree = nullptr;
+-    std::atomic<int> numPending { 0 };
++    // Producers reserve in order, then publish their own slot. Only the disk
++    // worker retires slots, after both writer and thumbnail have finished.
++    // Power-of-two capacity also keeps indexing correct at unsigned rollover.
++    std::unique_ptr<QueuedBlock[]> blocks;
++    unsigned capacity = 0;
++    alignas (64) std::atomic<unsigned> reserved { 0 };
++    alignas (64) std::atomic<unsigned> consumed { 0 };
++    int blockCapacity = 0;
      std::mutex processingMutex;
 
-+    // Called before the worker starts, while the queue has no recording users.
-+    void reserveBlocks (int count, int samples)
-+    {
-+        blockCapacity = samples;
-+        for (auto* b = firstFree; b != nullptr; b = b->next)
-+        {
-+            b->buffer.setSize (2, samples, false, false, true);
-+            --count;
-+        }
-+
-+        while (count-- > 0)
-+        {
-+            auto* block = new QueuedBlock();
-+            block->buffer.setSize (2, samples, false, false, true);
-+            addToFreeQueue (block);
-+        }
-+    }
-+
-     QueuedBlock* findFreeBlock()
-     {
-         const juce::ScopedLock sl (freeQueueLock);
-
-         if (firstFree == nullptr)
+-    QueuedBlock* findFreeBlock()
+-    {
+-        const juce::ScopedLock sl (freeQueueLock);
+-
+-        if (firstFree == nullptr)
 -            return new QueuedBlock();
-+            return nullptr;
+-
+-        auto* b = firstFree;
+-        firstFree = b->next;
+-        b->next = nullptr;
+-        return b;
+-    }
+-
+-    void addToFreeQueue (QueuedBlock* b) noexcept
++    void reserveBlocks (unsigned count, int samples)
+     {
+-        jassert (b != nullptr);
+-        const juce::ScopedLock sl (freeQueueLock);
+-        b->writer = nullptr;
+-        b->next = firstFree;
+-        firstFree = b;
+-    }
+-
+-    void addToPendingQueue (QueuedBlock* b) noexcept
+-    {
+-        jassert (b != nullptr);
+-        b->next = nullptr;
+-        const juce::ScopedLock sl (pendingQueueLock);
+-
+-        if (lastPending != nullptr)
+-            lastPending->next = b;
+-        else
+-            firstPending = b;
+-
+-        lastPending = b;
+-        ++numPending;
++        if (capacity != count || blockCapacity != samples)
++        {
++            blocks.reset (new QueuedBlock[count]);
++            capacity = count;
++            blockCapacity = samples;
++            for (unsigned i = 0; i < count; ++i)
++            {
++                blocks[i].buffer.setSize (2, samples);
++                blocks[i].buffer.clear();
++            }
++        }
+     }
 
-         auto* b = firstFree;
-         firstFree = b->next;
-@@ -1981,11 +2005,20 @@ void WaveInputRecordingThread::removeUser()
+-    QueuedBlock* removeFirstPending() noexcept
++    QueuedBlock* findFreeBlock() noexcept
+     {
+-        const juce::ScopedLock sl (pendingQueueLock);
+-
+-        if (auto b = firstPending)
++        for (;;)
+         {
+-            firstPending = b->next;
+-
+-            if (firstPending == nullptr)
+-                lastPending = nullptr;
+-
+-            --numPending;
+-            return b;
++            const auto read = consumed.load (std::memory_order_acquire);
++            auto pos = reserved.load (std::memory_order_relaxed);
++            if (pos - read >= capacity)
++            {
++                if (read != consumed.load (std::memory_order_acquire))
++                    continue;
++                return nullptr;
++            }
++            if (reserved.compare_exchange_weak (pos, pos + 1, std::memory_order_relaxed))
++                return &blocks[pos & (capacity - 1)];
+         }
+-
+-        return {};
+     }
+
+-    void moveAnyPendingBlocksToFree() noexcept
++    QueuedBlock* firstPending() noexcept
+     {
+-        while (auto b = removeFirstPending())
+-            addToFreeQueue (b);
++        const auto pos = consumed.load (std::memory_order_relaxed);
++        auto& block = blocks[pos & (capacity - 1)];
++        return block.ready.load (std::memory_order_acquire) ? &block : nullptr;
++    }
+
+-        jassert (numPending == 0);
+-        numPending = 0;
++    void finish (QueuedBlock& block) noexcept
++    {
++        block.writer = nullptr;
++        block.ready.store (false, std::memory_order_relaxed);
++        consumed.fetch_add (1, std::memory_order_release);
+     }
+
+     bool isWriterInQueue (AudioFileWriter& writer) const
+     {
+-        const juce::ScopedLock sl (pendingQueueLock);
+-
+-        for (auto b = firstPending; b != nullptr; b = b->next)
+-            if (b->writer == &writer)
++        const auto end = reserved.load();
++        for (auto i = consumed.load(); i != end; ++i)
++            if (blocks[i & (capacity - 1)].writer == &writer)
+                 return true;
+-
+         return false;
+     }
+
+-    void deleteFreeQueue() noexcept
++    void reset()
+     {
+-        auto b = firstFree;
+-        firstFree = nullptr;
+-
+-        while (b != nullptr)
++        // No producers or worker remain at shutdown.
++        for (auto i = consumed.load(); i != reserved.load(); ++i)
+         {
+-            std::unique_ptr<QueuedBlock> toDelete (b);
+-            b = b->next;
++            auto& block = blocks[i & (capacity - 1)];
++            block.thumbnail = nullptr;
++            block.writer = nullptr;
++            block.ready = false;
+         }
++        consumed = 0;
++        reserved = 0;
+     }
+ };
+
+@@ -1961,7 +1945,6 @@ WaveInputRecordingThread::WaveInputRecordingThread (Engine& e)
+ WaveInputRecordingThread::~WaveInputRecordingThread()
+ {
+     flushAndStop();
+-    queue->deleteFreeQueue();
+     queue.reset();
+ }
+
+@@ -1981,11 +1964,20 @@ void WaveInputRecordingThread::removeUser()
  void WaveInputRecordingThread::addBlockToRecord (AudioFileWriter& writer, const juce::AudioBuffer<float>& buffer,
                                                   int start, int numSamples, const RecordingThumbnailManager::Thumbnail::Ptr& thumbnail)
  {
@@ -444,6 +592,7 @@ index 55cefedd947..2492c13e9fd 100644
      {
 -        auto block = queue->findFreeBlock();
 -        block->load (writer, buffer, start, numSamples, thumbnail);
+-        queue->addToPendingQueue (block);
 +        auto block = buffer.getNumChannels() <= 2 ? queue->findFreeBlock() : nullptr;
 +        if (block == nullptr)
 +        {
@@ -454,15 +603,16 @@ index 55cefedd947..2492c13e9fd 100644
 +
 +        const int count = std::min (numSamples - written, queue->blockCapacity);
 +        block->load (writer, buffer, start + written, count, thumbnail);
-         queue->addToPendingQueue (block);
++        block->ready.store (true, std::memory_order_release);
 +        written += count;
          notify();
      }
  }
-@@ -2012,6 +2045,13 @@ void WaveInputRecordingThread::run()
+@@ -2012,7 +2004,14 @@ void WaveInputRecordingThread::run()
 
      for (;;)
      {
+-        if (queue->numPending > 500 && ! hasWarned)
 +        if (queueOverflow.load() && ! hasSentStop)
 +        {
 +            hasSentStop = true;
@@ -470,10 +620,29 @@ index 55cefedd947..2492c13e9fd 100644
 +            startTimer (1);
 +        }
 +
-         if (queue->numPending > 500 && ! hasWarned)
++        if (queue->reserved.load() - queue->consumed.load() > queue->capacity / 2 && ! hasWarned)
          {
              hasWarned = true;
-@@ -2065,7 +2105,10 @@ void WaveInputRecordingThread::run()
+             TRACKTION_LOG_ERROR ("Audio recording can't keep up!");
+@@ -2022,7 +2021,7 @@ void WaveInputRecordingThread::run()
+         {
+             std::scoped_lock lock (queue->processingMutex);
+
+-            if (auto b = queue->removeFirstPending())
++            if (auto b = queue->firstPending())
+             {
+                 auto w = b->writer.load();
+
+@@ -2050,7 +2049,7 @@ void WaveInputRecordingThread::run()
+
+         if (auto block = processNextPendingBlock())
+         {
+-            queue->addToFreeQueue (block);
++            queue->finish (*block);
+         }
+         else
+         {
+@@ -2065,7 +2064,10 @@ void WaveInputRecordingThread::run()
  void WaveInputRecordingThread::timerCallback()
  {
      stopTimer();
@@ -484,29 +653,32 @@ index 55cefedd947..2492c13e9fd 100644
  }
 
  void WaveInputRecordingThread::prepareToStart()
-@@ -2073,6 +2116,14 @@ void WaveInputRecordingThread::prepareToStart()
+@@ -2073,6 +2075,14 @@ void WaveInputRecordingThread::prepareToStart()
      flushAndStop();
      sleep (2);
      jassert (! isThreadRunning());
 +    const auto& devices = engine.getDeviceManager();
-+    const int samples = juce::jmax (512, devices.getBlockSize());
-+    // Allow 750 ms of writer jitter with eight simultaneous stereo takes.
++    const int samples = juce::jmax (64, devices.getBlockSize());
++    // Target 750 ms for eight stereo takes, capped for very high sample rates.
 +    const double rate = juce::jmax (48000.0, devices.getSampleRate());
 +    const int callbacks = (int) std::ceil (0.75 * rate / juce::jmax (64, devices.getBlockSize()));
 +    // Also reserve for a burst of small blocks at punch and loop boundaries.
-+    const int blocks = juce::jlimit (2304, 4096, 8 * callbacks);
++    const auto blocks = (unsigned) juce::nextPowerOfTwo (juce::jlimit (64, 16384, 8 * (callbacks + 2)));
 +    queue->reserveBlocks (blocks, samples);
      startThread (juce::Thread::Priority::normal);
  }
 
-@@ -2082,6 +2133,7 @@ void WaveInputRecordingThread::flushAndStop()
+@@ -2081,7 +2091,8 @@ void WaveInputRecordingThread::flushAndStop()
+     signalThreadShouldExit();
      notify();
      stopThread (30000);
-     queue->moveAnyPendingBlocksToFree();
+-    queue->moveAnyPendingBlocksToFree();
++    queue->reset();
 +    queueOverflow = false;
      hasSentStop = false;
      hasWarned = false;
  }
+
 diff --git a/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.h b/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.h
 index 48210f61aad..52dac837dcc 100644
 --- a/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.h

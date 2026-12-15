@@ -14,7 +14,7 @@ namespace Shortcuts
         cmdZoomIn, cmdZoomOut, cmdZoomFit, cmdMixer, cmdShowShortcuts, cmdShowTuner,
         cmdPrevious, cmdNext, cmdPreviousBar, cmdNextBar,
         cmdQuantize, cmdPitchUp, cmdPitchDown, cmdOctaveUp, cmdOctaveDown, cmdCloseEditor, cmdEditSongNote,
-        cmdDrumSequencer, cmdAllNotesOff, cmdJoin, cmdBounce, cmdSetArtist, cmdExportStems, cmdQuit
+        cmdDrumSequencer, cmdAllNotesOff, cmdJoin, cmdBounce, cmdSetArtist, cmdExportStems, cmdQuit, cmdFreeze, cmdFreezeAll, cmdThawAll, cmdAutoFreeze
     };
 
     struct Binding

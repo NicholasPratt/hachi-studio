@@ -22,6 +22,9 @@ THE SOFTWARE.
 
 #pragma once
 
+#include <algorithm>
+#include <vector>
+
 #include "ModulatedDelay.h"
 #include "Utils.h"
 #include <stdint.h>
@@ -33,9 +36,9 @@ namespace Cloudseed
 	private:
 
 		static const int ModulationUpdateRate = 8;
-		static const int DelayBufferSize = 192000 * 2;
+		int DelayBufferSize = 0;
 
-		float delayBuffer[DelayBufferSize] = { 0 };
+		std::vector<float> delayBuffer;
 		int writeIndex;
 		int readIndexA;
 		int readIndexB;
@@ -66,6 +69,7 @@ namespace Cloudseed
 			ModAmount = 0.0;
 			ModRate = 0.0;
 
+			Prepare(48000);
 			Update();
 		}
 
@@ -92,9 +96,21 @@ namespace Cloudseed
 			}
 		}
 
+		// Only called while preparing the engine. Include both interpolation taps.
+		void Prepare(int rate)
+		{
+			const int length = std::max(256, 2 * rate + 2);
+			if (length == DelayBufferSize)
+				return;
+			DelayBufferSize = length;
+			delayBuffer = std::vector<float>(length, 0.f);
+			writeIndex = readIndexA = readIndexB = 0;
+			samplesProcessed = ModulationUpdateRate;
+		}
+
 		void ClearBuffers()
 		{
-			Utils::ZeroBuffer(delayBuffer, DelayBufferSize);
+			std::fill(delayBuffer.begin(), delayBuffer.end(), 0.f);
 		}
 
 
@@ -106,7 +122,7 @@ namespace Cloudseed
 				modPhase = std::fmod(modPhase, 1.0);
 
 			auto mod = std::sinf(modPhase * 2 * M_PI);
-			auto totalDelay = SampleDelay + ModAmount * mod;
+			auto totalDelay = std::clamp<float>(SampleDelay + ModAmount * mod, 0.f, (float)DelayBufferSize - 2.f);
 
 			auto delayA = (int)totalDelay;
 			auto delayB = (int)totalDelay + 1;

@@ -6,6 +6,7 @@
 
 TrackLanes::TrackLanes(AudioEngine& e, Project& p, TimelineView& v) : engine(e), project(p), view(v)
 {
+    playheadSample = engine.getPosition();
     setWantsKeyboardFocus(false);
 }
 
@@ -109,10 +110,39 @@ TrackLanes::Hit TrackLanes::findHit(juce::Point<float> p) const
 }
 
 //==============================================================================
+void TrackLanes::tickPlayhead()
+{
+    const auto old = view.xFor(playheadSample);
+    playheadSample = engine.getPosition();
+    const auto next = view.xFor(playheadSample);
+    const bool recording = engine.getState() == AudioEngine::State::Recording;
+    const auto pin = engine.punchIn.load(), pout = engine.punchOut.load();
+    const auto range = engine.getRangeMode();
+    if (recording || wasRecording || pin != lastIn || pout != lastOut || range != lastRange)
+        repaint();
+    else
+    {
+        // Use the same clock snapshot for invalidation and paint. Otherwise
+        // a moving transport can leave a trail between timer and paint calls.
+        if ((int) old != (int) next)
+            for (const float x : { old, next })
+                if (x >= -1.f && x <= (float) getWidth() + 1.f)
+                    repaint((int) x - 1, 0, 3, getHeight());
+        for (int t = 0; t < kNumTracks; ++t)
+            if (engine.areLanesOpen(t))
+                repaint(laneArea(t).getSmallestIntegerContainer());
+    }
+    wasRecording = recording;
+    lastIn = pin;
+    lastOut = pout;
+    lastRange = range;
+}
+
 void TrackLanes::paint(juce::Graphics& g)
 {
     const auto width = (float) getWidth();
     const auto& arr = preview ? *preview : project.getArrangement();
+    const auto dirty = g.getClipBounds().toFloat().expanded(2.0f);
 
     // Lanes
     for (int t = 0; t < kNumTracks; ++t)
@@ -173,7 +203,7 @@ void TrackLanes::paint(juce::Graphics& g)
         for (auto& c : arr.tracks[(size_t) t])
         {
             auto r = clipRect(c, t);
-            if (r.getRight() < 0.0f || r.getX() > width || r.getBottom() < 0.0f || r.getY() > (float) getHeight())
+            if (!dirty.intersects(r))
                 continue;
             const bool selected = previewCopies.empty() ? selection.count(c.id) > 0 : previewCopies.count(c.id) > 0;
             paintClip(g, c, t, selected, hover.clipId == c.id && !dragActive);
@@ -229,7 +259,7 @@ void TrackLanes::paint(juce::Graphics& g)
     }
 
     // Playhead
-    const float px = view.xFor(engine.getPosition());
+    const float px = view.xFor(playheadSample);
     if (px >= 0.0f && px <= width)
     {
         g.setColour(engine.getState() == AudioEngine::State::Recording ? Theme::record : Theme::playhead);
@@ -326,7 +356,7 @@ void TrackLanes::paintClip(juce::Graphics& g, const Clip& c, int track, bool sel
     }
 
     // Waveform: only the visible part of the clip, mapped to the matching part of the file.
-    const auto visible = waveArea.getIntersection(getLocalBounds().toFloat());
+    const auto visible = waveArea.getIntersection(g.getClipBounds().expanded(1).getIntersection(getLocalBounds()).toFloat());
     if (visible.getWidth() >= 1.0f && c.file.existsAsFile())
     {
         const double sr = engine.getSampleRate();

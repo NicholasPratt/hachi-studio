@@ -259,7 +259,7 @@ void KeySampler::playKey(int note, bool on)
 void KeySampler::noteOn(int note, int vel)
 {
     const int bank = choiceOf(*sound);
-    Sample::Ptr sample = slot.get();
+    Sample::Ptr sample;
     double sampleRoot = root->getCurrentValue();
     if (bank > 0)
     {
@@ -268,6 +268,8 @@ void KeySampler::noteOn(int note, int vel)
         sample = zone != nullptr ? zone->sample : nullptr;
         sampleRoot = zone != nullptr ? zone->root : 60;
     }
+    else
+        sample = slot.get();
     if (sample == nullptr)
         return;
     Voice* voice = nullptr;

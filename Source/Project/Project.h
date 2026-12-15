@@ -114,6 +114,9 @@ public:
     std::vector<Clip> takesAt(int track, juce::int64 sample) const;
     bool restoreTake(int track, juce::int64 sample, const Clip& take);
     bool canRecall(int track) const;
+    bool canFreezeInstrument(int track) const;
+    bool isInstrumentFrozen(int track) const;
+    juce::Result freezeInstrument(int track, bool freeze);
     bool recall(int track, juce::String& error);
     juce::Result addSection(const juce::String&, te::TimeRange);
     void duplicateSection(te::ArrangerClip&);
@@ -314,6 +317,8 @@ private:
     std::array<Arrangement, kNumTracks> externalLanes;   // set by rebuild(): 16 lanes for an external track, none otherwise
     juce::File folder;
     bool untitled = true;
+    bool changingFreeze = false;
+    std::array<bool, kNumTracks> thawPending {};
     bool dirty = false;
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);   // for callbacks that may outlive the Project
     bool settingUp = false;   // ignore Edit changes made while attaching a new Edit

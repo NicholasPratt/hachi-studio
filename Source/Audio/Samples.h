@@ -32,12 +32,22 @@ struct Sample : juce::ReferenceCountedObject
             return 0.0f;
         const float t = (float) (position - i);
         const float* d = audio.getReadPointer(juce::jmin(channel, audio.getNumChannels() - 1));
+        if (i >= 1 && i < n - 2)
+            return interpolate(d + i, t);
         auto at = [&](int k) { return k >= 0 && k < n ? d[k] : 0.0f; };
-        const float y0 = at(i - 1), y1 = at(i), y2 = at(i + 1), y3 = at(i + 2);
+        const float edge[] { at(i - 1), at(i), at(i + 1), at(i + 2) };
+        return interpolate(edge + 1, t);
+    }
+
+private:
+    static float interpolate(const float* d, float t)
+    {
+        const float y0 = d[-1], y1 = d[0], y2 = d[1], y3 = d[2];
         const float c1 = 0.5f * (y2 - y0), c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3, c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
         return ((c3 * t + c2) * t + c1) * t + y1;
     }
 
+public:
     /** Peak levels in `count` equal slices, for drawing. */
     std::vector<float> peaks(int count) const;
 };
@@ -50,15 +60,11 @@ struct Sample : juce::ReferenceCountedObject
 class SampleSlot
 {
 public:
-    Sample::Ptr get() const   // either thread
-    {
-        const juce::SpinLock::ScopedLockType lock(spin);
-        return current;
-    }
+    Sample::Ptr get() const noexcept;   // either thread
     void set(Sample::Ptr);   // message thread
 
 private:
-    mutable juce::SpinLock spin;
+    std::atomic<Sample*> published { nullptr };
     Sample::Ptr current;
 };
 

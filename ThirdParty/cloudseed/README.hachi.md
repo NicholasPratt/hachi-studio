@@ -13,3 +13,9 @@ build settings the original sets on the compiler's command line.
 - `DSP/MultitapDelay.h`: each tap's delay and gain are worked out once per block instead of for
   every tap of every sample (an `expf` each), which made the early reflections cost up to
   about a quarter of a CPU core with many taps. The sound is the same.
+- `DSP/ModulatedDelay.h` and `DSP/ModulatedAllpass.h` allocate their rings when prepared
+  for a sample rate. The two seconds of line delay and 125 ms per diffuser stage include
+  space for modulation. Each ring has two extra samples for interpolation. Parameter
+  changes during playback never resize these rings.
+- `DSP/DelayLine.h` transfers the feedback FIFO in up to two contiguous spans.
+  `DSP/AllpassDiffuser.h` and `DSP/ReverbChannel.h` reuse existing scratch buffers.

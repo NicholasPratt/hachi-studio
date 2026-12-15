@@ -1,7 +1,14 @@
 #include "Samples.h"
+#include <unordered_map>
 
 namespace
 {
+    // Protect the gap between loading a published pointer and retaining it.
+    // Sequential consistency orders entry, publication and the timer check
+    // across both atomics. Readers starting after that check see the new slot.
+    std::atomic<unsigned> acquiringSamples { 0 };
+    static_assert(std::atomic<unsigned>::is_always_lock_free && std::atomic<Sample*>::is_always_lock_free);
+
     /** Replaced samples wait here until no voice holds them, then go, on the message thread. */
     class Graveyard : private juce::Timer, private juce::DeletedAtShutdown
     {
@@ -15,7 +22,9 @@ namespace
         {
             if (s == nullptr)
                 return;
-            dead.push_back(std::move(s));
+            // A restored sample can be retired again before the next sweep.
+            // Keep just one reference or neither entry can ever be collected.
+            dead.try_emplace(s.get(), std::move(s));
             if (!isTimerRunning())
                 startTimer(500);
         }
@@ -23,11 +32,13 @@ namespace
     private:
         void timerCallback() override
         {
-            dead.erase(std::remove_if(dead.begin(), dead.end(), [](auto& s) { return s->getReferenceCount() == 1; }), dead.end());
+            if (acquiringSamples.load() != 0)
+                return;
+            std::erase_if(dead, [](const auto& entry) { return entry.second->getReferenceCount() == 1; });
             if (dead.empty())
                 stopTimer();
         }
-        std::vector<Sample::Ptr> dead;
+        std::unordered_map<Sample*, Sample::Ptr> dead;
     };
 
     Sample::Ptr readSample(std::unique_ptr<juce::AudioFormatReader> reader, const juce::String& name,
@@ -90,15 +101,21 @@ std::vector<float> Sample::peaks(int count) const
     return p;
 }
 
+Sample::Ptr SampleSlot::get() const noexcept
+{
+    ++acquiringSamples;
+    Sample::Ptr retained = published.load();
+    --acquiringSamples;
+    return retained;
+}
+
 void SampleSlot::set(Sample::Ptr next)
 {
-    Sample::Ptr old;
-    {
-        const juce::SpinLock::ScopedLockType lock(spin);
-        old = current;
-        current = std::move(next);
-    }
-    Graveyard::get().bury(std::move(old));
+    if (current == next)
+        return;
+    published.store(next.get());
+    Graveyard::get().bury(std::move(current));
+    current = std::move(next);
 }
 
 //==============================================================================

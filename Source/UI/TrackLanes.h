@@ -53,6 +53,7 @@ public:
     /** The height of each track's clip row, and of an open automation lane: the vertical zoom. */
     int rowHeight = kTrackHeight;
     int scrollY = 0;
+    void tickPlayhead();
     int getContentHeight() const;
     /** A track's top and height in the content (not scrolled), including an open lane. */
     int trackTop(int track) const;
@@ -198,6 +199,9 @@ private:
     std::set<juce::int64> marqueeBase;   // the selection it adds to
 
     // Waveforms, built and cached by Tracktion. Keyed by file path.
+    juce::int64 playheadSample = 0, lastIn = 0, lastOut = 0;
+    AudioEngine::RangeMode lastRange = AudioEngine::RangeMode::Off;
+    bool wasRecording = false;
     std::map<juce::String, std::unique_ptr<te::SmartThumbnail>> thumbnails;
     std::map<juce::String, te::RecordingThumbnailManager::Thumbnail::Ptr> recordingThumbs;
 };

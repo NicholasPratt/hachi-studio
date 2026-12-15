@@ -163,6 +163,7 @@ void ArrangeView::viewChanged()
                      lanes.scrollY * toDefault, shownHeight);
 
     layoutHeaders();
+    lanes.tickPlayhead();
     ruler.repaint();
     lanes.repaint();
     repaint(0, 0, kHeaderWidth, ruler.timelineHeight());
@@ -267,7 +268,7 @@ void ArrangeView::tick()
     }
 
     ruler.repaint();
-    lanes.repaint();
+    lanes.tickPlayhead();
 }
 
 void ArrangeView::mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& wheel)

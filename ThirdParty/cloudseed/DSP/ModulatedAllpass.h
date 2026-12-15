@@ -22,6 +22,9 @@ THE SOFTWARE.
 
 #pragma once
 
+#include <algorithm>
+#include <vector>
+
 #include "ModulatedAllpass.h"
 #include "Utils.h"
 #include <cmath>
@@ -31,11 +34,11 @@ namespace Cloudseed
 	class ModulatedAllpass
 	{
 	public:
-		static const int DelayBufferSize = 19200; // 100ms at 192Khz
+		int DelayBufferSize = 0;
 		static const int ModulationUpdateRate = 8;
 
 	private:
-		float delayBuffer[DelayBufferSize] = { 0 };
+		std::vector<float> delayBuffer;
 		int index;
 		uint64_t samplesProcessed;
 
@@ -57,7 +60,7 @@ namespace Cloudseed
 
 		ModulatedAllpass()
 		{
-			index = DelayBufferSize - 1;
+			index = 0;
 			samplesProcessed = 0;
 
 			modPhase = 0.01 + 0.98 * std::rand() / (float)RAND_MAX;
@@ -73,12 +76,26 @@ namespace Cloudseed
 
 			InterpolationEnabled = true;
 			ModulationEnabled = true;
+			Prepare(48000);
 			Update();
+		}
+
+		// Only called while preparing the engine. Include both interpolation taps.
+		void Prepare(int rate)
+		{
+			const int length = std::max(256, rate / 8 + 2);
+			if (length == DelayBufferSize)
+				return;
+			DelayBufferSize = length;
+			delayBuffer = std::vector<float>(length, 0.f);
+			index = length - 1;
+			delayA = delayB = 0;
+			samplesProcessed = ModulationUpdateRate;
 		}
 
 		void ClearBuffers()
 		{
-			Utils::ZeroBuffer(delayBuffer, DelayBufferSize);
+			std::fill(delayBuffer.begin(), delayBuffer.end(), 0.f);
 		}
 
 		void Process(float* input, float* output, int sampleCount)
@@ -92,7 +109,7 @@ namespace Cloudseed
 	private:
 		void ProcessNoMod(float* input, float* output, int sampleCount)
 		{
-			auto delayedIndex = index - SampleDelay;
+			auto delayedIndex = index - std::clamp(SampleDelay, 0, DelayBufferSize - 1);
 			if (delayedIndex < 0) delayedIndex += DelayBufferSize;
 
 			for (int i = 0; i < sampleCount; i++)
@@ -175,6 +192,7 @@ namespace Cloudseed
 			if (totalDelay <= 0) // should no longer be required
 				totalDelay = 1;
 
+			totalDelay = std::min(totalDelay, (float)DelayBufferSize - 2.f);
 			delayA = (int)totalDelay;
 			delayB = (int)totalDelay + 1;
 

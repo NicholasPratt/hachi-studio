@@ -175,6 +175,15 @@ namespace
 
     struct EngineBehaviour : te::EngineBehaviour
     {
+        int getNumberOfCPUsToUseForAudio() override
+        {
+            // The callback participates in rendering. On SMT machines avoid
+            // scheduling a competing worker on its sibling logical core.
+            const int logical = juce::SystemStats::getNumCpus();
+            const int physical = juce::SystemStats::getNumPhysicalCpus();
+            return juce::jmax(1, physical > 0 ? juce::jmin(logical, physical) : logical);
+        }
+
         // A plugin that crashes while being scanned takes down a helper process, not Hachi Studio.
         bool canScanPluginsOutOfProcess() override { return true; }
         // A muted track that keys a compressor or gate keeps running, but mustn't be heard through the buses.
@@ -400,6 +409,8 @@ te::AudioTrack* AudioEngine::getAudioTrack(int index) const
 {
     if (edit == nullptr)
         return nullptr;
+    if (juce::isPositiveAndBelow(index, kNumTracks) && strips[(size_t) index].track != nullptr)
+        return strips[(size_t) index].track;
     return te::getAudioTracks(*edit)[index];
 }
 
@@ -726,6 +737,12 @@ void AudioEngine::sync()
         auto& p = tracks[(size_t) t];
         auto& last = syncedInputs[(size_t) t];
         const InputState now { p.armed.load(), p.monitor.load(), p.inputType.load(), p.inputChannel.load() };
+        auto* track = strips[(size_t) t].track;
+        if ((now.armed || now.monitor == (int) MonitorMode::On) && track->isFrozen(te::Track::individualFreeze))
+        {
+            track->unfreeze(te::Track::individualFreeze);
+            track->removeFreezePoint();
+        }
         if (now.armed != last.armed || now.monitor != last.monitor || now.type != last.type || now.channel != last.channel)
         {
             last = now;
@@ -1292,34 +1309,42 @@ void AudioEngine::applyInputs()
 std::vector<te::Plugin*> AudioEngine::getInserts(int track) const
 {
     std::vector<te::Plugin*> inserts;
+    getInserts(track, inserts);
+    return inserts;
+}
+
+void AudioEngine::getInserts(int track, std::vector<te::Plugin*>& inserts) const
+{
+    inserts.clear();
     if (edit == nullptr)
-        return inserts;
+        return;
     if (track == kMasterBus)
     {
-        for (auto* p : edit->getMasterPluginList().getPlugins())
-            if (p != edit->getMasterVolumePlugin().get() && dynamic_cast<te::LevelMeterPlugin*>(p) == nullptr)
+        auto volume = edit->getMasterVolumePlugin();
+        for (auto* p : edit->getMasterPluginList())
+            if (p != volume.get() && dynamic_cast<te::LevelMeterPlugin*>(p) == nullptr)
                 inserts.push_back(p);
-        return inserts;
+        return;
     }
     if (juce::isPositiveAndBelow(track - kFirstStereoBus, kStereoBusCount))
     {
         const auto& bus = buses[(size_t) (track - kFirstStereoBus)];
-        for (auto* p : bus.track->pluginList.getPlugins())
+        for (auto* p : bus.track->pluginList)
             if (p != bus.input && p != reverb && p != bus.volume && dynamic_cast<te::LevelMeterPlugin*>(p) == nullptr)
                 inserts.push_back(p);
-        return inserts;
+        return;
     }
     auto& s = strips[(size_t) track];
     if (s.track == nullptr)
-        return inserts;
+        return;
 
     auto* instrument = getInstrument(track);
-    for (auto* p : s.track->pluginList.getPlugins())
+    for (auto* p : s.track->pluginList)
         if (p != s.lowCut && p != s.eq && p != s.highCut && p != s.analyser && p != s.volume && p != s.mainGate && p != instrument
             && std::find(s.sends.begin(), s.sends.end(), p) == s.sends.end()
-            && dynamic_cast<te::LevelMeterPlugin*>(p) == nullptr && dynamic_cast<MidiOutPlugin*>(p) == nullptr)
+            && dynamic_cast<te::LevelMeterPlugin*>(p) == nullptr && dynamic_cast<MidiOutPlugin*>(p) == nullptr
+            && dynamic_cast<te::FreezePointPlugin*>(p) == nullptr)
             inserts.push_back(p);
-    return inserts;
 }
 
 te::Plugin::Ptr AudioEngine::loadPlugin(const juce::PluginDescription& description, juce::String& error)
@@ -1352,7 +1377,7 @@ te::Plugin* AudioEngine::getInstrument(int track) const
     auto& s = strips[(size_t) track];
     if (s.track == nullptr)
         return nullptr;
-    for (auto* p : s.track->pluginList.getPlugins())
+    for (auto* p : s.track->pluginList)
         if (p->isSynth())
             return p;
     return nullptr;

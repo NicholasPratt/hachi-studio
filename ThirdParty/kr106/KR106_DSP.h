@@ -6,11 +6,13 @@
 #include <vector>
 #include <bitset>
 #include <memory>
+#include <mutex>
 #include <cstdint>
 #include <climits>
 #include <atomic>
 
 #include "KR106Voice.h"
+#include "KR106VoiceBatch.h"
 #include "KR106LFO.h"
 #include "KR106Noise.h"
 #include "KR106VcfFreqJ6.h"
@@ -249,18 +251,22 @@ public:
 
   static double MidiToPitch(int note) { return (note - 69) / 12.0; }
 
+  int UnisonCount() const { return std::min(6, mActiveVoices); }
+
   void TriggerUnisonVoices(int note, int velocity)
   {
     double pitch = MidiToPitch(note);
     float vel = mIgnoreVelocity ? 1.f : velocity / 127.f;
     bool anyBusy = false;
-    for (int i = 0; i < mActiveVoices; i++) anyBusy |= mVoices[i]->GetBusy();
-    for (int i = 0; i < mActiveVoices; i++)
+    for (int i = 0; i < UnisonCount(); i++) anyBusy |= mVoices[i]->GetBusy();
+    for (int i = 0; i < UnisonCount(); i++)
     {
       auto& v = *mVoices[i];
       v.mMidiNote = note;
       v.SetUnisonPitch(pitch);
       v.Trigger(vel, anyBusy);
+      // Compensate after the velocity curve, before the chorus.
+      v.mVelocity *= std::sqrt(static_cast<float>(mActiveVoices) / UnisonCount());
     }
   }
 
@@ -274,7 +280,7 @@ public:
   void GlideUnisonVoices(int note)
   {
     double pitch = MidiToPitch(note);
-    for (int i = 0; i < mActiveVoices; i++)
+    for (int i = 0; i < UnisonCount(); i++)
     {
       auto& v = *mVoices[i];
       v.mMidiNote = note;
@@ -474,7 +480,8 @@ public:
   void ProcessBlock(T** inputs, T** outputs, int nOutputs, int nFrames, bool generateScope = true)
   {
     (void)inputs;
-    for (int c = 0; c < nOutputs; c++)
+    // The decimator writes every mono sample and chorus writes both outputs.
+    for (int c = 2; c < nOutputs; c++)
       memset(outputs[c], 0, nFrames * sizeof(T));
 
     if (static_cast<int>(mLFOBuffer.size()) < nFrames)
@@ -561,33 +568,37 @@ public:
       ForEachVoice([d, dt](kr106::Voice<T>& v) { v.UpdateDriftWalk(d, dt); });
     }
 
-    // Voices accumulate into the Nx mono mix bus.
-    //
-    // J106 idle voices take the VCF-only path: the filter runs (state
-    // advances, self-oscillation continues) but nothing reaches the mix
-    // bus. Matches hardware where the voice firmware computes the VCF
-    // DAC for every voice every main-loop pass regardless of gate state
-    // (see ic29.txt voice loop at $04D5), and the IR3109 filters
-    // continuously self-oscillate at high Q between notes.
-    //
-    // Always run the full DCO -> VCF -> VCA chain for every voice,
-    // busy or idle. Idle voices have vcaGain == 0 so they contribute
-    // zero to the mix bus, but the DCO continuously feeds the filter
-    // (and the post-osc DC blocker), matching real hardware where
-    // the oscillators free-run regardless of gate state. Keeps filter
-    // state, self-osc, and DC-blocker state coherent across note
-    // triggers — no first-sample transient when a voice (re)triggers.
-    for (int vi = 0; vi < mActiveVoices; vi++)
+    // Advance modulation even when quiet, but skip the entire output
+    // chain once the voices and their chorus/filter tails have drained.
+    // Hiss, mains ripple and clock noise are intentional sound sources.
+    if (!anyBusy && !anyGated && !generateScope && mNoiseFloorMul == 0.f
+        && mMainsMul == 0.f && mChorus.mClockMul == 0.f && mSilentFrames >= mSampleRate)
+    {
+      for (int c = 0; c < nOutputs; ++c)
+        std::fill_n(outputs[c], nFrames, T(0));
+      return;
+    }
+
+    kr106::Voice<T>* active[kMaxVoices];
+    int voices = 0;
+    bool canBatch = mOversample == 2;
+    for (int vi = 0; vi < mActiveVoices; ++vi)
     {
       auto& v = *mVoices[vi];
-      // Hachi Studio: silent voices are paused rather than run (see Voice::IsSilent). Running
-      // every voice at 4x all the time cost about half a core even with no notes playing.
-      if (v.IsSilent())
-        continue;
+      if (v.IsSilent()) continue;
       v.mLfoEnvAmp = mLFO.mAmp;
-      v.ProcessSamplesAccumulating(mModulations.data(), mMixBusOS.data(),
-                                    kNumModulations, 0, nFrames);
+      active[voices++] = &v;
+      canBatch &= v.mOscMode == 0;
     }
+    const bool renderedVoice = voices > 0;
+    int vi = 0;
+   #if defined(HACHI_KR106_BATCH)
+    if (canBatch)
+      for (; vi + 4 <= voices; vi += 4)
+        kr106::VoiceBatch::render(active + vi, mModulations.data(), kNumModulations, mMixBusOS.data(), nFrames);
+   #endif
+    for (; vi < voices; ++vi)
+      active[vi]->ProcessSamplesAccumulating(mModulations.data(), mMixBusOS.data(), kNumModulations, 0, nFrames);
 
     // 1-pole LPF on the oversampled mix bus before decimation.
     {
@@ -629,10 +640,6 @@ public:
         for (int s = 0; s < nFrames; s++)
           outputs[0][s] = static_cast<T>(mix[s]);
       }
-      // Mirror to right channel so the rest of the pre-chorus mono
-      // chain sees consistent data (chorus overwrites both later).
-      if (nOutputs > 1)
-        memcpy(outputs[1], outputs[0], nFrames * sizeof(T));
     }
 
     // Scope sync
@@ -708,13 +715,25 @@ public:
       outputs[0][s] *= static_cast<T>(mMasterVolSmooth);
       if (nOutputs > 1) outputs[1][s] *= static_cast<T>(mMasterVolSmooth);
     }
+    if (renderedVoice || mNoiseFloorMul != 0.f || mMainsMul != 0.f || mChorus.mClockMul != 0.f)
+      mSilentFrames = 0;
+    else
+    {
+      bool quiet = true;
+      for (int c = 0; c < nOutputs; ++c)
+        for (int i = 0; i < nFrames; ++i)
+          quiet &= std::abs(outputs[c][i]) < 1.e-7f;
+      mSilentFrames = quiet ? std::min(mSilentFrames + nFrames, (int)mSampleRate + 1) : 0;
+    }
   }
 
+  int mSilentFrames = 0;
   T* GetSyncBuffer() { return mSyncBuffer.data(); }
 
   void Reset(double sampleRate, int blockSize)
   {
     mSampleRate = static_cast<float>(sampleRate);
+    mSilentFrames = 0;
     mDacSmoothCoeff = 1.f - expf(-1.f / (0.001f * mSampleRate)); // 1ms RC tau
     mLfoTickStep = kr106::ADSR::kTickRate / mSampleRate;
     mLfoTickAccum = 0.f;
@@ -738,11 +757,25 @@ public:
     // oscillator's interpolation cost where it was in the original
     // architecture while still sharing the mix-bus decimator across
     // voices for a net CPU win.
-    mSawTables.Init(mSampleRate);
+    // Immutable tables are shared at preparation only. No lookup or
+    // reference counting occurs during rendering.
+    if (!mSawTables || mSawTables->sampleRate != mSampleRate)
+    {
+      static std::mutex tableMutex;
+      static std::weak_ptr<const kr106::SawTables> recent;
+      std::lock_guard<std::mutex> guard(tableMutex);
+      mSawTables = recent.lock();
+      if (!mSawTables || mSawTables->sampleRate != mSampleRate)
+      {
+        auto tables = std::make_shared<kr106::SawTables>();
+        tables->Init(mSampleRate);
+        recent = mSawTables = std::move(tables);
+      }
+    }
 
     ForEachVoice([this, sampleRate, blockSize](kr106::Voice<T>& v) {
       v.SetSampleRateAndBlockSize(sampleRate, blockSize);
-      v.mOsc.SetTables(&mSawTables);
+      v.mOsc.SetTables(mSawTables.get());
       v.ForceFinish();
     });
     // Clear voice allocation so prepareToPlay re-trigger starts clean
@@ -848,7 +881,7 @@ public:
 
 public:
   std::vector<std::unique_ptr<kr106::Voice<T>>> mVoices;
-  kr106::SawTables mSawTables;
+  std::shared_ptr<const kr106::SawTables> mSawTables;
   kr106::LFO mLFO;
   kr106::HPF mHPF;
 

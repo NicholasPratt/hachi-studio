@@ -119,6 +119,9 @@ void AnalogSynth::initialise(const te::PluginInitialisationInfo& info)
 {
     maxBlock = juce::jmax(64, info.blockSizeSamples);
     auto& d = *dsp;
+    // Set the rate before Reset sizes the mix bus and prepares each voice.
+    // Keep 2x for both playback and export to preserve the resonance model.
+    d.synth.SetOversample(2);
     d.synth.Reset(info.sampleRate, maxBlock);
     d.any = false;
     applySettings(true);

@@ -553,21 +553,30 @@ void TrackHeader::styleAutomationButton()
 void TrackHeader::updateKind()
 {
     const bool midi = params.midi.load();
+    if (!midi && !shownAsMidi)
+        return;
     auto* inst = engine.getInstrument(index);
     const auto instName = inst != nullptr ? inst->getName() : juce::String();
     const auto routing = engine.getMidiRouting(index);
+    const bool external = engine.isExternalTrack(index);
+    const int externalChannel = external ? engine.getExternalChannel(index) : 0;
+    const bool frozen = project.isInstrumentFrozen(index);
+    if (midi == shownAsMidi && instName == shownInstrument && routing == shownRouting
+        && externalChannel == shownExternalChannel && frozen == shownFrozen)
+        return;
+    shownAsMidi = midi;
+    shownInstrument = instName;
+    shownRouting = routing;
+    shownExternalChannel = externalChannel;
+    shownFrozen = frozen;
     juce::String route = "In: " + (routing.input.isEmpty() ? juce::String("all MIDI inputs") : routing.input)
                        + ", " + (routing.channel == 0 ? juce::String("any channel") : "channel " + juce::String(routing.channel));
     if (routing.output.isNotEmpty())
         route << "\nOut: " << routing.output << (routing.replaceInstrument ? " (instead of the instrument)" : " and the instrument");
-    const bool external = engine.isExternalTrack(index);
     if (external)
-        route << "\nExternal instrument, MIDI channel " << engine.getExternalChannel(index);
-    if (midi == shownAsMidi && instName == shownInstrument && route == shownRouting)
-        return;
-    shownAsMidi = midi;
-    shownInstrument = instName;
-    shownRouting = route;
+        route << "\nExternal instrument, MIDI channel " << externalChannel;
+    if (frozen)
+        route << "\nFrozen. Unfreeze from File > Instrument Freezing.";
     instrument.setTooltip(route);
 
     input.setVisible(!midi);
@@ -581,7 +590,8 @@ void TrackHeader::updateKind()
                            ? juce::String::fromUTF8("\xe2\x86\x92 ") + routing.output
                            : instName.isNotEmpty() ? instName : juce::String("Choose instrument...");
     instrument.setButtonText(external ? "EXT " + juce::String(engine.getExternalChannel(index))
-                                      + (routing.output.isEmpty() ? juce::String() : " / " + routing.output) : shown);
+                                      + (routing.output.isEmpty() ? juce::String() : " / " + routing.output)
+                                      : frozen ? "Frozen · " + shown : shown);
     instrument.setColour(juce::TextButton::textColourOffId, instName.isNotEmpty() || routing.output.isNotEmpty() ? Theme::text : Theme::textDim);
     repaint();
 }
