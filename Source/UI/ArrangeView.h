@@ -50,6 +50,9 @@ public:
 private:
     void scrollBarMoved(juce::ScrollBar*, double newRangeStart) override;
     void selectTrack(int t);
+    /** Lights the headers and lanes of the tracks an edit (split, delete...) acts on: the
+        tracks holding selected clips, or with none selected, the selected track. */
+    void updateEditTargets();
     void layoutHeaders();
     void showLyricEditor();
     juce::int64 contentEndSample() const;

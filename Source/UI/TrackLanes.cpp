@@ -151,6 +151,11 @@ void TrackLanes::paint(juce::Graphics& g)
         auto lane = juce::Rectangle<float>(0.0f, y, width, (float) trackHeight(t));
         g.setColour(t % 2 == 0 ? Theme::laneA : Theme::laneB);
         g.fillRect(lane);
+        if (editTargets[(size_t) t])
+        {
+            g.setColour(Theme::accent.withAlpha(0.07f));
+            g.fillRect(lane);
+        }
         if (engine.getTrack(t).armed.load())
         {
             g.setColour(Theme::record.withAlpha(0.06f));

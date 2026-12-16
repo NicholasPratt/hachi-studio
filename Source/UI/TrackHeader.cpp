@@ -654,8 +654,14 @@ void TrackHeader::refresh()
 void TrackHeader::paint(juce::Graphics& g)
 {
     auto bounds = getLocalBounds();
-    g.setColour(selected ? Theme::panelLight : Theme::panel);
+    // The tracks an edit acts on are much lighter, with an accent edge beside the lane.
+    g.setColour(selected ? juce::Colour(0xff262b33) : Theme::panel);
     g.fillRect(bounds);
+    if (selected)
+    {
+        g.setColour(Theme::accent);
+        g.fillRect(bounds.withLeft(bounds.getRight() - 4));
+    }
     g.setColour(juce::Colour(params.colour));
     g.fillRect(bounds.removeFromLeft(4));
     g.setColour(Theme::bg);

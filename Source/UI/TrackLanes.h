@@ -3,6 +3,7 @@
 #include "TimelineView.h"
 #include "../Project/Project.h"
 #include "../Audio/AutomationLanes.h"
+#include <array>
 #include <map>
 #include <optional>
 #include <set>
@@ -71,6 +72,8 @@ public:
     void clearSelection() { selection.clear(); repaint(); }
     void setSelection(std::set<juce::int64> ids) { selection = std::move(ids); repaint(); }
     void pruneSelection();
+    /** The tracks an edit acts on, tinted so they stand out. */
+    void setEditTargets(const std::array<bool, kNumTracks>& t) { if (t != editTargets) { editTargets = t; repaint(); } }
     /** What Join acts on: the selected clips, or with one clip selected, it and the next
         clip on its track. Empty when there's nothing to join. */
     std::set<juce::int64> joinTargets() const;
@@ -171,6 +174,7 @@ private:
     TimelineView& view;
 
     std::set<juce::int64> selection;
+    std::array<bool, kNumTracks> editTargets {};
     Hit hover;
     bool hoverDuplicate = false;   // the pointer is on the hovered clip's + button
 

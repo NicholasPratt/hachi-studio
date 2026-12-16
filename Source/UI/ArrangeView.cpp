@@ -90,8 +90,30 @@ void ArrangeView::showLyricEditor()
 void ArrangeView::selectTrack(int t)
 {
     selectedTrack = t;
-    for (int i = 0; i < kNumTracks; ++i)
-        headers[(size_t) i]->setSelected(i == t);
+    updateEditTargets();
+}
+
+void ArrangeView::updateEditTargets()
+{
+    std::array<bool, kNumTracks> targets {};
+    const auto& selection = lanes.getSelection();
+    if (selection.empty())
+        targets[(size_t) selectedTrack] = true;
+    else
+    {
+        const auto& tracks = project.getArrangement().tracks;
+        for (int t = 0; t < kNumTracks; ++t)
+            for (auto& c : tracks[(size_t) t])
+                if (selection.count(c.id) != 0)
+                {
+                    targets[(size_t) t] = true;
+                    break;
+                }
+    }
+
+    for (int t = 0; t < kNumTracks; ++t)
+        headers[(size_t) t]->setSelected(targets[(size_t) t]);
+    lanes.setEditTargets(targets);
 }
 
 void ArrangeView::paint(juce::Graphics& g)
@@ -246,6 +268,7 @@ void ArrangeView::tick()
 {
     for (auto& h : headers)
         h->refresh();
+    updateEditTargets();
 
     // Automation lanes opened or closed (the A button, a lane menu, undo): lay out again.
     if (const int height = lanes.getContentHeight(); height != laidOutHeight)
