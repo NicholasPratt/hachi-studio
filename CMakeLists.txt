@@ -128,7 +128,17 @@ configure_hachi_target(HachiStudio)
 target_compile_definitions(HachiStudio PRIVATE
     JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:HachiStudio,JUCE_PRODUCT_NAME>"
     JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:HachiStudio,JUCE_VERSION>")
-target_link_libraries(HachiStudio PRIVATE juce::juce_recommended_lto_flags)
+# Link-time optimisation for Release. Clang gets ThinLTO: JUCE's flags ask for full LTO, which
+# optimises the whole app (JUCE and Tracktion included) as one module and can take tens of GB of RAM.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(HachiStudio PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+    target_link_options(HachiStudio PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+        target_link_options(HachiStudio PRIVATE $<$<CONFIG:Release>:-Wl,-weak_reference_mismatches,weak>)
+    endif()
+else()
+    target_link_libraries(HachiStudio PRIVATE juce::juce_recommended_lto_flags)
+endif()
 
 # macOS only shows the microphone prompt (and only delivers real input) to a signed app.
 # JUCE builds AppIcon.icns from the PNGs above; replace it with the hand-made .icns (every size
