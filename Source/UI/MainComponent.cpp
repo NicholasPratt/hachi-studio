@@ -90,11 +90,13 @@ MainComponent::MainComponent()
     arrange = std::make_unique<ArrangeView>(engine, project);
     transport = std::make_unique<TransportBar>(engine, project, arrange->getView());
     mixer = std::make_unique<MixerPanel>(engine, project);
+    miniMixer = std::make_unique<MiniMixer>(engine, project);
 
     addAndMakeVisible(*transport);
     addAndMakeVisible(*arrange);
     arrange->addMouseListener(this, true);
     addChildComponent(*mixer);
+    addChildComponent(*miniMixer);
     mixer->addMouseListener(this, true);
     pianoRoll = std::make_unique<PianoRoll>(engine, project);
     pianoRoll->setArrangeView(&arrange->getView());
@@ -262,6 +264,9 @@ void MainComponent::resized()
         divider.toFront(false);
     }
     divider.setVisible(panelVisible);
+    miniMixer->setVisible(!panelVisible);
+    if (!panelVisible)
+        miniMixer->setBounds(r.removeFromBottom(MiniMixer::kHeight));
     arrange->setBounds(r);
 }
 
@@ -302,7 +307,11 @@ void MainComponent::timerCallback()
         arrange->setMeter(t, l, r);
         if (mixerVisible)
             mixer->setMeter(t, l, r);
+        else if (miniMixer->isVisible())
+            miniMixer->setMeter(t, l, r);
     }
+    if (miniMixer->isVisible())
+        miniMixer->refresh();
 
     auto& m = engine.getMaster();
     const float ml = m.peakL.exchange(0.0f), mr = m.peakR.exchange(0.0f);
@@ -378,6 +387,7 @@ void MainComponent::projectChanged()
     arrange->projectChanged();
     transport->refresh();
     mixer->refresh();
+    miniMixer->refresh();
     if (pianoRollVisible)
         pianoRoll->refresh();
     else if (drumEditorVisible)

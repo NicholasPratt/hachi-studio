@@ -3,6 +3,7 @@
 #include "Widgets.h"
 #include "LoudnessPanel.h"
 #include "StripEq.h"
+#include "TrackIcon.h"
 #include "../Project/Project.h"
 
 /** A small labelled rotary knob. */
@@ -71,6 +72,7 @@ private:
     TrackParams& params;
     juce::String paintedName;
     juce::uint32 paintedColour = 0;
+    TrackIcon::Kind paintedKind = TrackIcon::Kind::Audio;
     const int index;
 
     StripEq eq;

@@ -518,10 +518,12 @@ void ChannelStrip::refresh()
     const auto text = dbText(fader.getValue());
     if (faderValue.getText() != text)
         faderValue.setText(text, juce::dontSendNotification);
-    if (paintedName != params.name || paintedColour != params.colour)
+    const auto kind = TrackIcon::kindOf(engine, index);
+    if (paintedName != params.name || paintedColour != params.colour || paintedKind != kind)
     {
         paintedName = params.name;
         paintedColour = params.colour;
+        paintedKind = kind;
         repaint(0, 0, getWidth(), 22);
     }
 }
@@ -533,10 +535,18 @@ void ChannelStrip::paint(juce::Graphics& g)
     g.setColour(juce::Colour(params.colour));
     g.fillRect(2, 0, getWidth() - 4, 3);
 
+    // The track's type icon, then its name, centred together.
+    const auto row = getLocalBounds().withHeight(22).withTrimmedTop(4).reduced(4, 0);
+    const auto font = Theme::heading(12.0f);
+    constexpr int icon = 15, gap = 4;
+    const int textWidth = juce::jmin(row.getWidth() - icon - gap,
+                                     (int) std::ceil(juce::GlyphArrangement::getStringWidth(font, params.name)) + 1);
+    auto group = row.withSizeKeepingCentre(icon + gap + textWidth, row.getHeight());
+    TrackIcon::draw(g, group.removeFromLeft(icon).withSizeKeepingCentre(icon, icon).toFloat(), paintedKind, juce::Colour(params.colour));
+    group.removeFromLeft(gap);
     g.setColour(Theme::text);
-    g.setFont(Theme::heading(12.0f));
-    g.drawText(params.name, getLocalBounds().withHeight(22).withTrimmedTop(4).reduced(4, 0),
-               juce::Justification::centred, true);
+    g.setFont(font);
+    g.drawText(params.name, group, juce::Justification::centredLeft, true);
 }
 
 void ChannelStrip::resized()

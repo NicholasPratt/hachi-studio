@@ -2,6 +2,7 @@
 
 #include "ArrangeView.h"
 #include "MixerPanel.h"
+#include "MiniMixer.h"
 #include "PianoRoll.h"
 #include "DrumClipEditor.h"
 #include "PluginWindows.h"
@@ -150,6 +151,7 @@ private:
     std::unique_ptr<ArrangeView> arrange;
     std::unique_ptr<TransportBar> transport;
     std::unique_ptr<MixerPanel> mixer;
+    std::unique_ptr<MiniMixer> miniMixer;   // under the arrange view while no bottom panel is open
     std::unique_ptr<PianoRoll> pianoRoll;   // replaces the mixer in the bottom panel while open
     std::unique_ptr<DrumClipEditor> drumEditor;   // and so does this
     PanelDivider divider;

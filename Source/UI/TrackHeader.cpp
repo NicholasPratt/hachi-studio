@@ -8,48 +8,6 @@
 #include "PluginWindows.h"
 #include <map>
 
-namespace
-{
-    juce::String dbText(double db)
-    {
-        return db <= -59.9 ? juce::String("-inf dB") : juce::String(db, 1) + " dB";
-    }
-
-    juce::String panText(double v)
-    {
-        if (std::abs(v) < 0.005) return "C";
-        return juce::String(juce::roundToInt(std::abs(v) * 100.0)) + (v < 0 ? " L" : " R");
-    }
-}
-
-// Items are identified by the input's first channel + 1. (Recording the master mix
-// isn't wired to the Tracktion engine yet.)
-void fillInputSelector(juce::ComboBox& box, const std::vector<AudioEngine::Input>& inputs)
-{
-    box.clear(juce::dontSendNotification);
-    for (auto& in : inputs)
-        box.addItem(in.name + "  " + in.label, in.channel + 1);
-}
-
-void showTrackInput(juce::ComboBox& box, const TrackParams& p)
-{
-    const int id = p.inputChannel.load() + 1;
-    if (box.indexOfItemId(id) >= 0)
-        box.setSelectedId(id, juce::dontSendNotification);
-    else if (box.getNumItems() > 0)
-        box.setSelectedItemIndex(0, juce::dontSendNotification);
-}
-
-void applyInputSelection(const juce::ComboBox& box, TrackParams& p)
-{
-    if (const int id = box.getSelectedId(); id > 0)
-    {
-        p.inputChannel = id - 1;   // the engine works out whether it's a pair
-        if (p.inputType.load() == (int) InputType::Mix)
-            p.inputType = (int) InputType::Mono;
-    }
-}
-
 //==============================================================================
 TrackHeader::TrackHeader(AudioEngine& e, Project& pr, int trackIndex)
     : engine(e), project(pr), index(trackIndex), params(e.getTrack(trackIndex))
@@ -65,8 +23,6 @@ TrackHeader::TrackHeader(AudioEngine& e, Project& pr, int trackIndex)
     addAndMakeVisible(name);
 
     arm.setClickingTogglesState(true);
-    arm.setColour(juce::TextButton::buttonOnColourId, Theme::record);
-    arm.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
     arm.setTooltip("Arm for recording");
     arm.onClick = [this]
     {
@@ -82,19 +38,7 @@ TrackHeader::TrackHeader(AudioEngine& e, Project& pr, int trackIndex)
         edited();
     };
 
-    mute.setClickingTogglesState(true);
-    mute.setColour(juce::TextButton::buttonOnColourId, Theme::mute);
-    mute.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
-    mute.setTooltip("Mute");
-    mute.onClick = [this] { params.mute = mute.getToggleState(); edited(); };
-
-    solo.setClickingTogglesState(true);
-    solo.setColour(juce::TextButton::buttonOnColourId, Theme::solo);
-    solo.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
-    solo.setTooltip("Solo");
-    solo.onClick = [this] { params.solo = solo.getToggleState(); edited(); };
-
-    monitor.setTooltip("Input monitoring: off / auto (hear the input while armed) / always on.\n"
+    monitor.setTooltip("Input monitoring: off / auto (A: hear the input while armed) / always on.\n"
                        "Use headphones, or you may get feedback.");
     monitor.onClick = [this]
     {
@@ -112,14 +56,16 @@ TrackHeader::TrackHeader(AudioEngine& e, Project& pr, int trackIndex)
         addChildComponent(*laneLabels[(size_t) lane]);
     }
 
-    for (auto* b : { &arm, &mute, &solo, &monitor, &automation })
+    for (juce::Button* b : { (juce::Button*) &arm, (juce::Button*) &monitor, (juce::Button*) &automation })
         addAndMakeVisible(b);
 
-    input.setTooltip("Recording input");
-    input.onChange = [this] { applyInputSelection(input, params); edited(); };
-    addAndMakeVisible(input);
+    source.setTooltip("What this track records: audio, guitar or bass from an input, or MIDI from a device and channel");
+    source.onClick = [this] { showSourceMenu(); };
+    addAndMakeVisible(source);
+    kindIcon.onClick = [this] { if (onClicked) onClicked(); showSourceMenu(); };
+    addAndMakeVisible(kindIcon);
 
-    instrument.setTooltip("The instrument this MIDI track plays. It records from every MIDI input.");
+    instrument.setTooltip("The instrument this MIDI track plays");
     instrument.onClick = [this] { showInstrumentMenu(); };
     addChildComponent(instrument);
     boardButton.setTooltip("Open the pedalboard");
@@ -127,30 +73,7 @@ TrackHeader::TrackHeader(AudioEngine& e, Project& pr, int trackIndex)
     addChildComponent(boardButton);
 
     name.addMouseListener(this, false);   // right-click the name for the track menu
-    name.setTooltip("Double-click to rename, right-click for audio/MIDI");
-
-    volume.setSliderStyle(juce::Slider::LinearHorizontal);
-    volume.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    volume.setRange(-60.0, 6.0, 0.1);
-    volume.setSkewFactorFromMidPoint(-12.0);
-    volume.setDoubleClickReturnValue(true, 0.0);
-    volume.setScrollWheelEnabled(false);
-    volume.setPopupDisplayEnabled(true, true, nullptr);
-    volume.textFromValueFunction = dbText;
-    volume.onValueChange = [this] { params.volumeDb = (float) volume.getValue(); };
-    volume.onDragEnd = [this] { project.markDirty(); };
-    addAndMakeVisible(volume);
-
-    pan.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-    pan.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    pan.setRange(-1.0, 1.0, 0.01);
-    pan.setDoubleClickReturnValue(true, 0.0);
-    pan.setScrollWheelEnabled(false);
-    pan.setPopupDisplayEnabled(true, true, nullptr);
-    pan.textFromValueFunction = panText;
-    pan.onValueChange = [this] { params.pan = (float) pan.getValue(); };
-    pan.onDragEnd = [this] { project.markDirty(); };
-    addAndMakeVisible(pan);
+    name.setTooltip("Double-click to rename, right-click for the track type");
 
     midiMixer.setTooltip("Open this external instrument's MIDI mixer: volume, pan and sends for each channel");
     midiMixer.onClick = [this] { if (onOpenExternal) onOpenExternal(ExternalPage::Mixer); };
@@ -205,41 +128,216 @@ void TrackHeader::showTrackMenu()
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&name),
                        [safe = SafePointer<TrackHeader>(this)](int result)
     {
-        if (safe == nullptr)
-            return;
-        if (result == 7)
-            safe->openBoard();
-        else if (result == 5 || result == 6 || (result == 1 && !safe->params.midi.load()))
-        {
-            if (safe->engine.getState() == AudioEngine::State::Recording || safe->engine.isExternalTrack(safe->index))
-                return;
-            if (safe->params.midi.load())
-                safe->setMidi(false);
-            const auto type = result == 5 ? Pedalboard::Kind::Guitar : result == 6 ? Pedalboard::Kind::Bass : Pedalboard::Kind::None;
-            if (Pedalboard::configure(safe->engine, safe->index, type))
-            {
-                safe->updateKind();
-                safe->edited();
-                safe->openBoard();
-            }
-        }
-        else if (result == 3 || result == 4)
-        {
-            if (!safe->engine.isExternalTrack(safe->index))
-                safe->engine.setExternalTrack(safe->index, true);
-            safe->project.refreshExternalParts();
-            safe->updateKind();
-            if (safe->engine.isExternalTrack(safe->index) && safe->onOpenExternal)
-                safe->onOpenExternal(ExternalPage::Notes);
-        }
-        else if (result == 1 || result == 2)
-        {
-            if (safe->engine.isExternalTrack(safe->index))
-                safe->leaveExternalTrack(result == 2);
-            else
-                safe->setMidi(result == 2);
-        }
+        if (safe != nullptr && result > 0)
+            safe->chooseKind(result);
     });
+}
+
+void TrackHeader::chooseKind(int result)
+{
+    if (result == 7)
+        openBoard();
+    else if (result == 5 || result == 6 || (result == 1 && !params.midi.load()))
+    {
+        if (engine.getState() == AudioEngine::State::Recording || engine.isExternalTrack(index))
+            return;
+        if (params.midi.load())
+            setMidi(false);
+        const auto type = result == 5 ? Pedalboard::Kind::Guitar : result == 6 ? Pedalboard::Kind::Bass : Pedalboard::Kind::None;
+        if (Pedalboard::configure(engine, index, type))
+        {
+            updateKind();
+            edited();
+            openBoard();
+        }
+    }
+    else if (result == 3 || result == 4)
+    {
+        if (!engine.isExternalTrack(index))
+            engine.setExternalTrack(index, true);
+        project.refreshExternalParts();
+        updateKind();
+        if (engine.isExternalTrack(index) && onOpenExternal)
+            onOpenExternal(ExternalPage::Notes);
+    }
+    else if (result == 1 || result == 2)
+    {
+        if (engine.isExternalTrack(index))
+            leaveExternalTrack(result == 2);
+        else
+            setMidi(result == 2);
+    }
+    styleSource();
+}
+
+namespace
+{
+    // The source menu's item ids: an audio type's base + the input's first channel + 1,
+    // or the MIDI base + device * 100 (0 = all devices) + channel (0 = any).
+    enum { kAudioBase = 10000, kGuitarBase = 20000, kBassBase = 30000, kMidiBase = 40000,
+           kExternal = 50000, kOpenExternal, kOpenBoard };
+}
+
+void TrackHeader::showSourceMenu()
+{
+    const bool hasClips = !project.getArrangement().tracks[(size_t) index].empty();
+    const bool midi = params.midi.load();
+    const bool recording = engine.getState() == AudioEngine::State::Recording;
+    const bool external = engine.isExternalTrack(index);
+    const bool canLeaveExternal = !external || engine.canSetExternalTrack(index, false);
+    const auto board = Pedalboard::kind(engine, index);
+    const bool canAudio = external ? canLeaveExternal : !recording && (!midi || !hasClips);
+    const bool canBoard = !recording && !external && (!midi || !hasClips);
+    const bool canMidi = external ? canLeaveExternal : !recording && (midi || !hasClips);
+    const int channel = params.inputChannel.load();
+
+    const auto inputMenu = [&](int base, bool current)
+    {
+        juce::PopupMenu m;
+        for (auto& in : inputs)
+            m.addItem(base + in.channel + 1, in.name + "  " + in.label, true, current && in.channel == channel);
+        if (inputs.empty())
+            m.addItem(-1, "No audio inputs: see Audio Settings", false);
+        return m;
+    };
+    const bool audioNow = !midi && !external;
+    juce::PopupMenu menu;
+    menu.addSubMenu("Audio", inputMenu(kAudioBase, audioNow && board == Pedalboard::Kind::None), canAudio,
+                    juce::Image(), audioNow && board == Pedalboard::Kind::None);
+    menu.addSubMenu("Guitar", inputMenu(kGuitarBase, audioNow && board == Pedalboard::Kind::Guitar), canBoard,
+                    juce::Image(), audioNow && board == Pedalboard::Kind::Guitar);
+    menu.addSubMenu("Bass Guitar", inputMenu(kBassBase, audioNow && board == Pedalboard::Kind::Bass), canBoard,
+                    juce::Image(), audioNow && board == Pedalboard::Kind::Bass);
+
+    // MIDI: the device, then the channel.
+    const auto routing = engine.getMidiRouting(index);
+    const bool midiNow = midi && !external;
+    const auto midiIns = engine.getMidiInputs();
+    const auto channels = [&](int device, bool deviceNow)
+    {
+        juce::PopupMenu m;
+        m.addItem(kMidiBase + device * 100, "Any Channel", true, deviceNow && routing.channel == 0);
+        m.addSeparator();
+        for (int ch = 1; ch <= 16; ++ch)
+            m.addItem(kMidiBase + device * 100 + ch, "Channel " + juce::String(ch), true, deviceNow && routing.channel == ch);
+        return m;
+    };
+    juce::PopupMenu devices;
+    const bool allNow = midiNow && routing.input.isEmpty();
+    devices.addSubMenu("All MIDI Inputs", channels(0, allNow), true, juce::Image(), allNow);
+    if (!midiIns.empty())
+        devices.addSeparator();
+    for (int i = 0; i < (int) midiIns.size(); ++i)
+    {
+        const bool now = midiNow && midiIns[(size_t) i].name == routing.input;
+        devices.addSubMenu(midiIns[(size_t) i].name + (midiIns[(size_t) i].enabled ? "" : " (off)"),
+                           channels(i + 1, now), true, juce::Image(), now);
+    }
+    menu.addSubMenu("MIDI", devices, canMidi, juce::Image(), midiNow);
+    menu.addItem(kExternal, "External Instrument", external || engine.canSetExternalTrack(index, true), external);
+
+    if (board != Pedalboard::Kind::None || external)
+        menu.addSeparator();
+    if (board != Pedalboard::Kind::None)
+        menu.addItem(kOpenBoard, "Open Pedalboard");
+    if (external)
+        menu.addItem(kOpenExternal, "Open External Sequencer");
+    if (recording)
+        menu.addItem(-1, "Stop recording to change the track type", false);
+    else if (external && !canLeaveExternal)
+        menu.addItem(-1, "Stop playback to change the track type", false);
+    else if (hasClips && !external)
+        menu.addItem(-1, juce::String("Clear the track's clips to change it to ") + (midi ? "audio" : "MIDI"), false);
+
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&source),
+                       [safe = SafePointer<TrackHeader>(this), midiIns](int result)
+    {
+        if (safe == nullptr || result <= 0)
+            return;
+        auto& self = *safe;
+        if (result == kOpenBoard)          { self.openBoard(); return; }
+        if (result == kExternal || result == kOpenExternal) { self.chooseKind(4); return; }
+
+        if (result >= kMidiBase)
+        {
+            const int device = (result - kMidiBase) / 100, ch = (result - kMidiBase) % 100;
+            if (!self.params.midi.load() || self.engine.isExternalTrack(self.index))
+                self.chooseKind(2);
+            if (!self.params.midi.load() || self.engine.isExternalTrack(self.index))
+                return;   // it couldn't change (or is asking first)
+            auto next = self.engine.getMidiRouting(self.index);
+            next.input = device == 0 || device > (int) midiIns.size() ? juce::String() : midiIns[(size_t) (device - 1)].name;
+            next.channel = ch;
+            if (device > 0 && device <= (int) midiIns.size() && !midiIns[(size_t) (device - 1)].enabled)
+                self.engine.setMidiInputEnabled(device - 1, true);
+            self.engine.setMidiRouting(self.index, next);
+            self.updateKind();
+            self.edited();
+            self.styleSource();
+            return;
+        }
+
+        // An audio type and its input.
+        const int base = result / 10000 * 10000;
+        self.params.inputChannel = result - base - 1;   // the engine works out whether it's a pair
+        if (self.params.inputType.load() == (int) InputType::Mix)
+            self.params.inputType = (int) InputType::Mono;
+        const auto wanted = base == kGuitarBase ? Pedalboard::Kind::Guitar : base == kBassBase ? Pedalboard::Kind::Bass : Pedalboard::Kind::None;
+        const bool sameKind = !self.params.midi.load() && !self.engine.isExternalTrack(self.index)
+                              && Pedalboard::kind(self.engine, self.index) == wanted;
+        if (sameKind)
+        {
+            self.edited();
+            self.styleSource();
+        }
+        else
+            self.chooseKind(wanted == Pedalboard::Kind::Guitar ? 5 : wanted == Pedalboard::Kind::Bass ? 6 : 1);
+    });
+}
+
+void TrackHeader::styleSource()
+{
+    const bool external = engine.isExternalTrack(index);
+    const auto dot = juce::String::fromUTF8(" \xc2\xb7 ");
+    juce::String text;
+    if (external)
+        text = "External";
+    else if (params.midi.load())
+    {
+        const auto routing = engine.getMidiRouting(index);
+        text << "MIDI" << dot << (routing.input.isEmpty() ? juce::String("All") : routing.input);
+        if (routing.channel > 0)
+            text << dot << "Ch " << routing.channel;
+    }
+    else
+    {
+        const auto pedals = Pedalboard::kind(engine, index);
+        text = pedals == Pedalboard::Kind::Guitar ? "Guitar" : pedals == Pedalboard::Kind::Bass ? "Bass" : "Audio";
+        const int channel = params.inputChannel.load();
+        for (auto& in : inputs)
+            if (in.channel == channel)
+                text << dot << in.name;
+    }
+    text << juce::String::fromUTF8(" \xe2\x96\xbe");
+
+    const auto kind = TrackIcon::kindOf(engine, index);
+    if (kindIcon.kind != kind || kindIcon.colour != juce::Colour(params.colour))
+    {
+        kindIcon.kind = kind;
+        kindIcon.colour = juce::Colour(params.colour);
+        kindIcon.setTooltip(juce::StringArray { "Audio track", "Guitar track", "Bass guitar track", "MIDI track",
+                                                "External instrument", "Drum track", "Sampler track", "Noise track" }[(int) kind]
+                            + ": click to change");
+        kindIcon.repaint();
+    }
+    if (source.getButtonText() != text)
+        source.setButtonText(text);
+    source.setEnabled(engine.getState() != AudioEngine::State::Recording);
+}
+
+void TrackHeader::KindIcon::paint(juce::Graphics& g)
+{
+    TrackIcon::draw(g, getLocalBounds().toFloat().reduced(0.5f), kind, colour);
 }
 
 void TrackHeader::leaveExternalTrack(bool midi)
@@ -589,7 +687,7 @@ void TrackHeader::updateKind()
     const bool midi = params.midi.load();
     const auto board = Pedalboard::kind(engine, index);
     const bool showBoard = !midi && board != Pedalboard::Kind::None;
-    const juce::String label = board == Pedalboard::Kind::Bass ? "Bass Guitar" : "Guitar";
+    const juce::String label = "Pedalboard";
     if (showBoard != boardButton.isVisible() || (showBoard && label != boardButton.getButtonText()))
     {
         boardWindow.reset();
@@ -623,12 +721,10 @@ void TrackHeader::updateKind()
         route << "\nFrozen. Unfreeze from File > Instrument Freezing.";
     instrument.setTooltip(route);
 
-    input.setVisible(!midi);
     instrument.setVisible(midi);
-    volume.setVisible(!external);
-    pan.setVisible(!external);
     midiMixer.setVisible(external);
     midiArranger.setVisible(external);
+    resized();
     // A track that only plays hardware shows where it goes.
     const auto shown = routing.output.isNotEmpty() && (routing.replaceInstrument || instName.isEmpty())
                            ? juce::String::fromUTF8("\xe2\x86\x92 ") + routing.output
@@ -649,30 +745,96 @@ void TrackHeader::edited()
 
 void TrackHeader::styleMonitorButton()
 {
-    const auto mode = (MonitorMode) params.monitor.load();
-    monitor.setButtonText(mode == MonitorMode::Auto ? "A" : "I");
-    monitor.setColour(juce::TextButton::buttonColourId,
-                      mode == MonitorMode::On ? Theme::monitor
-                      : mode == MonitorMode::Auto ? Theme::monitor.withAlpha(0.35f) : Theme::control);
-    monitor.setColour(juce::TextButton::textColourOffId, mode == MonitorMode::On ? juce::Colours::black : Theme::text);
+    if (monitor.mode != params.monitor.load())
+    {
+        monitor.mode = params.monitor.load();
+        monitor.repaint();
+    }
 }
 
-void TrackHeader::setInputs(const std::vector<AudioEngine::Input>& inputs)
+void TrackHeader::ArmButton::paintButton(juce::Graphics& g, bool highlighted, bool down)
 {
-    fillInputSelector(input, inputs);
-    showTrackInput(input, params);
-    applyInputSelection(input, params);   // in case the old channel no longer exists
+    const bool on = getToggleState();
+    const float size = (float) juce::jmin(getWidth(), getHeight()) - 6.0f;
+    auto disc = getLocalBounds().toFloat().withSizeKeepingCentre(size, size);
+    float alpha = on ? 1.0f : highlighted ? 0.55f : 0.35f;
+    if (!isEnabled()) alpha *= 0.6f;
+    auto red = Theme::record.withMultipliedAlpha(alpha);
+    if (down) red = red.brighter(0.2f);
+    if (on)
+    {
+        g.setColour(Theme::record.withAlpha(0.3f));   // a soft glow while armed
+        g.fillEllipse(disc.expanded(2.0f));
+    }
+    g.setColour(red);
+    g.fillEllipse(disc);
+    g.setColour(juce::Colours::white.withAlpha(on ? 1.0f : alpha));
+    g.fillEllipse(disc.withSizeKeepingCentre(size * 0.4f, size * 0.4f));
+}
+
+void TrackHeader::MonitorButton::paintButton(juce::Graphics& g, bool highlighted, bool)
+{
+    const auto m = (MonitorMode) mode;
+    auto colour = m == MonitorMode::Off ? Theme::textDim.withAlpha(highlighted ? 0.75f : 0.45f)
+                : m == MonitorMode::Auto ? Theme::monitor.withAlpha(highlighted ? 0.9f : 0.7f)
+                                         : Theme::monitor;
+    g.setColour(colour);
+    auto r = getLocalBounds().toFloat().withSizeKeepingCentre(16.0f, 12.0f);
+    const float x = r.getX(), cy = r.getCentreY();
+
+    juce::Path speaker;   // magnet and cone
+    speaker.startNewSubPath(x, cy - 2.0f);
+    speaker.lineTo(x + 3.0f, cy - 2.0f);
+    speaker.lineTo(x + 7.0f, cy - 6.0f);
+    speaker.lineTo(x + 7.0f, cy + 6.0f);
+    speaker.lineTo(x + 3.0f, cy + 2.0f);
+    speaker.lineTo(x, cy + 2.0f);
+    speaker.closeSubPath();
+    g.fillPath(speaker);
+
+    const auto wave = [&](float radius)
+    {
+        juce::Path arc;
+        arc.addCentredArc(x + 7.0f, cy, radius, radius, 0.0f,
+                          juce::MathConstants<float>::pi * 0.25f, juce::MathConstants<float>::pi * 0.75f, true);
+        g.strokePath(arc, juce::PathStrokeType(1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    };
+    if (m == MonitorMode::On)
+    {
+        wave(4.0f);
+        wave(7.5f);
+    }
+    else if (m == MonitorMode::Auto)
+    {
+        g.setFont(Theme::font(9.0f, true));
+        g.drawText("A", juce::Rectangle<float>(x + 8.0f, cy - 6.0f, 9.0f, 12.0f), juce::Justification::centred, false);
+    }
+    else
+    {
+        g.drawLine(x + 10.0f, cy - 3.0f, x + 15.0f, cy + 3.0f, 1.3f);   // a cross: silent
+        g.drawLine(x + 10.0f, cy + 3.0f, x + 15.0f, cy - 3.0f, 1.3f);
+    }
+}
+
+void TrackHeader::setInputs(const std::vector<AudioEngine::Input>& deviceInputs)
+{
+    inputs = deviceInputs;
+    // In case the old channel no longer exists, use the first input.
+    const int channel = params.inputChannel.load();
+    if (!inputs.empty() && std::none_of(inputs.begin(), inputs.end(), [channel](auto& in) { return in.channel == channel; }))
+    {
+        params.inputChannel = inputs.front().channel;
+        if (params.inputType.load() == (int) InputType::Mix)
+            params.inputType = (int) InputType::Mono;
+    }
+    styleSource();
 }
 
 void TrackHeader::refresh()
 {
     const juce::Colour ink(params.colour);
-    if (meter.signalColour != ink || !volume.isColourSpecified(juce::Slider::trackColourId))
-    {
+    if (meter.signalColour != ink)
         meter.signalColour = ink;
-        volume.setColour(juce::Slider::trackColourId, ink);
-        pan.setColour(juce::Slider::rotarySliderFillColourId, ink);
-    }
     if (!name.isBeingEdited() && name.getText() != params.name)
         name.setText(params.name, juce::dontSendNotification);
 
@@ -680,19 +842,10 @@ void TrackHeader::refresh()
         ? engine.getExternalPart(index, engine.getExternalChannel(index)).armed
         : params.armed.load(), juce::dontSendNotification);
     arm.setEnabled(engine.getState() != AudioEngine::State::Recording);
-    mute.setToggleState(params.mute.load(), juce::dontSendNotification);
-    solo.setToggleState(params.solo.load(), juce::dontSendNotification);
     styleMonitorButton();
     styleAutomationButton();
     updateKind();
-    if (!input.isPopupActive())
-        showTrackInput(input, params);
-    input.setEnabled(engine.getState() != AudioEngine::State::Recording);
-
-    if (!volume.isMouseButtonDown())
-        volume.setValue(params.volumeDb.load(), juce::dontSendNotification);
-    if (!pan.isMouseButtonDown())
-        pan.setValue(params.pan.load(), juce::dontSendNotification);
+    styleSource();
 }
 
 void TrackHeader::paint(juce::Graphics& g)
@@ -720,36 +873,47 @@ void TrackHeader::resized()
     for (auto& label : laneLabels)
         label->setBounds(lanesArea.removeFromTop(rowHeight / AudioEngine::kAutomationLanes));
 
-    auto r = all.withHeight(rowHeight).withTrimmedLeft(10).withTrimmedRight(8).withTrimmedTop(5).withTrimmedBottom(4);
+    auto r = all.withHeight(rowHeight).withTrimmedLeft(10).withTrimmedRight(8).withTrimmedTop(6).withTrimmedBottom(5);
 
+    // The type's tile beside the first two rows (a short track gets a smaller one).
+    const int tile = juce::jlimit(0, 44, r.getHeight() - 10);
+    kindIcon.setBounds(r.getX(), r.getY() + juce::jmax(0, (47 - tile) / 2), tile, tile);
+    kindIcon.setVisible(tile >= 20);
+    r.removeFromLeft(kindIcon.isVisible() ? tile + 8 : 0);
+
+    // Name, then the track's switches: record, monitor, automation.
     auto row1 = r.removeFromTop(22);
-    const int bw = 24;
-    for (auto* b : { &automation, &monitor, &solo, &mute, &arm })
-    {
-        b->setBounds(row1.removeFromRight(bw));
-        row1.removeFromRight(3);
-    }
+    automation.setBounds(row1.removeFromRight(20).reduced(0, 2));
+    row1.removeFromRight(4);
+    monitor.setBounds(row1.removeFromRight(22));
+    arm.setBounds(row1.removeFromRight(22));
+    row1.removeFromRight(4);
     name.setBounds(row1.withTrimmedLeft(-4));
 
-    // A short track keeps the rows that fit; the mixer has the rest.
-    const auto nextRow = [&r](int height) { r.removeFromTop(4); return r.getHeight() >= height ? r.removeFromTop(height) : juce::Rectangle<int>(); };
-    auto source = nextRow(20);
+    // A short track keeps the rows that fit.
+    const auto nextRow = [&r](int height) { r.removeFromTop(5); return r.getHeight() >= height ? r.removeFromTop(height) : juce::Rectangle<int>(); };
+    // Row 2: the track's type and input, then its pedalboard or instrument.
+    auto row2 = nextRow(20);
     if (boardButton.isVisible())
     {
-        boardButton.setBounds(source.removeFromRight(85));
-        source.removeFromRight(4);
+        boardButton.setBounds(row2.removeFromRight(80));
+        row2.removeFromRight(4);
     }
-    input.setBounds(source);
-    instrument.setBounds(input.getBounds());
+    else if (instrument.isVisible())
+    {
+        instrument.setBounds(row2.removeFromRight(row2.getWidth() / 2));
+        row2.removeFromRight(4);
+    }
+    source.setBounds(row2);
 
-    auto row3 = nextRow(18);
-    auto buttons = row3;
-    pan.setBounds(row3.removeFromRight(20));
-    row3.removeFromRight(4);
-    volume.setBounds(row3);
-    midiMixer.setBounds(buttons.removeFromLeft((buttons.getWidth() - 4) / 2));
-    buttons.removeFromLeft(4);
-    midiArranger.setBounds(buttons);
+    if (midiMixer.isVisible())
+    {
+        auto buttons = nextRow(18);
+        midiMixer.setBounds(buttons.removeFromLeft((buttons.getWidth() - 4) / 2));
+        buttons.removeFromLeft(4);
+        midiArranger.setBounds(buttons);
+    }
 
-    meter.setBounds(row3.isEmpty() ? juce::Rectangle<int>() : r.withTrimmedTop(2).withHeight(4));
+    // A thin level meter along the bottom of the row.
+    meter.setBounds(r.getHeight() >= 6 ? r.removeFromBottom(4) : juce::Rectangle<int>());
 }

@@ -1,14 +1,8 @@
 #pragma once
 
 #include "Widgets.h"
+#include "TrackIcon.h"
 #include "../Project/Project.h"
-
-/** Fills an input selector with the device's inputs: mono channels and the stereo pairs set up in Audio Settings. */
-void fillInputSelector(juce::ComboBox& box, const std::vector<AudioEngine::Input>& inputs);
-/** Selects the item that matches the track's current input setting. */
-void showTrackInput(juce::ComboBox& box, const TrackParams& p);
-/** Writes the selected item back to the track. */
-void applyInputSelection(const juce::ComboBox& box, TrackParams& p);
 
 /** The controls at the left of each lane. */
 class TrackHeader : public juce::Component
@@ -38,6 +32,11 @@ private:
     void edited();
     void styleMonitorButton();
     void showTrackMenu();
+    /** The source button's menu: the track's type, each with its inputs (MIDI: device, then channel). */
+    void showSourceMenu();
+    /** Changes the track's type: the track menu's items (1 audio, 2 MIDI, 3 external, 5 guitar, 6 bass). */
+    void chooseKind(int item);
+    void styleSource();
     void showInstrumentMenu();
     void toggleLanes();
     void styleAutomationButton();
@@ -53,9 +52,37 @@ private:
     int rowHeight = 84;
 
     juce::Label name;
-    juce::TextButton arm { "R" }, mute { "M" }, solo { "S" }, monitor { "I" }, automation { "A" };
-    juce::ComboBox input;
-    juce::TextButton boardButton;
+    /** Record arm: a red disc with a white centre, dim until armed. */
+    struct ArmButton : juce::Button
+    {
+        ArmButton() : juce::Button("Arm") {}
+        void paintButton(juce::Graphics&, bool highlighted, bool down) override;
+    };
+    /** Input monitoring: a speaker, dim when off, with sound waves when on (and an A for auto). */
+    struct MonitorButton : juce::Button
+    {
+        MonitorButton() : juce::Button("Monitor") {}
+        void paintButton(juce::Graphics&, bool highlighted, bool down) override;
+        int mode = 0;   // MonitorMode
+    };
+    /** A tile in the track's colour with a silhouette of what the track is: a microphone, a guitar or
+        bass headstock, a keyboard or a sound module. Click it for the type and input menu. */
+    struct KindIcon : juce::Component, juce::SettableTooltipClient
+    {
+        using Kind = TrackIcon::Kind;
+        void paint(juce::Graphics&) override;
+        void mouseDown(const juce::MouseEvent&) override { if (onClick) onClick(); }
+        Kind kind = Kind::Audio;
+        juce::Colour colour;
+        std::function<void()> onClick;
+    };
+    KindIcon kindIcon;
+    ArmButton arm;
+    MonitorButton monitor;
+    juce::TextButton automation { "A" };   // volume, mute and solo are in the mixers
+    juce::TextButton source;   // the track's type and input, e.g. "Guitar · In 1"
+    std::vector<AudioEngine::Input> inputs;   // the device's: mono channels and the pairs set up in Audio Settings
+    juce::TextButton boardButton { "Pedalboard" };
     std::unique_ptr<juce::DocumentWindow> boardWindow;
     void openBoard();
     juce::TextButton instrument;   // MIDI tracks show this instead of the input
@@ -66,8 +93,7 @@ private:
     // Instrument menu items for the MIDI routing (the plugin list uses ids far above these).
     enum { kAllInputs = 1000, kFirstInput, kMissingInput = 1999, kAnyChannel = 2000, kNoOutput = 3000, kFirstOutput,
            kMissingOutput = 3998, kBothPlay = 3999, kMidiSettings = 4000, kFirstBuiltIn = 5000, kExternalPart = 6000 };
-    juce::Slider volume, pan;
-    // An external track shows these instead of the volume and pan: its sound is set on the instrument.
+    // An external track's sound is set on the instrument: these open its pages.
     juce::TextButton midiMixer { "MIDI Mixer" }, midiArranger { "Arranger" };
     LevelMeter meter { false };
 
