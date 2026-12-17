@@ -191,6 +191,14 @@ namespace
             eqEdit.setTooltip("Open the mix EQ to adjust its bands");
             eqEdit.onClick = [this] { if (auto* eq = board()) eq->showWindowExplicitly(); };
             addAndMakeVisible(eqEdit);
+            connect(eqOutput, [this]() -> te::AutomatableParameter*
+            {
+                if (auto* eq = board())
+                    return parameter(*eq, "output");
+                return nullptr;
+            }, "Turn EQ output");
+            eqOutput.setTooltip("The mix EQ's output level: double-click for 0 dB");
+            eqOutput.setDoubleClickReturnValue(true, 0.0);
             for (size_t j = 0; j < gateKnobs.size(); ++j)
                 connect(gateKnobs[j], [this, j]() -> te::AutomatableParameter*
                 {
@@ -205,9 +213,10 @@ namespace
 
         void resized() override
         {
-            patches.setBounds(320, 15, 290, 30);
-            eqSwitch.setBounds(624, 15, 104, 30);
-            eqEdit.setBounds(734, 15, 76, 30);
+            patches.setBounds(320, 15, 250, 30);
+            eqSwitch.setBounds(582, 15, 104, 30);
+            eqEdit.setBounds(692, 15, 76, 30);
+            eqOutput.setBounds(eqOutputX, 8, 44, 44);
             gateSwitch.setBounds(gateArea().getX() + 150, gateTop + 8, 76, 44);
             cabs.setBounds(gateArea().getRight() - 196, gateTop + 15, 180, 30);
             for (size_t j = 0; j < gateKnobs.size(); ++j)
@@ -231,8 +240,20 @@ namespace
             g.setFont(Theme::font(13, true));
             g.drawText("PRESET", 224, 15, 84, 30, juce::Justification::centredRight);
             if (automated)
-                g.drawText("Preset automation", 816, 15, 130, 30, juce::Justification::centredRight);
+            {
+                g.setFont(Theme::font(11, true));
+                g.drawFittedText("Preset automation", 886, 12, 64, 36, juce::Justification::centredRight, 2);
+            }
             if (!valid()) return;
+            if (auto* eq = board(); eq != nullptr && eqOutput.isVisible())
+                if (auto* param = parameter(*eq, "output"))
+                {
+                    g.setColour(cream.withAlpha(eq->isEnabled() ? 1.f : .5f));
+                    g.setFont(Theme::font(11, true));
+                    g.drawText("OUTPUT", eqOutputX + 48, 14, 60, 15, juce::Justification::centredLeft);
+                    g.setFont(Theme::font(11));
+                    g.drawText(param->getCurrentValueAsString(), eqOutputX + 48, 30, 60, 15, juce::Justification::centredLeft);
+                }
             if (auto* effect = noiseGate())
                 drawGate(g, *effect);
             const auto chain = pedals(engine, track);
@@ -346,6 +367,9 @@ namespace
                 eqSwitch.setButtonText(eq->isEnabled() ? "Mix EQ: On" : "Mix EQ: Off");
                 eqSwitch.setToggleState(eq->isEnabled(), juce::dontSendNotification);
             }
+            if (auto* eq = board())
+                if (auto* param = parameter(*eq, "output"))
+                    sync(eqOutput, *param);
             eqSwitch.setEnabled(board() != nullptr);
             eqEdit.setEnabled(board() != nullptr);
             auto* cabChoice = speakerCabinet() ? parameter(*speakerCabinet(), "cab") : nullptr;
@@ -512,6 +536,8 @@ namespace
         juce::TextButton gateSwitch;
         juce::ComboBox cabs;
         juce::TextButton eqSwitch, eqEdit;
+        Dial eqOutput;   // the mix EQ's output level, beside its buttons
+        static constexpr int eqOutputX = 778;
     };
 
     class BoardWindow final : public juce::DocumentWindow
