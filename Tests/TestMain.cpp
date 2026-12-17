@@ -1,3 +1,4 @@
+#include "../Source/Audio/Pedalboard.h"
 #include "../Source/UI/PianoRoll.h"
 #include "../Source/Audio/Presets.h"
 #include "../Source/Audio/AutomationLanes.h"
@@ -4562,13 +4563,15 @@ public:
         expect(project.undo());
         expectEquals(notes.getNumNotes(), 2);
 
-        beginTest("With a scale chosen, the arrows move notes along it, and Fold shows only its rows");
+        beginTest("Choosing a scale folds the rows and excludes hidden notes from edits");
+        auto* accidental = notes.addNote(63, beat(6), length, 90, 0, nullptr);
         project.setKey({ 0, 0 });   // C major
         roll.refresh();
         roll.keyPressed(juce::KeyPress('A', command, 0));
         expect(roll.keyPressed(juce::KeyPress(juce::KeyPress::upKey, {}, 0)));
         expectEquals(notes.getNote(0)->getNoteNumber(), 62, "C up a step is D");
         expectEquals(notes.getNote(1)->getNoteNumber(), 65, "E up a step is F");
+        expectEquals(accidental->getNoteNumber(), 63, "Select All and transpose leave hidden notes alone");
         expect(project.undo());
         expect(project.getKey() == Scales::Key { 0, 0 }, "the key is the song's");
         juce::TextButton* fold = nullptr;
@@ -4578,7 +4581,7 @@ public:
         expect(fold != nullptr && fold->isEnabled());
         if (fold != nullptr)
         {
-            fold->setToggleState(true, juce::sendNotificationSync);
+            expect(fold->getToggleState(), "Choosing a scale automatically folds the keyboard");
             expectWithinAbsoluteError(roll.yForNote(62) - roll.yForNote(64), (float) roll.getRowHeight(), 0.01f, "D is right below E");
             expectWithinAbsoluteError(roll.yForNote(64) - roll.yForNote(65), (float) roll.getRowHeight(), 0.01f, "with no row for D#");
             fold->setToggleState(false, juce::sendNotificationSync);
@@ -8372,6 +8375,205 @@ public:
 
 static StripEqTests stripEqTests;
 
+
+class PedalboardTests final : public juce::UnitTest
+{
+public:
+    PedalboardTests() : UnitTest("Pedalboard", "hachi") {}
+
+    void runTest() override
+    {
+        using namespace Pedalboard;
+        AudioEngine engine;
+        Project project(engine);
+        juce::String error;
+        beginTest("Envelope filter follows stereo dynamics and has six standalone sounds");
+        {
+            EffectTests::Standalone<EnvelopeFilter> filter(project.getEdit());
+            expectEquals((int) Presets::factoryPresets(*filter.effect).size(), 6);
+            expect(Presets::factoryPresetProblems(*filter.effect).isEmpty());
+            juce::AudioBuffer<float> audio(2, 4096);
+            audio.clear();
+            for (int i = 0; i < audio.getNumSamples(); ++i)
+                audio.setSample(1, i, .35f * std::sin(.05f * (float) i));
+            EffectTests::render(*filter.effect, audio);
+            expect(filter->getDisplay().value > .2f);
+            expect(audio.getMagnitude(0, 0, 4096) == 0.f);
+            expect(audio.getMagnitude(1, 0, 4096) > .01f);
+            filter->reset();
+            expectEquals(filter->getDisplay().value, 0.f);
+        }
+
+        beginTest("Envelope filter keeps the attack and body of guitar and bass plucks");
+        for (bool bass : { false, true })
+        {
+            EffectTests::Standalone<EnvelopeFilter> filter(project.getEdit());
+            EffectTests::set(filter->mode, bass ? 0.f : 2.f);
+            EffectTests::set(filter->cutoff, bass ? 115.f : 330.f);
+            EffectTests::set(filter->resonance, 3.2f);
+            EffectTests::set(filter->mix, bass ? .62f : .78f);
+            EffectTests::set(filter->sensitivity, bass ? 18.f : 16.f);
+            EffectTests::set(filter->sweep, 3.8f);
+            EffectTests::set(filter->attack, 3.f);
+            EffectTests::set(filter->release, 115.f);
+            juce::AudioBuffer<float> pluck(1, 24000);
+            for (int i = 0; i < pluck.getNumSamples(); ++i)
+            {
+                const double seconds = i / EffectTests::kRate;
+                const double phase = juce::MathConstants<double>::twoPi * (bass ? 82 : 196) * seconds;
+                double sample = 0;
+                for (int harmonic = 1; harmonic <= 15; ++harmonic)
+                    sample += std::sin(phase * harmonic) / harmonic;
+                pluck.setSample(0, i, (float) (.16 * std::exp(-6 * seconds) * sample));
+            }
+            const float dry = pluck.getRMSLevel(0, 0, pluck.getNumSamples());
+            EffectTests::render(*filter.effect, pluck);
+            const float ratio = pluck.getRMSLevel(0, 0, pluck.getNumSamples()) / dry;
+            expect(ratio > .65f && ratio < 1.35f, juce::String(juce::Decibels::gainToDecibels(ratio), 2) + " dB");
+        }
+
+        beginTest("All 55 rigs on each board recall without using regular inserts");
+        auto* insert = engine.addEffect(0, "hachiGate", error);
+        expect(insert != nullptr, error);
+        for (auto type : { Kind::Guitar, Kind::Bass })
+        {
+            expect(configure(engine, 0, type));
+            expect(kind(engine, 0) == type);
+            expect(engine.getInserts(0) == std::vector<te::Plugin*> { insert });
+            auto chain = pedals(engine, 0);
+            for (auto* effect : chain)
+                if (!effect) { expect(false, "Missing pedal"); return; }
+            expectEquals(presets(type).size(), 55);
+            {
+                auto* noiseGate = dynamic_cast<GateEffect*>(gate(engine, 0));
+                if (!noiseGate) { expect(false, "Missing noise gate"); return; }
+                auto& list = engine.getAudioTrack(0)->pluginList;
+                expect(list.indexOf(noiseGate) < list.indexOf(chain[0]), "The gate leads the chain");
+                expect(noiseGate->isEnabled());
+                expectWithinAbsoluteError(noiseGate->threshold->getCurrentValue(), -58.f, .01f);
+                // A board saved before the gate existed gains one on load.
+                noiseGate->deleteFromParent();
+                expect(gate(engine, 0) == nullptr);
+                // A board saved before the cabinet existed moves the drive pedal's cabinet to the end.
+                auto* cab = cabinet(engine, 0);
+                if (!cab) { expect(false, "Missing cabinet"); return; }
+                expect(list.indexOf(cab) > list.indexOf(chain[5]), "The cabinet ends the chain");
+                expectEquals(juce::roundToInt(parameter(*chain[2], "cab")->getCurrentValue()), (int) DriveEffect::NoCab);
+                const int presetCab = juce::roundToInt(parameter(*cab, "cab")->getCurrentValue());
+                expect(presetCab > 0, "Presets choose a cabinet");
+                cab->deleteFromParent();
+                parameter(*chain[2], "cab")->setParameter((float) DriveEffect::FirstFactoryCab, juce::sendNotification);
+                addMissingStages(engine, 0);
+                auto* added = gate(engine, 0);
+                expect(added != nullptr && list.indexOf(added) < list.indexOf(chain[0]));
+                auto* movedCab = cabinet(engine, 0);
+                expect(movedCab != nullptr && list.indexOf(movedCab) > list.indexOf(chain[5]));
+                if (movedCab)
+                    expectEquals(juce::roundToInt(parameter(*movedCab, "cab")->getCurrentValue()),
+                                 CabinetEffect::choiceFor(DriveEffect::FirstFactoryCab));
+                expectEquals(juce::roundToInt(parameter(*chain[2], "cab")->getCurrentValue()), (int) DriveEffect::NoCab);
+                expect(engine.getInserts(0) == std::vector<te::Plugin*> { insert });
+
+                // The mix EQ finishes the board and follows the preset's genre.
+                auto* eq = dynamic_cast<EqEffect*>(mixEq(engine, 0));
+                if (!eq) { expect(false, "Missing mix EQ"); return; }
+                expect(list.indexOf(eq) > list.indexOf(cabinet(engine, 0)), "The mix EQ comes after the cabinet");
+                const int ironRhythm = presets(type).indexOf(type == Kind::Bass ? "Metal / Steel Cable" : "Metal / Iron Rhythm");
+                expect(recall(engine, 0, ironRhythm));
+                expectEquals(eq->bands[0].getType(), EqEffect::LowCut);
+                expectWithinAbsoluteError(eq->bands[0].freq->getCurrentValue(), type == Kind::Bass ? 45.f : 95.f, .5f);
+                if (type == Kind::Guitar)   // high gain: dynamic bands catch chug woof and fizz
+                    for (int b : { 1, 3 })
+                        expect(eq->bands[(size_t) b].maxCut->getCurrentValue() > 0, "dynamic band " + juce::String(b + 1));
+                const int smoky = presets(type).indexOf(type == Kind::Bass ? "Jazz / Upright Shadow" : "Jazz / Smoky Hollow");
+                expect(recall(engine, 0, smoky));
+                expectWithinAbsoluteError(eq->bands[4].freq->getCurrentValue(), type == Kind::Bass ? 5000.f : 7000.f, 1.f);
+                expectEquals(eq->bands[3].maxCut->getCurrentValue(), 0.f);
+                // Old boards gain the EQ with their current preset's mix.
+                eq->deleteFromParent();
+                addMissingStages(engine, 0);
+                auto* restored = dynamic_cast<EqEffect*>(mixEq(engine, 0));
+                expect(restored != nullptr);
+                if (restored)
+                    expectWithinAbsoluteError(restored->bands[4].freq->getCurrentValue(), type == Kind::Bass ? 5000.f : 7000.f, 1.f);
+            }
+            auto* selector = parameter(*chain[0], "boardPreset");
+            if (!selector) { expect(false, "Missing preset selector"); return; }
+            {
+                // Presets pick the drive and modulation types; tremolo runs fully wet.
+                const int outlaw = presets(type).indexOf(type == Kind::Bass ? "Country / Truck Stop" : "Country / Outlaw Rhythm");
+                expect(outlaw >= 50, "Country presets are appended");
+                expect(recall(engine, 0, outlaw));
+                expectEquals(juce::roundToInt(parameter(*chain[2], "model")->getCurrentValue()), (int) DriveEffect::Overdrive);
+                const int mode = juce::roundToInt(parameter(*chain[3], "mode")->getCurrentValue());
+                expectEquals(mode, type == Kind::Bass ? (int) ChorusEffect::CE2 : (int) ChorusEffect::Tremolo);
+                if (type == Kind::Guitar)
+                    expectWithinAbsoluteError(parameter(*chain[3], "mix")->getCurrentValue(), 1.f, .001f);
+            }
+            expectEquals(Automation::shapeOf(*selector).stateNames.size(), 55);
+            for (int i = 0; i < 55; ++i)
+            {
+                expect(recall(engine, 0, i));
+                expectEquals(juce::roundToInt(selector->getCurrentValue()), i);
+            }
+            for (const auto& target : engine.getAutomationTargets(0))
+                if (target.param == selector)
+                    engine.setLane(0, 0, target.key);
+            expect(engine.getLaneTarget(0, 0) == selector);
+            Automation::writeBlocks(*selector, { { 0, 0 }, { 2, 5 } }, &project.getEdit().getUndoManager());
+            if (type == Kind::Guitar)
+            {
+                auto* hall = dynamic_cast<ReverbEffect*>(chain[5]);
+                if (!hall) { expect(false, "Expected hall reverb on guitar"); return; }
+                expectEquals(juce::roundToInt(hall->space->getCurrentValue()), (int) ReverbEffect::Hall);
+                expectWithinAbsoluteError(hall->mix->getCurve().getValueAt(te::TimePosition(), 0), .08f, .001f);
+                expectWithinAbsoluteError(hall->mix->getCurve().getValueAt(te::TimePosition::fromSeconds(3), 1), 0.f, .001f);
+
+                auto old = project.getEdit().getPluginCache().createNewPlugin(SpringReverb::xmlTypeName, {});
+                old->state.setProperty("hachiPedalSlot", 5, nullptr);
+                auto& list = engine.getAudioTrack(0)->pluginList;
+                list.insertPlugin(old, list.indexOf(hall), nullptr);
+                hall->deleteFromParent();
+                upgradeGuitarReverb(engine, 0);
+                auto* upgraded = dynamic_cast<ReverbEffect*>(pedals(engine, 0)[5]);
+                if (!upgraded) { expect(false, "Expected legacy guitar spring to upgrade"); return; }
+                expectEquals(upgraded->mix->getCurve().getNumPoints(), 3);
+                expect(engine.getLaneTarget(0, 0) == selector);
+                expect(engine.getInserts(0) == std::vector<te::Plugin*> { insert });
+            }
+            auto* drive = parameter(*chain[2], "drive");
+            expectEquals(drive->getCurve().getNumPoints(), 3);
+            expectWithinAbsoluteError(drive->getCurve().getValueAt(te::TimePosition::fromSeconds(3), 0),
+                                      type == Kind::Bass ? 24.f : 36.f, .01f);
+        }
+
+        beginTest("Preset automation survives reopening and clears with its lane");
+        auto dir = juce::File::createTempFile("hachi-rig");
+        expect(project.saveAs(dir, error), error);
+        project.newProject();
+        expect(project.load(dir, error), error);
+        expect(kind(engine, 0) == Kind::Bass);
+        auto* reloaded = engine.getLaneTarget(0, 0);
+        expect(reloaded != nullptr);
+        if (reloaded)
+        {
+            expectEquals((int) Automation::blocks(*reloaded).size(), 2);
+            auto* drive = parameter(*pedals(engine, 0)[2], "drive");
+            expectEquals(drive->getCurve().getNumPoints(), 3);
+            engine.setLane(0, 0, {});
+            expectEquals(drive->getCurve().getNumPoints(), 0);
+        }
+        expect(gate(engine, 0) != nullptr, "The gate survives reopening");
+        expect(configure(engine, 0, Kind::None));
+        expectEquals((int) engine.getInserts(0).size(), 1);
+        for (auto* plugin : engine.getAudioTrack(0)->pluginList)
+            expect(!owns(*plugin), "Removing the board removes its gate");
+        project.newProject();
+        dir.deleteRecursively();
+    }
+};
+
+static PedalboardTests pedalboardTests;
 
 int main()
 {

@@ -137,6 +137,9 @@ void ChorusEffect::applyToBuffer(const te::PluginRenderContext& fc)
 {
     if (fc.destBuffer == nullptr || fc.bufferNumSamples == 0 || fc.destBuffer->getNumChannels() == 0 || lineA->line.empty())
         return;
+    // Keep running while the wet level is still fading out.
+    if (restingAtZeroMix(juce::jmax(mix->getCurrentValue(), lastWet)))
+        return;
     juce::ScopedNoDenormals noDenormals;
     auto& b = *fc.destBuffer;
     const bool stereo = b.getNumChannels() > 1;

@@ -148,6 +148,7 @@ MainComponent::MainComponent()
     transport->onSongDetails = [this] { showSongDetails(); };
     transport->onRecall = [this] { perform(cmdRecall); };
     transport->onRecord = [this] { toggleRecord(); };
+    engine.onMackieRecord = transport->onRecord;
     transport->onToStart = [this] { perform(cmdToStart); };
     transport->onRangeMode = [this] { perform(cmdPunch); };
     transport->onZoomIn = [this] { arrange->zoom(0.6); };
@@ -190,6 +191,7 @@ MainComponent::MainComponent()
 
 MainComponent::~MainComponent()
 {
+    engine.onMackieRecord = {};
     stopTimer();
     juce::Desktop::getInstance().removeFocusChangeListener(this);
     if (shortcutHost != nullptr)

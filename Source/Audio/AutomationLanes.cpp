@@ -1,3 +1,4 @@
+#include "Pedalboard.h"
 #include "AutomationLanes.h"
 #include "AudioEngine.h"
 
@@ -93,6 +94,12 @@ std::vector<Automation::Block> Automation::blocks(const te::AutomatableParameter
     return out;
 }
 
+void Automation::clear(te::AutomatableParameter& param, juce::UndoManager* um)
+{
+    param.getCurve().clear(um);
+    Pedalboard::syncAutomation(param, um);
+}
+
 void Automation::writeBlocks(te::AutomatableParameter& param, std::vector<Block> in, juce::UndoManager* um)
 {
     std::sort(in.begin(), in.end(), [](const Block& a, const Block& b) { return a.start < b.start; });
@@ -123,6 +130,7 @@ void Automation::writeBlocks(te::AutomatableParameter& param, std::vector<Block>
         curve.addPoint(at, merged[i - 1].value, 0.0f, um);   // holds until here...
         curve.addPoint(at, merged[i].value, 0.0f, um);       // ...then jumps
     }
+    Pedalboard::syncAutomation(param, um);
 }
 
 void Automation::setStateFrom(te::AutomatableParameter& param, double time, float value, juce::UndoManager* um)
@@ -204,7 +212,7 @@ void AudioEngine::setLane(int track, int lane, const juce::String& key)
         t->state.setProperty(laneProperty(other), juce::String(), &um);   // it moves here
     if (auto* replaced = findAutomationTarget(track, old))
         if (replaced->hasAutomationPoints())
-            replaced->getCurve().clear(&um);
+            Automation::clear(*replaced, &um);
     t->state.setProperty(laneProperty(lane), key, &um);
     um.beginNewTransaction();
 }
@@ -213,7 +221,7 @@ void AudioEngine::clearLanes(int track, juce::UndoManager& um)
 {
     for (auto& target : getAutomationTargets(track))
         if (target.param->hasAutomationPoints())
-            target.param->getCurve().clear(&um);
+            Automation::clear(*target.param, &um);
     if (auto* t = getAudioTrack(track))
         for (int lane = 0; lane < kAutomationLanes; ++lane)
             if (getLaneKey(track, lane).isNotEmpty())

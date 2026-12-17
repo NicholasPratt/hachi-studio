@@ -1690,7 +1690,7 @@ void TrackLanes::showLaneMenu(int track, int lane)
             {
                 auto& um = safe->project.getEdit().getUndoManager();
                 um.beginNewTransaction("Clear automation");
-                p->getCurve().clear(&um);
+                Automation::clear(*p, &um);
                 um.beginNewTransaction();
                 safe->project.markDirty();
             }

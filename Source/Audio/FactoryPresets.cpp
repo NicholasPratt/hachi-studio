@@ -119,6 +119,12 @@ namespace
             { "hachiAutoPan", "Random Drift", { { "sync", "On" }, { "division", "1/4" }, { "wave", "Random" }, { "depth", 0.6 } } },
 
             // Filter
+            { "hachiEnvelopeFilter", "Rubber Pocket", { { "mode", "Low Pass" }, { "cutoff", 110 }, { "sweep", 4.2 }, { "sensitivity", 21 }, { "mix", .72 } } },
+            { "hachiEnvelopeFilter", "Reverse Quack", { { "cutoff", 3400 }, { "sweep", -4.5 }, { "sensitivity", 20 }, { "release", 200 } } },
+            { "hachiEnvelopeFilter", "Slow Bloom", { { "mode", "Low Pass" }, { "cutoff", 420 }, { "attack", 140 }, { "release", 610 }, { "sweep", 5 }, { "resonance", 1.3 } } },
+            { "hachiEnvelopeFilter", "Glass Pick", { { "mode", "High Pass" }, { "cutoff", 95 }, { "sweep", 3 }, { "mix", .4 }, { "resonance", 1.5 } } },
+            { "hachiEnvelopeFilter", "Hollow Drift", { { "mode", "Notch" }, { "cutoff", 2100 }, { "sweep", -3.8 }, { "attack", 35 }, { "release", 480 }, { "resonance", .8 } } },
+
             { "hachiFilter", "Warm Low Pass", { { "mode", "Low Pass" }, { "slope", "24 dB" }, { "cutoff", 2500.0 }, { "resonance", 0.15 } } },
             { "hachiFilter", "Telephone", { { "mode", "Band Pass" }, { "slope", "24 dB" }, { "cutoff", 1500.0 }, { "resonance", 0.3 }, { "drive", 6.0 } } },
             { "hachiFilter", "Thin It Out", { { "mode", "High Pass" }, { "slope", "12 dB" }, { "cutoff", 400.0 }, { "resonance", 0.1 } } },

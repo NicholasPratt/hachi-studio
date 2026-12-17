@@ -90,8 +90,7 @@ juce::StringArray DriveEffect::modelNames()
 juce::StringArray DriveEffect::cabNames()
 {
     juce::StringArray names { "Off", "1x12 Open", "2x12", "4x12", "1x15 Bass", "IR File" };
-    for (const auto& factoryCab : factoryCabData)
-        names.add(factoryCab.name);
+    names.addArray(CabinetSim::factoryNames());
     return names;
 }
 
@@ -188,46 +187,8 @@ void DriveEffect::initialise(const te::PluginInitialisationInfo& info)
     outputTreble.setCutoffFrequency((float) juce::jmin(3200.0, info.sampleRate * 0.49));
     submitPendingImpulse(info.sampleRate);
     convolution.prepare(spec);
-    // Prepare every factory response up front so cabinet automation can switch immediately.
-    factoryCabs.clear();
-    factoryCabs.reserve(std::size(factoryCabData));
-    for (const auto& factoryCab : factoryCabData)
-    {
-        auto engine = std::make_unique<juce::dsp::Convolution>(juce::dsp::Convolution::NonUniform { 256 }, factoryCabQueue);
-        engine->loadImpulseResponse(factoryCab.wav, (size_t) factoryCab.size,
-                                    juce::dsp::Convolution::Stereo::no, juce::dsp::Convolution::Trim::no,
-                                    0, juce::dsp::Convolution::Normalise::no);
-        engine->prepare(spec);
-        factoryCabs.push_back(std::move(engine));
-    }
-    for (int type = OpenCombo; type <= BassCab; ++type)
-    {
-        const auto stages = cabStages(type);
-        for (int i = 0; i < kCabStages; ++i)
-        {
-            Coefs::Ptr c;
-            if (i < (int) stages.size())
-            {
-                const auto& st = stages[(size_t) i];
-                c = st.kind == CabStage::HighPass ? Coefs::makeHighPass(info.sampleRate, st.hz, st.q)
-                  : st.kind == CabStage::LowPass  ? Coefs::makeLowPass(info.sampleRate, st.hz, st.q)
-                                                  : Coefs::makePeakFilter(info.sampleRate, st.hz, st.q, juce::Decibels::decibelsToGain(st.db));
-            }
-            else
-            {
-                c = new Coefs(1.0f, 0.0f, 1.0f, 0.0f);   // a wire
-            }
-            cabinetCoefficients[type - 1][i] = std::move(c);
-        }
-    }
-    for (auto& channel : cabFilters)
-        for (auto& filter : channel)
-        {
-            filter.coefficients = cabinetCoefficients[0][0];
-            filter.prepare(spec);
-        }
+    cabinet.prepare(info.sampleRate, maxBlock);
     convolutionReady = true;
-    cabNow = -1;
     reset();
 }
 
@@ -236,8 +197,7 @@ void DriveEffect::reset()
     if (oversampling != nullptr)
         oversampling->reset();
     convolution.reset();
-    if (cabNow >= FirstFactoryCab)
-        factoryCabs[(size_t) (cabNow - FirstFactoryCab)]->reset();
+    cabinet.reset();
     dry.clear();
     toneBass.reset();
     toneTreble.reset();
@@ -253,30 +213,7 @@ void DriveEffect::reset()
         inputCut[ch].reset();
         clipLow[ch].reset();
         outputMid[ch].reset();
-        for (auto& f : cabFilters[ch])
-            f.reset();
     }
-}
-
-void DriveEffect::updateCab(int cabType)
-{
-    if (cabType == cabNow)
-        return;
-    cabNow = cabType;
-    if (cabType >= FirstFactoryCab)
-    {
-        factoryCabs[(size_t) (cabType - FirstFactoryCab)]->reset();
-        return;
-    }
-    if (cabType == NoCab || cabType == ImpulseResponse)
-        return;
-
-    for (int ch = 0; ch < 2; ++ch)
-        for (int i = 0; i < kCabStages; ++i)
-        {
-            cabFilters[ch][i].coefficients = cabinetCoefficients[cabType - 1][i];
-            cabFilters[ch][i].reset();
-        }
 }
 
 void DriveEffect::submitPendingImpulse(double rate)
@@ -307,15 +244,10 @@ void DriveEffect::applyToBuffer(const te::PluginRenderContext& fc)
     const float bi = bias->getCurrentValue();
     const float out = juce::Decibels::decibelsToGain(level->getCurrentValue());
     const float wet = mix->getCurrentValue(), dryGain = 1.0f - wet;
-    const int cabType = juce::jlimit((int) NoCab, (int) ImpulseResponse + (int) factoryCabs.size(), choiceOf(*cab));
-    updateCab(cabType);
+    const int cabType = juce::jlimit((int) NoCab, (int) ImpulseResponse + CabinetSim::numFactoryCabs(), choiceOf(*cab));
     if (cabType == ImpulseResponse)
         submitPendingImpulse(sampleRate);
-    juce::dsp::Convolution* ir = nullptr;
-    if (cabType >= FirstFactoryCab)
-        ir = factoryCabs[(size_t) (cabType - FirstFactoryCab)].get();
-    else if (cabType == ImpulseResponse && convolutionReady && convolution.getCurrentIRSize() > 0)
-        ir = &convolution;
+    juce::dsp::Convolution* ir = convolutionReady && convolution.getCurrentIRSize() > 0 ? &convolution : nullptr;
     if (m != modelNow)
     {
         modelNow = m;
@@ -418,24 +350,7 @@ void DriveEffect::applyToBuffer(const te::PluginRenderContext& fc)
             }
         }
 
-        if (ir != nullptr)
-        {
-            ir->process(juce::dsp::ProcessContextReplacing<float>(block));
-        }
-        else if (cabType > NoCab && cabType < ImpulseResponse)
-        {
-            for (int ch = 0; ch < 2; ++ch)
-            {
-                float* d = work.getWritePointer(ch);
-                for (int i = 0; i < n; ++i)
-                {
-                    float y = d[i];
-                    for (auto& f : cabFilters[ch])
-                        y = f.processSample(y);
-                    d[i] = y;
-                }
-            }
-        }
+        cabinet.process(cabType, block, ir);
 
         // Mix with the input, delayed by the oversampling's latency.
         for (int ch = 0; ch < (stereo ? 2 : 1); ++ch)
@@ -552,4 +467,174 @@ void DriveEffect::restorePluginStateFromValueTree(const juce::ValueTree& v)
     EffectPlugin::restorePluginStateFromValueTree(v);
     state.setProperty(irProperty, v[irProperty], nullptr);
     applyImpulseResponse();
+}
+
+//==============================================================================
+CabinetSim::CabinetSim() = default;
+CabinetSim::~CabinetSim() = default;
+
+juce::StringArray CabinetSim::factoryNames()
+{
+    juce::StringArray names;
+    for (const auto& factoryCab : factoryCabData)
+        names.add(factoryCab.name);
+    return names;
+}
+
+int CabinetSim::numFactoryCabs() { return (int) std::size(factoryCabData); }
+
+void CabinetSim::prepare(double sampleRate, int maxBlock)
+{
+    const juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) maxBlock, 2 };
+    // Prepare every factory response up front so cabinet automation can switch immediately.
+    factory.clear();
+    factory.reserve(std::size(factoryCabData));
+    for (const auto& factoryCab : factoryCabData)
+    {
+        auto engine = std::make_unique<juce::dsp::Convolution>(juce::dsp::Convolution::NonUniform { 256 }, factoryQueue);
+        engine->loadImpulseResponse(factoryCab.wav, (size_t) factoryCab.size,
+                                    juce::dsp::Convolution::Stereo::no, juce::dsp::Convolution::Trim::no,
+                                    0, juce::dsp::Convolution::Normalise::no);
+        engine->prepare(spec);
+        factory.push_back(std::move(engine));
+    }
+    for (int type = DriveEffect::OpenCombo; type <= DriveEffect::BassCab; ++type)
+    {
+        const auto stages = cabStages(type);
+        for (int i = 0; i < kStages; ++i)
+        {
+            Coefs::Ptr c;
+            if (i < (int) stages.size())
+            {
+                const auto& st = stages[(size_t) i];
+                c = st.kind == CabStage::HighPass ? Coefs::makeHighPass(sampleRate, st.hz, st.q)
+                  : st.kind == CabStage::LowPass  ? Coefs::makeLowPass(sampleRate, st.hz, st.q)
+                                                  : Coefs::makePeakFilter(sampleRate, st.hz, st.q, juce::Decibels::decibelsToGain(st.db));
+            }
+            else
+            {
+                c = new Coefs(1.0f, 0.0f, 1.0f, 0.0f);   // a wire
+            }
+            coefficients[type - 1][i] = std::move(c);
+        }
+    }
+    for (auto& channel : filters)
+        for (auto& filter : channel)
+        {
+            filter.coefficients = coefficients[0][0];
+            filter.prepare(spec);
+        }
+    now = -1;
+    prepared = true;
+}
+
+void CabinetSim::reset()
+{
+    if (!prepared)
+        return;
+    if (now >= DriveEffect::FirstFactoryCab)
+        factory[(size_t) (now - DriveEffect::FirstFactoryCab)]->reset();
+    for (auto& channel : filters)
+        for (auto& f : channel)
+            f.reset();
+}
+
+void CabinetSim::select(int type)
+{
+    if (type == now)
+        return;
+    now = type;
+    if (type >= DriveEffect::FirstFactoryCab)
+    {
+        factory[(size_t) (type - DriveEffect::FirstFactoryCab)]->reset();
+        return;
+    }
+    if (type == DriveEffect::NoCab || type == DriveEffect::ImpulseResponse)
+        return;
+    for (int ch = 0; ch < 2; ++ch)
+        for (int i = 0; i < kStages; ++i)
+        {
+            filters[ch][i].coefficients = coefficients[type - 1][i];
+            filters[ch][i].reset();
+        }
+}
+
+void CabinetSim::process(int type, juce::dsp::AudioBlock<float> block, juce::dsp::Convolution* userImpulse)
+{
+    if (!prepared)
+        return;
+    type = juce::jlimit((int) DriveEffect::NoCab, (int) DriveEffect::FirstFactoryCab + numFactoryCabs() - 1, type);
+    select(type);
+    juce::dsp::Convolution* ir = type >= DriveEffect::FirstFactoryCab ? factory[(size_t) (type - DriveEffect::FirstFactoryCab)].get()
+                               : type == DriveEffect::ImpulseResponse ? userImpulse : nullptr;
+    if (ir != nullptr)
+    {
+        ir->process(juce::dsp::ProcessContextReplacing<float>(block));
+        return;
+    }
+    if (type <= DriveEffect::NoCab || type >= DriveEffect::ImpulseResponse)
+        return;
+    for (size_t ch = 0; ch < std::min((size_t) 2, block.getNumChannels()); ++ch)
+    {
+        float* d = block.getChannelPointer(ch);
+        for (size_t i = 0; i < block.getNumSamples(); ++i)
+        {
+            float y = d[i];
+            for (auto& f : filters[ch])
+                y = f.processSample(y);
+            d[i] = y;
+        }
+    }
+}
+
+//==============================================================================
+const char* CabinetEffect::xmlTypeName = "hachiCabinet";
+
+juce::StringArray CabinetEffect::choiceNames()
+{
+    juce::StringArray names { "Off", "1x12 Open", "2x12", "4x12", "1x15 Bass" };
+    names.addArray(CabinetSim::factoryNames());
+    return names;
+}
+
+int CabinetEffect::choiceFor(int driveCab)
+{
+    if (driveCab >= DriveEffect::NoCab && driveCab <= DriveEffect::BassCab)
+        return driveCab;
+    if (driveCab >= DriveEffect::FirstFactoryCab && driveCab < DriveEffect::FirstFactoryCab + CabinetSim::numFactoryCabs())
+        return driveCab - 1;
+    return -1;
+}
+
+int CabinetEffect::driveCabFor(int choice) { return choice <= DriveEffect::BassCab ? choice : choice + 1; }
+
+CabinetEffect::CabinetEffect(te::PluginCreationInfo info) : EffectPlugin(info)
+{
+    cab   = addChoice("cab", "Cabinet", choiceNames(), DriveEffect::ClosedStack, "Cabinet", 2);
+    level = addKnob("level", "Level", { -24.0f, 12.0f, 0.1f }, 0.0f, dbText, "Cabinet");
+}
+
+CabinetEffect::~CabinetEffect() { notifyListenersOfDeletion(); }
+
+void CabinetEffect::initialise(const te::PluginInitialisationInfo& info)
+{
+    cabinet.prepare(info.sampleRate, juce::jmax(512, info.blockSizeSamples));
+    reset();
+}
+
+void CabinetEffect::reset() { cabinet.reset(); }
+
+void CabinetEffect::applyToBuffer(const te::PluginRenderContext& fc)
+{
+    if (fc.destBuffer == nullptr || fc.bufferNumSamples == 0)
+        return;
+    const int type = driveCabFor(choiceOf(*cab));
+    if (type == DriveEffect::NoCab)
+        return;   // Off costs nothing
+    juce::ScopedNoDenormals noDenormals;
+    auto& b = *fc.destBuffer;
+    auto block = juce::dsp::AudioBlock<float>(b).getSubBlock((size_t) fc.bufferStartSample, (size_t) fc.bufferNumSamples)
+                     .getSubsetChannelBlock(0, (size_t) juce::jmin(2, b.getNumChannels()));
+    cabinet.process(type, block, nullptr);
+    block.multiplyBy(juce::Decibels::decibelsToGain(level->getCurrentValue()));
 }

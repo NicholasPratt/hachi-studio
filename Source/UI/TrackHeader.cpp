@@ -1,3 +1,5 @@
+#include "PedalboardWindow.h"
+#include "../Audio/Pedalboard.h"
 #include "TrackHeader.h"
 #include "AutomationMenus.h"
 #include "TrackLanes.h"
@@ -120,6 +122,9 @@ TrackHeader::TrackHeader(AudioEngine& e, Project& pr, int trackIndex)
     instrument.setTooltip("The instrument this MIDI track plays. It records from every MIDI input.");
     instrument.onClick = [this] { showInstrumentMenu(); };
     addChildComponent(instrument);
+    boardButton.setTooltip("Open the pedalboard");
+    boardButton.onClick = [this] { openBoard(); };
+    addChildComponent(boardButton);
 
     name.addMouseListener(this, false);   // right-click the name for the track menu
     name.setTooltip("Double-click to rename, right-click for audio/MIDI");
@@ -166,6 +171,12 @@ void TrackHeader::mouseDown(const juce::MouseEvent& e)
         showTrackMenu();
 }
 
+void TrackHeader::openBoard()
+{
+    if (Pedalboard::kind(engine, index) != Pedalboard::Kind::None)
+        boardWindow = makePedalboardWindow(engine, project, index);
+}
+
 void TrackHeader::showTrackMenu()
 {
     const bool hasClips = !project.getArrangement().tracks[(size_t) index].empty();
@@ -176,7 +187,14 @@ void TrackHeader::showTrackMenu()
     const bool canLeaveExternal = !external || engine.canSetExternalTrack(index, false);
     juce::PopupMenu menu;
     menu.addSectionHeader(params.name);
-    menu.addItem(1, "Audio Track", external ? canLeaveExternal : !recording && (!midi || !hasClips), !midi);
+    const auto board = Pedalboard::kind(engine, index);
+    menu.addItem(1, "Audio Track", external ? canLeaveExternal : !recording && (!midi || !hasClips),
+                 !midi && board == Pedalboard::Kind::None);
+    const bool canUseBoard = !recording && !external && (!midi || !hasClips);
+    menu.addItem(5, "Guitar", canUseBoard, board == Pedalboard::Kind::Guitar);
+    menu.addItem(6, "Bass Guitar", canUseBoard, board == Pedalboard::Kind::Bass);
+    if (board != Pedalboard::Kind::None)
+        menu.addItem(7, "Open Pedalboard");
     menu.addItem(2, "MIDI Track", external ? canLeaveExternal : !recording && (midi || !hasClips), midi && !external);
     menu.addItem(3, "External Instrument", external || engine.canSetExternalTrack(index, true), external);
     if (external)
@@ -189,7 +207,23 @@ void TrackHeader::showTrackMenu()
     {
         if (safe == nullptr)
             return;
-        if (result == 3 || result == 4)
+        if (result == 7)
+            safe->openBoard();
+        else if (result == 5 || result == 6 || (result == 1 && !safe->params.midi.load()))
+        {
+            if (safe->engine.getState() == AudioEngine::State::Recording || safe->engine.isExternalTrack(safe->index))
+                return;
+            if (safe->params.midi.load())
+                safe->setMidi(false);
+            const auto type = result == 5 ? Pedalboard::Kind::Guitar : result == 6 ? Pedalboard::Kind::Bass : Pedalboard::Kind::None;
+            if (Pedalboard::configure(safe->engine, safe->index, type))
+            {
+                safe->updateKind();
+                safe->edited();
+                safe->openBoard();
+            }
+        }
+        else if (result == 3 || result == 4)
         {
             if (!safe->engine.isExternalTrack(safe->index))
                 safe->engine.setExternalTrack(safe->index, true);
@@ -553,6 +587,16 @@ void TrackHeader::styleAutomationButton()
 void TrackHeader::updateKind()
 {
     const bool midi = params.midi.load();
+    const auto board = Pedalboard::kind(engine, index);
+    const bool showBoard = !midi && board != Pedalboard::Kind::None;
+    const juce::String label = board == Pedalboard::Kind::Bass ? "Bass Guitar" : "Guitar";
+    if (showBoard != boardButton.isVisible() || (showBoard && label != boardButton.getButtonText()))
+    {
+        boardWindow.reset();
+        boardButton.setButtonText(label);
+        boardButton.setVisible(showBoard);
+        resized();
+    }
     if (!midi && !shownAsMidi)
         return;
     auto* inst = engine.getInstrument(index);
@@ -689,7 +733,13 @@ void TrackHeader::resized()
 
     // A short track keeps the rows that fit; the mixer has the rest.
     const auto nextRow = [&r](int height) { r.removeFromTop(4); return r.getHeight() >= height ? r.removeFromTop(height) : juce::Rectangle<int>(); };
-    input.setBounds(nextRow(20));
+    auto source = nextRow(20);
+    if (boardButton.isVisible())
+    {
+        boardButton.setBounds(source.removeFromRight(85));
+        source.removeFromRight(4);
+    }
+    input.setBounds(source);
     instrument.setBounds(input.getBounds());
 
     auto row3 = nextRow(18);

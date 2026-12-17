@@ -27,6 +27,7 @@ private:
     void changeListenerCallback(juce::ChangeBroadcaster*) override;
     void timerCallback() override;
     void rebuild();
+    void pairBluetoothMidi();
 
     struct InputRow
     {
@@ -50,6 +51,9 @@ private:
     juce::OwnedArray<InputRow> inputs;
     juce::OwnedArray<OutputRow> outputs;
     juce::TextButton closeButton { "Close" }, refreshButton { "Refresh Devices" };
+    juce::TextButton bluetoothButton { "Bluetooth MIDI..." };
+    juce::ComboBox mackieInput, mackieOutput;
+    juce::Rectangle<int> mackieHeading, mackieInputLabel, mackieOutputLabel;
     juce::String refreshStatus;   // what the last refresh found, beside its button
     juce::Rectangle<int> refreshStatusArea;
     void refreshDevices();

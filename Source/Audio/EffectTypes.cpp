@@ -41,12 +41,14 @@ std::vector<EffectPlugin::Type> EffectPlugin::getTypes()
         type<EqEffect>("Five bands of parametric EQ, over a spectrum analyser"),
         type<DeEsserEffect>("Tames sibilance: the S and T sounds of a voice"),
         type<DriveEffect>("Pedal and tube drive with tone shaping, EQ and optional speaker cabinets"),
+        type<CabinetEffect>("A speaker cabinet on its own: Drive's modelled cabinets and impulse responses"),
         type<DelayEffect>("Echoes, free or in time with the song"),
         type<ChorusEffect>("Bucket-brigade chorus, flanger and vibrato, analog phaser, tremolo and auto pan"),
         type<DoublerEffect>("Double-tracks a voice: late, detuned, drifting copies, spread wide"),
         type<ReverbEffect>("Rooms, halls, plates and cathedrals, with shimmer"),
         type<SpringReverb>("A vintage spring tank: the boing, drip and dub of an amp's reverb"),
         type<AutoPanEffect>("Moves the sound between left and right"),
+        type<EnvelopeFilter>("A touch-sensitive wah with rising and falling sweeps"),
         type<FilterEffect>("Low, high, band pass or notch, with an LFO"),
         type<PitchEffect>("Shifts pitch and formants"),
         type<PitchCorrectEffect>("Tunes a voice to the notes of a key and scale, gently or hard"),
@@ -71,12 +73,14 @@ void EffectPlugin::registerTypes(te::PluginManager& pm)
     pm.createBuiltInType<EqEffect>();
     pm.createBuiltInType<DeEsserEffect>();
     pm.createBuiltInType<DriveEffect>();
+    pm.createBuiltInType<CabinetEffect>();
     pm.createBuiltInType<DelayEffect>();
     pm.createBuiltInType<ChorusEffect>();
     pm.createBuiltInType<DoublerEffect>();
     pm.createBuiltInType<ReverbEffect>();
     pm.createBuiltInType<SpringReverb>();
     pm.createBuiltInType<AutoPanEffect>();
+    pm.createBuiltInType<EnvelopeFilter>();
     pm.createBuiltInType<FilterEffect>();
     pm.createBuiltInType<PitchEffect>();
     pm.createBuiltInType<PitchCorrectEffect>();

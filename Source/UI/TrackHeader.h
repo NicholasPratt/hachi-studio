@@ -55,6 +55,9 @@ private:
     juce::Label name;
     juce::TextButton arm { "R" }, mute { "M" }, solo { "S" }, monitor { "I" }, automation { "A" };
     juce::ComboBox input;
+    juce::TextButton boardButton;
+    std::unique_ptr<juce::DocumentWindow> boardWindow;
+    void openBoard();
     juce::TextButton instrument;   // MIDI tracks show this instead of the input
     bool shownAsMidi = false, shownFrozen = false;
     int shownExternalChannel = 0;

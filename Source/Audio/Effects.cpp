@@ -1,3 +1,4 @@
+#include "Pedalboard.h"
 #include "Effects.h"
 #include "PitchCorrect.h"
 #include <numeric>
@@ -578,7 +579,8 @@ void DelayEffect::reset()
 
 void DelayEffect::applyToBuffer(const te::PluginRenderContext& fc)
 {
-    if (fc.destBuffer == nullptr || fc.bufferNumSamples == 0 || buffer.getNumSamples() == 0)
+    if (fc.destBuffer == nullptr || fc.bufferNumSamples == 0 || buffer.getNumSamples() == 0
+        || restingAtZeroMix(mix->getCurrentValue()))
         return;
     juce::ScopedNoDenormals noDenormals;
 
@@ -767,6 +769,76 @@ void AutoPanEffect::applyToBuffer(const te::PluginRenderContext& fc)
 
 //==============================================================================
 // Filter
+EnvelopeFilter::EnvelopeFilter(te::PluginCreationInfo info) : EffectPlugin(info)
+{
+    mode = addChoice("mode", "Mode", { "Low Pass", "High Pass", "Band Pass", "Notch" }, 2, "Filter");
+    cutoff = addKnob("cutoff", "Start", skewed(35, 12000, 600, 1), 320, hzText, "Filter");
+    resonance = addKnob("resonance", "Q", { .5f, 8.f, .01f }, 2.5f,
+                        [](float v) { return juce::String(v, 2); }, "Filter");
+    mix = addKnob("mix", "Mix", { 0.f, 1.f, .01f }, .75f, percentText, "Filter");
+    sensitivity = addKnob("sensitivity", "Sensitivity", { -12.f, 42.f, .1f }, 16, dbText, "Envelope");
+    attack = addKnob("attack", "Attack", skewed(.2f, 350, 12, .1f), 5, msText, "Envelope");
+    release = addKnob("release", "Release", skewed(10, 2000, 180, 1), 150, msText, "Envelope");
+    sweep = addKnob("sweep", "Sweep", { -6.f, 6.f, .01f }, 3.5f,
+                    [](float v) { return signedText(v, 2, " oct"); }, "Envelope");
+    if (state.hasProperty("hachiBoardBank"))
+        addChoice("boardPreset", "Preset", Pedalboard::presets(state["hachiBoardBank"].toString() == "bass"
+            ? Pedalboard::Kind::Bass : Pedalboard::Kind::Guitar), 0, "Pedalboard");
+}
+
+void EnvelopeFilter::reset()
+{
+    for (auto& filter : filters)
+        filter.reset();
+    envelope = 0;
+    meter.store(0);
+}
+
+void EnvelopeFilter::applyToBuffer(const te::PluginRenderContext& fc)
+{
+    if (!fc.destBuffer || fc.bufferNumSamples <= 0 || fc.destBuffer->getNumChannels() == 0)
+        return;
+    if (restingAtZeroMix(mix->getCurrentValue()))
+    {
+        meter.store(0);
+        return;
+    }
+    juce::ScopedNoDenormals guard;
+    Channels io(fc);
+    const float rise = coefficient(attack->getCurrentValue(), sampleRate);
+    const float fall = coefficient(release->getCurrentValue(), sampleRate);
+    const float gain = juce::Decibels::decibelsToGain(sensitivity->getCurrentValue());
+    const float start = cutoff->getCurrentValue(), depth = sweep->getCurrentValue();
+    const float q = resonance->getCurrentValue(), wet = mix->getCurrentValue();
+    const auto type = (EffectSvf::Mode) choiceOf(*mode);
+    // The SVF already normalises the band-pass peak. Compensate for its narrowing
+    // bandwidth and retain more fundamental at intermediate mix settings.
+    const bool bandPass = type == EffectSvf::BandPass;
+    const float dryGain = bandPass ? std::sqrt(1.f - wet) : 1.f - wet;
+    const float wetGain = bandPass ? wet * juce::jmin(3.f, 1.55f * std::sqrt(q)) : wet;
+    const auto process = [&](int channel, float input)
+    {
+        const float filtered = filters[channel].process(input, type);
+        return dryGain * input + wetGain * filtered;
+    };
+    for (int i = 0; i < fc.bufferNumSamples; ++i)
+    {
+        const float peak = juce::jmax(std::abs(io.l[i]), std::abs(io.r[i])) * gain;
+        const float target = peak / (.65f + peak);
+        envelope = target + (envelope - target) * (target > envelope ? rise : fall);
+        if (i % 4 == 0)
+        {
+            const auto hz = juce::jlimit(20.0, sampleRate * .45, (double) start * std::exp2(depth * envelope));
+            for (auto& filter : filters)
+                filter.set(sampleRate, hz, q);
+        }
+        io.l[i] = process(0, io.l[i]);
+        if (io.stereo)
+            io.r[i] = process(1, io.r[i]);
+    }
+    meter.store(envelope, std::memory_order_relaxed);
+}
+
 const char* FilterEffect::xmlTypeName = "hachiFilter";
 
 FilterEffect::FilterEffect(te::PluginCreationInfo info) : EffectPlugin(info)

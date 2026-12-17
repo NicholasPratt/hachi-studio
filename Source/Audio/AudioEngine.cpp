@@ -1,3 +1,4 @@
+#include "Pedalboard.h"
 #include "PluginModulation.h"
 #include "AudioEngine.h"
 #include "../Model/TrackPalette.h"
@@ -191,6 +192,106 @@ namespace
         // On the USB drive the audio device list is swapped for a shorter one before the
         // device is opened (see AudioEngine's constructor).
         bool autoInitialiseDeviceManager() override { return !useSimpleAlsaList(); }
+
+        te::EditLimits getEditLimits() override
+        {
+            auto limits = te::EngineBehaviour::getEditLimits();
+            // Reserve space for the board in addition to the strip and user inserts.
+            limits.maxPluginsOnTrack += Pedalboard::count + 3;   // the pedals, noise gate, cabinet and mix EQ
+            return limits;
+        }
+
+        ControlSurfaces getDesiredControlSurfaces() override
+        {
+            // Hachi supplies its own MCU instance with application-specific transport controls.
+            return { false, false, false, false, false, false, false, false };
+        }
+    };
+
+    class MackieControl final : public te::MackieMCU
+    {
+    public:
+        explicit MackieControl(AudioEngine& e)
+            : te::MackieMCU(e.getTracktion().getExternalControllerManager()), audio(e) {}
+
+        void initialiseDevice(bool connected) override
+        {
+            if (connected)
+                te::MackieMCU::initialiseDevice(true);
+        }
+
+        void acceptMidiMessage(int device, const juce::MidiMessage& message) override
+        {
+            if (getEdit() == nullptr || message.getRawDataSize() < (message.isSysEx() ? 7 : 3))
+                return;
+
+            if (message.getChannel() == 1 && message.isNoteOnOrOff())
+            {
+                const int note = message.getNoteNumber();
+                const bool pressed = message.isNoteOn();
+                if (note >= 0x5d && note <= 0x5f)
+                {
+                    if (pressed)
+                    {
+                        if (note == 0x5d)
+                            audio.stop();
+                        else if (note == 0x5e)
+                            audio.play();
+                        else if (audio.onMackieRecord)
+                            audio.onMackieRecord();
+                    }
+                    return;
+                }
+
+                if (note < 8)
+                {
+                    if (pressed && audio.getState() != AudioEngine::State::Recording)
+                    {
+                        const int track = trackForStrip(note);
+                        if (track >= 0)
+                        {
+                            if (audio.isExternalTrack(track))
+                            {
+                                const int channel = audio.getExternalChannel(track);
+                                auto part = audio.getExternalPart(track, channel);
+                                part.armed = !part.armed;
+                                audio.setExternalPart(track, channel, part);
+                            }
+                            else
+                                audio.getTrack(track).armed = !audio.getTrack(track).armed.load();
+                            trackRecordEnabled(note, false);
+                        }
+                    }
+                    return;
+                }
+            }
+            te::MackieMCU::acceptMidiMessage(device, message);
+        }
+
+        void trackRecordEnabled(int strip, bool) override
+        {
+            const int track = trackForStrip(strip);
+            const bool armed = track >= 0 && (audio.isExternalTrack(track)
+                ? audio.getExternalPart(track, audio.getExternalChannel(track)).armed
+                : audio.getTrack(track).armed.load());
+            te::MackieMCU::trackRecordEnabled(strip, armed);
+        }
+
+    private:
+        int trackForStrip(int strip) const
+        {
+            if (owner != nullptr && getEdit() != nullptr)
+            {
+                auto* track = externalControllerManager.getChannelTrack(owner->getActiveChannels().getStart() + strip);
+                if (track != nullptr)
+                    for (int i = 0; i < kNumTracks; ++i)
+                        if (track == audio.getAudioTrack(i))
+                            return i;
+            }
+            return -1;
+        }
+
+        AudioEngine& audio;
     };
 }
 
@@ -237,6 +338,15 @@ AudioEngine::AudioEngine(std::unique_ptr<te::UIBehaviour> ui)
     // Tracktion's start-up asks for a quick MIDI scan and then replaces it with its regular
     // 4-second check, so MIDI devices would only appear after a few seconds. Scan now.
     engine.getDeviceManager().rescanMidiDeviceList();
+    auto& controllers = engine.getExternalControllerManager();
+    controllers.isVisibleOnControlSurface = [this](const te::Track& track)
+    {
+        for (const auto& strip : strips)
+            if (strip.track == &track)
+                return true;
+        return false;
+    };
+    mackie = controllers.addController(new MackieControl(*this));
     refreshMidiActivity();
     getDeviceManager().addChangeListener(this);
     engine.getDeviceManager().addChangeListener(this);   // the input layout (stereo pairs) changed
@@ -255,6 +365,7 @@ AudioEngine::AudioEngine(std::unique_ptr<te::UIBehaviour> ui)
 AudioEngine::~AudioEngine()
 {
     stopTimer();
+    engine.getExternalControllerManager().shutdown();
     loopWatcher.stopTimer();
     for (auto& a : midiActivity)
         if (auto device = a->device.lock())
@@ -420,6 +531,8 @@ void AudioEngine::attachEdit(te::Edit* newEdit, bool freshEdit)
     chordPreview.stop();
     detachMeters();
     disarmMidiWrites();
+    engine.getExternalControllerManager().detachFromEdit(edit);
+    controlSurfaceSelection.deselectAll();
     edit = newEdit;
     analysedContext = nullptr;
     for (auto& s : strips)
@@ -448,6 +561,11 @@ void AudioEngine::attachEdit(te::Edit* newEdit, bool freshEdit)
     loopWatcher.stopTimer();
     edit->getTransport().ensureContextAllocated();
     buildStrips();
+    for (int t = 0; t < kNumTracks; ++t)
+    {
+        Pedalboard::upgradeGuitarReverb(*this, t);
+        Pedalboard::addMissingStages(*this, t);
+    }
     attachMeters();
     pullAll();
     connectMidiOutPlugins();
@@ -487,6 +605,7 @@ void AudioEngine::attachEdit(te::Edit* newEdit, bool freshEdit)
     sync();
     updateEffectTempo();
     edit->getUndoManager().clearUndoHistory();   // building the mixer isn't an undoable edit
+    updateMackieConnection();
 }
 
 void AudioEngine::buildStrips()
@@ -763,6 +882,11 @@ void AudioEngine::setTrackMidi(int index, bool midi)
         convertExternalTrack(index, midi, false);
         return;
     }
+    if (midi && Pedalboard::kind(*this, index) != Pedalboard::Kind::None)
+    {
+        edit->getUndoManager().beginNewTransaction("Make MIDI track");
+        Pedalboard::remove(*this, index);
+    }
     if (!midi)
         removeInstrument(index);
     params.armed = false;
@@ -975,6 +1099,7 @@ void AudioEngine::flattenTrack(int track)
     auto& p = tracks[(size_t) track];
 
     clearLanes(track, um);
+    Pedalboard::remove(*this, track);
     auto unwanted = getInserts(track);
     if (auto* instrument = getInstrument(track))
         unwanted.push_back(instrument);
@@ -1340,7 +1465,7 @@ void AudioEngine::getInserts(int track, std::vector<te::Plugin*>& inserts) const
 
     auto* instrument = getInstrument(track);
     for (auto* p : s.track->pluginList)
-        if (p != s.lowCut && p != s.eq && p != s.highCut && p != s.analyser && p != s.volume && p != s.mainGate && p != instrument
+        if (!Pedalboard::owns(*p) && p != s.lowCut && p != s.eq && p != s.highCut && p != s.analyser && p != s.volume && p != s.mainGate && p != instrument
             && std::find(s.sends.begin(), s.sends.end(), p) == s.sends.end()
             && dynamic_cast<te::LevelMeterPlugin*>(p) == nullptr && dynamic_cast<MidiOutPlugin*>(p) == nullptr
             && dynamic_cast<te::FreezePointPlugin*>(p) == nullptr)
@@ -1474,6 +1599,9 @@ std::vector<AudioEngine::AutomationTarget> AudioEngine::getAutomationTargets(int
     add(s.eq->midFreq1.get(), "EQ Freq", "Mixer");
     add(s.eq->midGain1.get(), "EQ Gain", "Mixer");
     add(s.eq->midQ1.get(), "EQ Q", "Mixer");
+    if (Pedalboard::kind(*this, track) != Pedalboard::Kind::None)
+        if (auto* filter = Pedalboard::pedals(*this, track)[0])
+            add(Pedalboard::parameter(*filter, "boardPreset"), "Preset", "Pedalboard");
 
     std::vector<te::Plugin*> plugins;
     if (auto* instrument = getInstrument(track))
@@ -1792,6 +1920,46 @@ void AudioEngine::handleController(int channel, int controller, int value)
 //==============================================================================
 // MIDI devices
 
+juce::String AudioEngine::getMackiePort(bool input) const
+{
+    return engine.getPropertyStorage().getPropertyItem(
+        input ? te::SettingID::externControlIn : te::SettingID::externControlOut, mackie->getName()).toString();
+}
+
+void AudioEngine::setMackiePort(bool input, const juce::String& name)
+{
+    if (input)
+        mackie->setMidiInputDevice(0, name);
+    else
+        mackie->setBackChannelDevice(0, name);
+    updateMackieConnection();
+}
+
+void AudioEngine::updateMackieConnection()
+{
+    auto& controllers = engine.getExternalControllerManager();
+    const bool inputAvailable = mackie->getMidiInputDevice(0).isNotEmpty();
+    // Tracktion caches input availability. Refresh it when the configured port reappears or disappears.
+    if (inputAvailable != mackie->isEnabled())
+        mackie->setMidiInputDevice(0, getMackiePort(true));
+
+    if (edit != nullptr && inputAvailable)
+    {
+        if (!controllers.isAttachedToEdit(edit))
+        {
+            controllers.setCurrentEdit(edit, &controlSurfaceSelection);
+            controllers.updateAllDevices();
+        }
+    }
+    else
+    {
+        controllers.setCurrentEdit(nullptr, nullptr);
+        // The manager only notifies active controllers, so clear a disconnected surface explicitly.
+        mackie->currentEditChanged(nullptr);
+        mackie->currentSelectionManagerChanged(nullptr);
+    }
+}
+
 std::vector<std::shared_ptr<te::MidiInputDevice>> AudioEngine::physicalMidiInputs() const
 {
     std::vector<std::shared_ptr<te::MidiInputDevice>> inputs;
@@ -2024,6 +2192,7 @@ void AudioEngine::setExternalTrack(int track, bool external)
     auto* lane = getAudioTrack(track);
     auto& undo = edit->getUndoManager();
     undo.beginNewTransaction("Make External Instrument track");
+    Pedalboard::remove(*this, track);
     for (int ch = 1; ch <= kExternalParts; ++ch)
     {
         if (getExternalPartTrack(track, ch) != nullptr)
@@ -2644,6 +2813,7 @@ void AudioEngine::changeListenerCallback(juce::ChangeBroadcaster*)
     normaliseInputChoices();
     ensureTrackMidiInputs();   // MIDI devices were plugged in, unplugged, or switched on or off
     refreshMidiActivity();
+    updateMackieConnection();
     if (edit != nullptr)
     {
         detachMeters();

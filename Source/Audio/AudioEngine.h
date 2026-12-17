@@ -238,6 +238,10 @@ public:
     void setSendingTimecode(int outputIndex, bool shouldSend);
     void setMidiOutputDelayMs(int outputIndex, int ms);
 
+    juce::String getMackiePort(bool input) const;
+    void setMackiePort(bool input, const juce::String& name);
+    std::function<void()> onMackieRecord;
+
     /** Where a MIDI track's MIDI comes from and goes to. Saved with the project. */
     struct MidiRouting
     {
@@ -479,6 +483,9 @@ private:
     std::vector<std::unique_ptr<MidiActivity>> midiActivity;
 
     te::Engine engine;
+    te::SelectionManager controlSurfaceSelection { engine };
+    te::ExternalController* mackie = nullptr;
+    void updateMackieConnection();
     ChordPreview chordPreview;
     te::Edit* edit = nullptr;
     bool bouncing = false;   // a BounceScope has changed the mixer: don't sync it to the UI

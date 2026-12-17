@@ -39,6 +39,7 @@ namespace Automation
     std::vector<Block> blocks(const te::AutomatableParameter&);
     /** Rewrites the curve as these blocks (sorted, the first from 0), merging neighbours of
         the same value. */
+    void clear(te::AutomatableParameter&, juce::UndoManager*);
     void writeBlocks(te::AutomatableParameter&, std::vector<Block>, juce::UndoManager*);
     /** Sets the state from one moment to the end of the block it falls in. */
     void setStateFrom(te::AutomatableParameter&, double time, float value, juce::UndoManager*);

@@ -76,11 +76,11 @@ PianoRoll::PianoRoll(AudioEngine& e, Project& p) : engine(e), project(p)
     for (size_t i = 0; i < Scales::all.size(); ++i)
         keyScale.addItem(Scales::all[i].name, static_cast<int>(i) + 2);
     keyScale.setSelectedId(1, juce::dontSendNotification);
-    keyScale.setTooltip("Shade the notes in this scale; the arrow keys move notes along it. Saved with the song.");
+    keyScale.setTooltip("Show only notes in this scale. Turn Fold off to see all pitches. Saved with the song.");
     keyScale.onChange = [this] { keyChanged(); };
     addAndMakeVisible(keyScale);
     fold.setClickingTogglesState(true);
-    fold.setTooltip("Show only the notes in the scale (and any others this clip uses)");
+    fold.setTooltip("Show only pitches in the chosen scale. Hidden notes still play.");
     fold.onClick = [this] { updateRows(); grabKeyboardFocus(); };
     addAndMakeVisible(fold);
 
@@ -149,7 +149,6 @@ PianoRoll::PianoRoll(AudioEngine& e, Project& p) : engine(e), project(p)
         addChildComponent(control);
 
     updateRows();
-    updateSelectionControls();
     setWantsKeyboardFocus(true);
 }
 
@@ -326,7 +325,6 @@ void PianoRoll::showClip(juce::int64 id)
     zoomed = false;
     loadKey();
     updateRows();
-    updateSelectionControls();
     updateDrumsButton();
     centreOnNotes();
     repaint();
@@ -357,11 +355,8 @@ void PianoRoll::refresh()
             onClose();
         return;
     }
-    if (mc != nullptr)
-        std::erase_if(selected, [&](const auto& note) { return mc->getSequence().getNoteFor(note) == nullptr; });
     loadKey();
     updateRows();
-    updateSelectionControls();
     updateDrumsButton();
     updateScrollBars();
     repaint();
@@ -375,10 +370,8 @@ void PianoRoll::loadKey()
     keyScale.setSelectedId(songKey.isSet() ? songKey.scale + 2 : 1, juce::dontSendNotification);
     fold.setEnabled(songKey.isSet());
     if (songKey != key)
-    {
-        key = songKey;
-        updateRows();
-    }
+        fold.setToggleState(songKey.isSet(), juce::dontSendNotification);
+    key = songKey;
 }
 
 void PianoRoll::keyChanged()
@@ -387,8 +380,7 @@ void PianoRoll::keyChanged()
     chosen.root = keyRoot.getSelectedId() - 1;
     chosen.scale = keyScale.getSelectedId() - 2;
     project.setKey(chosen);
-    key = chosen.isSet() ? chosen : Scales::Key();
-    fold.setEnabled(key.isSet());
+    loadKey();
     updateRows();
     grabKeyboardFocus();
 }
@@ -412,14 +404,16 @@ void PianoRoll::updateRows()
     if (drag == Drag::Move || drag == Drag::Resize)
         return;
     const int keep = rows.empty() ? 84 : rows[static_cast<size_t>(juce::jlimit(0, static_cast<int>(rows.size()) - 1, topRow))];
-    const bool folding = key.isSet() && fold.getToggleState();
-    std::array<bool, 128> used {};
-    if (auto* mc = clip(); mc != nullptr && folding)
-        for (auto* note : mc->getSequence().getNotes())
-            used[static_cast<size_t>(juce::jlimit(0, 127, note->getNoteNumber()))] = true;
+    if (auto* mc = clip())
+        std::erase_if(selected, [&](const auto& state)
+        {
+            auto* note = mc->getSequence().getNoteFor(state);
+            return note == nullptr || !pitchVisible(note->getNoteNumber());
+        });
+    updateSelectionControls();
     rows.clear();
     for (int note = 127; note >= 0; --note)
-        if (!folding || key.contains(note) || used[static_cast<size_t>(note)])
+        if (pitchVisible(note))
             rows.push_back(note);
     scrollRows(rowOf(keep));
 }
@@ -493,15 +487,28 @@ void PianoRoll::updateScrollBars()
     vScroll.setRange(static_cast<double>(rows.size()), topRow, height / rowHeight);
 }
 
+std::optional<juce::Range<int>> PianoRoll::visiblePitchRange() const
+{
+    int low = 128, high = -1;
+    if (auto* mc = clip())
+        for (auto* note : mc->getSequence().getNotes())
+        {
+            const int pitch = note->getNoteNumber();
+            if (pitchVisible(pitch))
+            {
+                low = juce::jmin(low, pitch);
+                high = juce::jmax(high, pitch);
+            }
+        }
+    if (high < low)
+        return std::nullopt;
+    return juce::Range<int>(low, high);
+}
+
 void PianoRoll::fitNotes()
 {
-    int low = 55, high = 79;   // two octaves around middle C for an empty clip
-    if (auto* mc = clip(); mc != nullptr && mc->getSequence().getNumNotes() > 0)
-    {
-        const auto range = mc->getSequence().getNoteNumberRange();
-        low = range.getStart();
-        high = range.getEnd();
-    }
+    const auto range = visiblePitchRange().value_or(juce::Range<int>(55, 79));
+    const int low = range.getStart(), high = range.getEnd();
     const int first = rowOf(high) - 1, count = rowOf(low) - rowOf(high) + 3;
     rowHeight = juce::jlimit(kMinRowHeight, kMaxRowHeight, juce::jmax(1, gridArea().getHeight()) / juce::jmax(1, count));
     scrollRows(first - (visibleRowCount() - count) / 2);
@@ -509,12 +516,8 @@ void PianoRoll::fitNotes()
 
 void PianoRoll::centreOnNotes()
 {
-    int centre = 60;
-    if (auto* mc = clip(); mc != nullptr && mc->getSequence().getNumNotes() > 0)
-    {
-        const auto range = mc->getSequence().getNoteNumberRange();
-        centre = (range.getStart() + range.getEnd()) / 2;
-    }
+    const auto range = visiblePitchRange();
+    const int centre = range ? (range->getStart() + range->getEnd()) / 2 : 60;
     scrollRows(rowOf(centre) - visibleRowCount() / 2);
 }
 
@@ -709,6 +712,8 @@ double PianoRoll::editBeat(float x, const juce::ModifierKeys& mods) const
 
 juce::Rectangle<float> PianoRoll::noteBounds(const te::MidiNote& note) const
 {
+    if (!pitchVisible(note.getNoteNumber()))
+        return {};
     const float x = xForBeat(note.getStartBeat().inBeats());
     const float right = xForBeat(note.getEndBeat().inBeats());
     return { x, yForNote(note.getNoteNumber()) + 0.5f, juce::jmax(3.0f, right - x), (float) rowHeight - 1.0f };
@@ -1233,25 +1238,27 @@ void PianoRoll::mouseDrag(const juce::MouseEvent& e)
     if (drag == Drag::Move)
     {
         double beatShift = snap(dragStartBeat + delta, e.mods) - dragStartBeat;
-        int pitchShift = noteAtY(e.position.y) - dragDownNote;
+        int rowShift = rowOf(noteAtY(e.position.y)) - rowOf(dragDownNote);
         double minShift = -std::numeric_limits<double>::infinity(), maxShift = -minShift;
-        int minPitch = -127, maxPitch = 127;
+        int minShiftRows = -static_cast<int>(rows.size()), maxShiftRows = static_cast<int>(rows.size());
         for (const auto& note : movingNotes)
         {
             minShift = juce::jmax(minShift, juce::jmin(0.0, visible.getStart() - note.start));
             maxShift = juce::jmin(maxShift, juce::jmax(0.0, visible.getEnd() - note.start - note.length));
-            minPitch = juce::jmax(minPitch, -note.pitch);
-            maxPitch = juce::jmin(maxPitch, 127 - note.pitch);
+            const int row = rowOf(note.pitch);
+            minShiftRows = juce::jmax(minShiftRows, -row);
+            maxShiftRows = juce::jmin(maxShiftRows, static_cast<int>(rows.size()) - 1 - row);
         }
         beatShift = juce::jlimit(minShift, maxShift, beatShift);
-        pitchShift = juce::jlimit(minPitch, maxPitch, pitchShift);
+        rowShift = juce::jlimit(minShiftRows, maxShiftRows, rowShift);
         for (const auto& note : movingNotes)
             if (auto* item = mc->getSequence().getNoteFor(note.state))
             {
                 item->setStartAndLength(te::BeatPosition::fromBeats(note.start + beatShift),
                                         te::BeatDuration::fromBeats(note.length), &undo());
-                if (item->getNoteNumber() != note.pitch + pitchShift)
-                    item->setNoteNumber(note.pitch + pitchShift, &undo());
+                const int pitch = rows[static_cast<size_t>(rowOf(note.pitch) + rowShift)];
+                if (item->getNoteNumber() != pitch)
+                    item->setNoteNumber(pitch, &undo());
             }
         if (auto* dragged = mc->getSequence().getNoteFor(dragNote))
         {
@@ -1286,7 +1293,7 @@ void PianoRoll::mouseUp(const juce::MouseEvent& e)
         repaint();
     }
     if (finishedDrag == Drag::Move || finishedDrag == Drag::Resize)
-        updateRows();   // with Fold, a note may have moved to a row that wasn't shown
+        updateRows();
     if (finishedDrag == Drag::Select)
     {
         if (marquee)
@@ -1373,7 +1380,7 @@ void PianoRoll::selectAllNotes()
     {
         const auto beats = clipBeats();
         for (auto* note : mc->getSequence().getNotes())
-            if (note->getStartBeat().inBeats() < beats.getEnd() && note->getEndBeat().inBeats() > beats.getStart())
+            if (pitchVisible(note->getNoteNumber()) && note->getStartBeat().inBeats() < beats.getEnd() && note->getEndBeat().inBeats() > beats.getStart())
                 selected.push_back(note->state);
     }
     updateSelectionControls();
@@ -1504,7 +1511,8 @@ void PianoRoll::insertNotes(const std::vector<juce::ValueTree>& notes, double be
         const auto start = te::BeatPosition::fromBeats(beat + original.getStartBeat().inBeats());
         const te::MidiNote copy(te::MidiNote::createNote(original, start, original.getLengthBeats()));
         if (auto* inserted = mc->getSequence().addNote(copy, &undo()))
-            selected.push_back(inserted->state);
+            if (pitchVisible(inserted->getNoteNumber()))
+                selected.push_back(inserted->state);
     }
     undo().beginNewTransaction();
     insertionBeat = beat;
@@ -1633,7 +1641,7 @@ void PianoRoll::paintExpression(juce::Graphics& g, te::MidiClip& midi)
             for (auto* note : midi.getSequence().getNotes())
             {
                 const auto start = note->getStartBeat().inBeats();
-                if (!beats.contains(start) || isSelected(note->state) != (pass == 1))
+                if (!pitchVisible(note->getNoteNumber()) || !beats.contains(start) || isSelected(note->state) != (pass == 1))
                     continue;
                 const auto y = yForValue(note->getVelocity());
                 g.setColour(pass == 1 ? Theme::accent : Theme::accent.withAlpha(0.55f));
@@ -1699,7 +1707,7 @@ void PianoRoll::expressionMouseDown(const juce::MouseEvent& e)
         {
             const double beat = note->getStartBeat().inBeats();
             const float distance = std::abs(e.position.y - yForValue(note->getVelocity()));
-            if (clipBeats().contains(beat) && std::abs(e.position.x - xForBeat(beat)) <= 6 && distance < best)
+            if (pitchVisible(note->getNoteNumber()) && clipBeats().contains(beat) && std::abs(e.position.x - xForBeat(beat)) <= 6 && distance < best)
             {
                 hit = note;
                 best = distance;

@@ -1,4 +1,5 @@
 #include "MidiSettingsDialog.h"
+#include <juce_audio_utils/juce_audio_utils.h>
 
 MidiSettingsDialog::MidiSettingsDialog(AudioEngine& e) : engine(e)
 {
@@ -11,6 +12,24 @@ MidiSettingsDialog::MidiSettingsDialog(AudioEngine& e) : engine(e)
     refreshButton.setTooltip("Look for MIDI devices again now, for one that was just plugged in or switched on");
     refreshButton.onClick = [this] { refreshDevices(); };
     addAndMakeVisible(refreshButton);
+    if (juce::BluetoothMidiDevicePairingDialogue::isAvailable())
+    {
+        bluetoothButton.setTooltip("Connect a Bluetooth Low Energy MIDI device");
+        bluetoothButton.onClick = [this] { pairBluetoothMidi(); };
+        addAndMakeVisible(bluetoothButton);
+    }
+
+    for (auto* box : { &mackieInput, &mackieOutput })
+    {
+        const bool input = box == &mackieInput;
+        box->setTitle(input ? "Mackie Control MIDI input" : "Mackie Control MIDI output");
+        box->setTooltip("Enable the port in the device list, then select it here");
+        box->onChange = [this, box, input]
+        {
+            engine.setMackiePort(input, box->getSelectedId() > 1 ? box->getText() : juce::String());
+        };
+        addAndMakeVisible(*box);
+    }
 
     engine.addChangeListener(this);
     rebuild();
@@ -20,6 +39,26 @@ MidiSettingsDialog::MidiSettingsDialog(AudioEngine& e) : engine(e)
 MidiSettingsDialog::~MidiSettingsDialog()
 {
     engine.removeChangeListener(this);
+}
+
+void MidiSettingsDialog::pairBluetoothMidi()
+{
+    auto safe = SafePointer<MidiSettingsDialog>(this);
+    juce::RuntimePermissions::request(juce::RuntimePermissions::bluetoothMidi, [safe](bool granted)
+    {
+        if (safe == nullptr)
+            return;
+        if (granted && juce::BluetoothMidiDevicePairingDialogue::open(
+                           juce::ModalCallbackFunction::create([safe](int)
+                           {
+                               if (safe != nullptr)
+                                   safe->refreshDevices();
+                           })))
+            return;
+
+        safe->refreshStatus = granted ? "Could not open Bluetooth MIDI pairing" : "Bluetooth access is required";
+        safe->repaint(safe->refreshStatusArea);
+    });
 }
 
 void MidiSettingsDialog::refreshDevices()
@@ -113,8 +152,33 @@ void MidiSettingsDialog::rebuild()
             addAndMakeVisible(c);
     }
 
+    const auto populate = [](juce::ComboBox& box, const auto& devices, const juce::String& selected)
+    {
+        box.clear(juce::dontSendNotification);
+        box.addItem("None", 1);
+        int selectedId = 1;
+        for (const auto& device : devices)
+            if (device.enabled || device.name == selected)
+            {
+                const int id = box.getNumItems() + 1;
+                box.addItem(device.name, id);
+                if (device.name == selected)
+                    selectedId = id;
+                box.setItemEnabled(id, device.enabled);
+            }
+        if (selected.isNotEmpty() && selectedId == 1)
+        {
+            selectedId = box.getNumItems() + 1;
+            box.addItem(selected + " (offline)", selectedId);
+            box.setItemEnabled(selectedId, false);
+        }
+        box.setSelectedId(selectedId, juce::dontSendNotification);
+    };
+    populate(mackieInput, ins, engine.getMackiePort(true));
+    populate(mackieOutput, outs, engine.getMackiePort(false));
+
     const int inputRows = juce::jmax(1, inputs.size()), outputRows = juce::jmax(1, outputs.size());
-    setSize(kWidth, 12 + 24 + inputRows * kRow + 18 + 24 + outputRows * kRow + 18 + 34 + 30 + 12);
+    setSize(kWidth, 12 + 24 + inputRows * kRow + 18 + 24 + outputRows * kRow + 18 + 24 + kRow + 34 + 30 + 12);
     resized();
     repaint();
 }
@@ -144,6 +208,9 @@ void MidiSettingsDialog::paint(juce::Graphics& g)
     g.drawText("MIDI INPUTS", inputsHeading, juce::Justification::centredLeft, false);
     g.drawText("MIDI OUTPUTS", outputsHeading, juce::Justification::centredLeft, false);
     g.drawText("DELAY", delayHeading, juce::Justification::centredLeft, false);
+    g.drawText("MACKIE CONTROL", mackieHeading, juce::Justification::centredLeft, false);
+    g.drawText("Input", mackieInputLabel, juce::Justification::centredLeft, false);
+    g.drawText("Output", mackieOutputLabel, juce::Justification::centredLeft, false);
 
     g.setFont(Theme::font(13.0f));
     for (auto* row : inputs)
@@ -179,8 +246,20 @@ void MidiSettingsDialog::resized()
     auto buttons = r.removeFromBottom(30);
     closeButton.setBounds(buttons.removeFromRight(80));
     refreshButton.setBounds(buttons.removeFromLeft(130));
+    if (bluetoothButton.isVisible())
+    {
+        buttons.removeFromLeft(8);
+        bluetoothButton.setBounds(buttons.removeFromLeft(130));
+    }
     refreshStatusArea = buttons.withTrimmedLeft(10);
     footer = r.removeFromBottom(34);
+    auto ports = r.removeFromBottom(kRow).reduced(0, 2);
+    auto input = ports.removeFromLeft(ports.getWidth() / 2).withTrimmedRight(8);
+    mackieInputLabel = input.removeFromLeft(46);
+    mackieInput.setBounds(input);
+    mackieOutputLabel = ports.removeFromLeft(52);
+    mackieOutput.setBounds(ports);
+    mackieHeading = r.removeFromBottom(24);
     r.removeFromBottom(18);
 
     inputsHeading = r.removeFromTop(24);

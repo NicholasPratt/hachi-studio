@@ -188,7 +188,26 @@ protected:
     /** Mix 0..1 to dry and wet gains: both are at full level in the middle. */
     static std::pair<float, float> mixGains(float mix) { return { juce::jmin(1.0f, 2.0f * (1.0f - mix)), juce::jmin(1.0f, 2.0f * mix) }; }
 
+    /** For effects that pass the signal through untouched at zero mix: true while the mix is
+        there, so the block can be skipped. Pedalboard presets turn pedals off this way under
+        preset automation. Coming back, the effect resets so nothing stale plays from its buffers. */
+    bool restingAtZeroMix(float wet)
+    {
+        if (wet > 0.0f)
+        {
+            if (resting)
+            {
+                resting = false;
+                reset();
+            }
+            return false;
+        }
+        resting = true;
+        return true;
+    }
+
 private:
+    bool resting = false;
     static inline const juce::Identifier presetNameProperty { "presetName" }, presetFactoryProperty { "presetFactory" };
     std::vector<Control> controls;
     bool controlsDetached = false;
@@ -392,6 +411,31 @@ private:
 };
 
 //==============================================================================
+class EnvelopeFilter final : public EffectPlugin
+{
+public:
+    explicit EnvelopeFilter(te::PluginCreationInfo);
+    ~EnvelopeFilter() override { notifyListenersOfDeletion(); }
+    static const char* getPluginName() { return "Envelope Filter"; }
+    static constexpr auto xmlTypeName = "hachiEnvelopeFilter";
+    juce::String getName() const override { return getPluginName(); }
+    juce::String getPluginType() override { return xmlTypeName; }
+    juce::String getSelectableDescription() override { return getPluginName(); }
+    BusLayout getBusses() const override { return BusLayout::singleStereoInOut(); }
+    int getNumOutputChannelsGivenInputs(int channels) override { return juce::jmin(2, channels); }
+    void initialise(const te::PluginInitialisationInfo&) override { reset(); }
+    void deinitialise() override {}
+    void reset() override;
+    void applyToBuffer(const te::PluginRenderContext&) override;
+    Display getDisplay() const override { return { "Envelope", meter.load() }; }
+    te::AutomatableParameter *mode, *cutoff, *resonance, *mix, *sensitivity, *attack, *release, *sweep;
+
+private:
+    EffectSvf filters[2];
+    float envelope = 0;
+    std::atomic<float> meter { 0 };
+};
+
 class FilterEffect : public EffectPlugin
 {
 public:

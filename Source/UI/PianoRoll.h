@@ -23,8 +23,8 @@
       Cmd-wheel or pinch       zoom in time; over the keyboard, Cmd-wheel makes the rows taller or shorter
       scroll bars              as in the arrangement: drag an end to zoom, double-click to fit
 
-    The grid selector controls snapping and quantize. The key and scale shade the notes in the
-    scale, and Fold hides the rows of the others. Each gesture is one undo step in the Edit's undo history.
+    The grid selector controls snapping and quantize. Choosing a scale automatically folds the
+    keyboard to its notes. Turn Fold off to see every pitch. Each gesture is one undo step in the Edit's undo history.
 */
 class PianoRoll : public juce::Component,
                   private juce::Timer
@@ -145,6 +145,8 @@ private:
     void quantizeNotes();
     void centreOnNotes();
     void fitNotes();
+    std::optional<juce::Range<int>> visiblePitchRange() const;
+    bool pitchVisible(int pitch) const { return !fold.getToggleState() || key.contains(pitch); }
     void updateRows();   // after the key, Fold or the clip's notes change
     void updateScrollBars();
     void scrollRows(int top);
@@ -169,7 +171,7 @@ private:
     const TimelineView* arrangeView = nullptr;
 
     // Vertical layout: the notes shown, top to bottom (all 128, or with Fold only those in the
-    // scale and any the clip uses), the first one visible, and how tall each row is.
+    // scale), the first one visible, and how tall each row is.
     std::vector<int> rows;
     int topRow = 127 - 84;
     int rowHeight = kDefaultRowHeight;

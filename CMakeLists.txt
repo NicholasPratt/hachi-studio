@@ -48,7 +48,9 @@ juce_add_gui_app(HachiStudio
     ICON_BIG   "${CMAKE_CURRENT_SOURCE_DIR}/Assets/hachi-studio.iconset/icon_512x512@2x.png"
     ICON_SMALL "${CMAKE_CURRENT_SOURCE_DIR}/Assets/hachi-studio.iconset/icon_32x32.png"
     MICROPHONE_PERMISSION_ENABLED TRUE
-    MICROPHONE_PERMISSION_TEXT "Hachi Studio needs microphone access to record audio.")
+    MICROPHONE_PERMISSION_TEXT "Hachi Studio needs microphone access to record audio."
+    BLUETOOTH_PERMISSION_ENABLED TRUE
+    BLUETOOTH_PERMISSION_TEXT "Hachi Studio uses Bluetooth to connect to MIDI devices.")
 
 file(GLOB_RECURSE APP_SOURCES CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/*.cpp
@@ -81,6 +83,7 @@ function(configure_hachi_target target)
     target_compile_definitions(${target} PRIVATE
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
+        TRACKTION_ENABLE_CONTROL_SURFACES=1
         JUCE_PLUGINHOST_AU=1
         JUCE_PLUGINHOST_VST3=1
         JUCE_MODAL_LOOPS_PERMITTED=1
@@ -149,6 +152,7 @@ target_sources(HachiStudioTests PRIVATE
     Tests/TestMain.cpp
     Source/Model/Arrangement.cpp
     Source/Audio/AudioEngine.cpp
+    Source/Audio/Pedalboard.cpp
     Source/Audio/LinuxAudioDevices.cpp
     Source/Audio/Effects.cpp
     Source/Audio/NoiseGenerator.cpp
