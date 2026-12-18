@@ -278,12 +278,28 @@ namespace
         return nullptr;
     }
 
+    te::Plugin::Ptr createStage(te::Edit& edit, const juce::String& type, int index)
+    {
+        juce::ValueTree state(te::IDs::PLUGIN);
+        state.setProperty(te::IDs::type, type, nullptr);
+        state.setProperty(slot, index, nullptr);
+        return edit.getPluginCache().createNewPlugin(state);
+    }
+
+    bool assigned(te::AudioTrack& lane, te::AutomatableParameter& param)
+    {
+        const auto key = AudioEngine::parameterKey(param);
+        for (int i = 1; i <= AudioEngine::kAutomationLanes; ++i)
+            if (lane.state["hachiLane" + juce::String(i)].toString() == key)
+                return true;
+        return false;
+    }
+
     te::Plugin::Ptr createCabinet(te::Edit& edit, int choice)
     {
-        auto plugin = edit.getPluginCache().createNewPlugin(CabinetEffect::xmlTypeName, {});
+        auto plugin = createStage(edit, CabinetEffect::xmlTypeName, cabSlot);
         if (auto* c = dynamic_cast<CabinetEffect*>(plugin.get()))
         {
-            c->state.setProperty(slot, cabSlot, nullptr);
             c->cab->setParameter((float) choice, juce::dontSendNotification);
             return plugin;
         }
@@ -292,18 +308,14 @@ namespace
 
     te::Plugin::Ptr createMixEq(te::Edit& edit)
     {
-        auto plugin = edit.getPluginCache().createNewPlugin(EqEffect::xmlTypeName, {});
-        if (plugin != nullptr)
-            plugin->state.setProperty(slot, eqSlot, nullptr);
-        return plugin;
+        return createStage(edit, EqEffect::xmlTypeName, eqSlot);
     }
 
     te::Plugin::Ptr createGate(te::Edit& edit)
     {
-        auto plugin = edit.getPluginCache().createNewPlugin(GateEffect::xmlTypeName, {});
+        auto plugin = createStage(edit, GateEffect::xmlTypeName, gateSlot);
         if (auto* g = dynamic_cast<GateEffect*>(plugin.get()))
         {
-            g->state.setProperty(slot, gateSlot, nullptr);
             // Quiet enough to leave soft playing alone, but closes on hum and hiss between phrases.
             g->threshold->setParameter(-58.f, juce::dontSendNotification);
             g->release->setParameter(150.f, juce::dontSendNotification);
@@ -315,7 +327,8 @@ namespace
     void apply(te::AudioTrack* lane, const Chain& chain, Kind type, int index)
     {
         for (auto* pedal : chain)
-            pedal->setEnabled(true);
+            if (auto* on = parameter(*pedal, "pedalOn"); on && !on->hasAutomationPoints())
+                on->setParameter(1.f, juce::sendNotification);
         parameter(*chain[0], "boardPreset")->setParameter((float) index, juce::sendNotification);
         settings(type, sounds[index], [&](int i, const char* id, float value)
         {
@@ -324,10 +337,11 @@ namespace
                 return;
             if (value <= 0 && juce::String(id) == "mix")
             {
-                pedal->setEnabled(false);
+                if (auto* on = parameter(*pedal, "pedalOn"); on && !on->hasAutomationPoints())
+                    on->setParameter(0.f, juce::sendNotification);
                 value = i == 0 ? .65f : i == 5 ? .12f : .25f;
             }
-            if (auto* param = parameter(*pedal, id))
+            if (auto* param = parameter(*pedal, id); param && !param->hasAutomationPoints())
                 param->setParameter(value, juce::sendNotification);
         });
     }
@@ -395,6 +409,24 @@ void addMissingStages(AudioEngine& engine, int track)
     if (std::find(chain.begin(), chain.end(), nullptr) != chain.end())
         return;
     auto& list = engine.getAudioTrack(track)->pluginList;
+    bool legacySwitches = false;
+    // Older boards used plugin bypass, which prevents playback of automation.
+    for (auto* plugin : list)
+        if (auto* stage = dynamic_cast<EffectPlugin*>(plugin); stage && owns(*stage))
+        {
+            const juce::Identifier saved { "manualPedalEnabled" };
+            if (!stage->isEnabled() || stage->state.hasProperty(saved))
+            {
+                if (auto* on = parameter(*stage, "pedalOn"))
+                    on->setParameter((bool) stage->state.getProperty(saved, stage->isEnabled()) ? 1.f : 0.f, juce::dontSendNotification);
+                stage->setEnabled(true);
+                stage->state.removeProperty(saved, nullptr);
+                legacySwitches = true;
+            }
+        }
+    if (legacySwitches)
+        if (auto* selector = parameter(*chain[0], "boardPreset"); selector && selector->hasAutomationPoints())
+            syncAutomation(*selector, nullptr);
     if (gate(engine, track) == nullptr)
         if (auto plugin = createGate(*engine.getEdit()))
             list.insertPlugin(plugin, list.indexOf(chain[0]), nullptr);
@@ -448,34 +480,32 @@ void syncAutomation(te::AutomatableParameter& selector, juce::UndoManager* undo)
         return;
     const auto type = lane->state[boardType].toString() == "bass" ? Kind::Bass : Kind::Guitar;
     const bool active = selector.getCurve().getNumPoints() > 0;
-    const juce::Identifier saved { "manualPedalEnabled" };
-    for (auto* pedal : chain)
-    {
-        if (active)
-        {
-            if (!pedal->state.hasProperty(saved))
-                pedal->state.setProperty(saved, pedal->isEnabled(), undo);
-            pedal->setEnabled(true);
-        }
-        else if (pedal->state.hasProperty(saved))
-        {
-            pedal->setEnabled((bool) pedal->state[saved]);
-            pedal->state.removeProperty(saved, undo);
-        }
-    }
     std::map<te::AutomatableParameter*, std::vector<Automation::Block>> values;
     for (const auto& block : Automation::blocks(selector))
     {
         const int index = juce::jlimit(0, (int) std::size(sounds) - 1, juce::roundToInt(block.value));
+        std::array<bool, count> enabled;
+        enabled.fill(true);
         settings(type, sounds[index], [&](int i, const char* id, float value)
         {
+            if (i < count && juce::String(id) == "mix" && value <= 0.f)
+            {
+                enabled[(size_t) i] = false;
+                if (auto* on = parameter(*chain[(size_t) i], "pedalOn"); on && assigned(*lane, *on))
+                    value = i == 0 ? .65f : i == 5 ? .12f : .25f;
+            }
             auto* target = i >= count ? findSlot(lane, i) : chain[(size_t) i];
             if (auto* param = target ? parameter(*target, id) : nullptr)
                 values[param].push_back({ block.start, value });
         });
+        for (size_t i = 0; i < chain.size(); ++i)
+            if (auto* on = parameter(*chain[i], "pedalOn"))
+                values[on].push_back({ block.start, enabled[i] ? 1.f : 0.f });
     }
     for (auto& [param, blocks] : values)
-        if (active)
+        if (assigned(*lane, *param))
+            continue;
+        else if (active)
             Automation::writeBlocks(*param, std::move(blocks), undo);
         else
             param->getCurve().clear(undo);
@@ -493,12 +523,11 @@ void upgradeGuitarReverb(AudioEngine& engine, int track)
     auto* selector = parameter(*chain[0], "boardPreset");
     if (!selector)
         return;
-    auto plugin = engine.getEdit()->getPluginCache().createNewPlugin(ReverbEffect::xmlTypeName, {});
+    auto plugin = createStage(*engine.getEdit(), ReverbEffect::xmlTypeName, 5);
     auto* hall = dynamic_cast<ReverbEffect*>(plugin.get());
     if (!hall)
         return;
 
-    hall->state.setProperty(slot, 5, nullptr);
     const juce::Identifier saved { "manualPedalEnabled" };
     if (spring->state.hasProperty(saved))
         hall->state.setProperty(saved, spring->state[saved], nullptr);
@@ -529,7 +558,7 @@ void remove(AudioEngine& engine, int track)
         return;
     auto& edit = *engine.getEdit();
     for (int i = 0; i < AudioEngine::kAutomationLanes; ++i)
-        if (auto* target = engine.getLaneTarget(track, i); target && target->paramID == "boardPreset")
+        if (auto* target = engine.getLaneTarget(track, i); target && target->getPlugin() && owns(*target->getPlugin()))
         {
             engine.setMidiLaneArmed(track, i, false);
             engine.getAudioTrack(track)->state.removeProperty("hachiLane" + juce::String(i + 1), &edit.getUndoManager());
@@ -574,10 +603,10 @@ bool configure(AudioEngine& engine, int track, Kind type)
             state.setProperty(te::IDs::type, types[i], nullptr);
             if (i == 0)
                 state.setProperty("hachiBoardBank", type == Kind::Bass ? "bass" : "guitar", nullptr);
+            state.setProperty(slot, (int) i, nullptr);
             created[i] = edit.getPluginCache().createNewPlugin(state);
             chain[i] = dynamic_cast<EffectPlugin*>(created[i].get());
             if (!chain[i]) return false;
-            chain[i]->state.setProperty(slot, (int) i, nullptr);
             chain[i]->setTempo(engine.bpm.load());
         }
     }

@@ -138,6 +138,8 @@ public:
     /** Registers the effects with Tracktion. Call once, before any Edit is loaded. */
     static void registerTypes(te::PluginManager&);
 
+    bool pedalOn() const { return !pedalSwitch || pedalSwitch->getCurrentValue() >= .5f; }
+
 protected:
     te::AutomatableParameter* addKnob(const juce::String& id, const juce::String& name, juce::NormalisableRange<float>,
                                       float defaultValue, std::function<juce::String(float)> text, const juce::String& row);
@@ -209,6 +211,7 @@ protected:
 private:
     bool resting = false;
     static inline const juce::Identifier presetNameProperty { "presetName" }, presetFactoryProperty { "presetFactory" };
+    te::AutomatableParameter* pedalSwitch = nullptr;
     std::vector<Control> controls;
     bool controlsDetached = false;
     std::atomic<double> tempoBpm { 120.0 };

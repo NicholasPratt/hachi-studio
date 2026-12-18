@@ -780,7 +780,7 @@ void MixerPanel::paint(juce::Graphics& g)
 
 void MixerPanel::resized()
 {
-    auto r = getLocalBounds().withTrimmedTop(kTopGap);
+    auto r = getLocalBounds().withTrimmedTop(kTopGap).withTrimmedRight(12);
     const int outputWidth = juce::jmin(124, r.getWidth() / (kNumTracks + AudioEngine::kStereoBusCount + 2));
     loudness.setBounds(r.removeFromRight(juce::jmin(140, outputWidth + 16)));
     master.setBounds(r.removeFromRight(outputWidth));

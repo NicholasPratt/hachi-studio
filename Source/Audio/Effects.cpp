@@ -64,6 +64,8 @@ namespace
 //==============================================================================
 EffectPlugin::EffectPlugin(te::PluginCreationInfo info) : te::Plugin(info)
 {
+    if (state.hasProperty("hachiPedalSlot"))
+        pedalSwitch = addToggle("pedalOn", "On / Off", true, "Pedalboard");
     if (auto* tempo = edit.tempoSequence.getTempo(0))
         setTempo(tempo->getBpm());
 }
@@ -338,6 +340,7 @@ void GateEffect::reset()
 
 void GateEffect::applyToBuffer(const te::PluginRenderContext& fc)
 {
+    if (restingAtZeroMix(pedalOn() ? 1.f : 0.f)) return;
     if (fc.destBuffer == nullptr || fc.bufferNumSamples == 0)
         return;
     juce::ScopedNoDenormals noDenormals;
@@ -580,7 +583,7 @@ void DelayEffect::reset()
 void DelayEffect::applyToBuffer(const te::PluginRenderContext& fc)
 {
     if (fc.destBuffer == nullptr || fc.bufferNumSamples == 0 || buffer.getNumSamples() == 0
-        || restingAtZeroMix(mix->getCurrentValue()))
+        || restingAtZeroMix(pedalOn() ? mix->getCurrentValue() : 0.f))
         return;
     juce::ScopedNoDenormals noDenormals;
 
@@ -798,7 +801,7 @@ void EnvelopeFilter::applyToBuffer(const te::PluginRenderContext& fc)
 {
     if (!fc.destBuffer || fc.bufferNumSamples <= 0 || fc.destBuffer->getNumChannels() == 0)
         return;
-    if (restingAtZeroMix(mix->getCurrentValue()))
+    if (restingAtZeroMix(pedalOn() ? mix->getCurrentValue() : 0.f))
     {
         meter.store(0);
         return;

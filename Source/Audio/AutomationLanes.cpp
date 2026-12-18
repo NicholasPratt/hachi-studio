@@ -214,6 +214,10 @@ void AudioEngine::setLane(int track, int lane, const juce::String& key)
         if (replaced->hasAutomationPoints())
             Automation::clear(*replaced, &um);
     t->state.setProperty(laneProperty(lane), key, &um);
+    // Refresh preset-owned curves when an individual control takes over or returns.
+    if (auto* first = Pedalboard::pedals(*this, track)[0])
+        if (auto* selector = Pedalboard::parameter(*first, "boardPreset"); selector && selector->hasAutomationPoints())
+            Pedalboard::syncAutomation(*selector, &um);
     um.beginNewTransaction();
 }
 
@@ -259,8 +263,14 @@ void AudioEngine::adoptAutomation(int track)
     if (t == nullptr)
         return;
     int firstAdopted = -1;
+    auto* first = Pedalboard::pedals(*this, track)[0];
+    auto* selector = first ? Pedalboard::parameter(*first, "boardPreset") : nullptr;
     for (auto& target : getAutomationTargets(track))
     {
+        // The preset's generated curves are already represented by its single lane.
+        if (selector && selector->hasAutomationPoints() && target.param != selector
+            && target.param->getPlugin() && Pedalboard::owns(*target.param->getPlugin()))
+            continue;
         if (!target.param->hasAutomationPoints() || findLane(track, target.key) >= 0)
             continue;
         for (int lane = 0; lane < kAutomationLanes; ++lane)

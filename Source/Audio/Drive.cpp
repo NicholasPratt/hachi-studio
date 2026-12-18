@@ -243,7 +243,7 @@ void DriveEffect::applyToBuffer(const te::PluginRenderContext& fc)
     const float gain = juce::Decibels::decibelsToGain(driveDb);
     const float bi = bias->getCurrentValue();
     const float out = juce::Decibels::decibelsToGain(level->getCurrentValue());
-    const float wet = mix->getCurrentValue(), dryGain = 1.0f - wet;
+    const float wet = pedalOn() ? mix->getCurrentValue() : 0.f, dryGain = 1.0f - wet;
     const int cabType = juce::jlimit((int) NoCab, (int) ImpulseResponse + CabinetSim::numFactoryCabs(), choiceOf(*cab));
     if (cabType == ImpulseResponse)
         submitPendingImpulse(sampleRate);
@@ -626,6 +626,7 @@ void CabinetEffect::reset() { cabinet.reset(); }
 
 void CabinetEffect::applyToBuffer(const te::PluginRenderContext& fc)
 {
+    if (restingAtZeroMix(pedalOn() ? 1.f : 0.f)) return;
     if (fc.destBuffer == nullptr || fc.bufferNumSamples == 0)
         return;
     const int type = driveCabFor(choiceOf(*cab));

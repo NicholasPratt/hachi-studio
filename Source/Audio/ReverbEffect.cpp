@@ -255,7 +255,7 @@ void ReverbEffect::applySettings()
 void ReverbEffect::applyToBuffer(const te::PluginRenderContext& fc)
 {
     if (fc.destBuffer == nullptr || fc.bufferNumSamples == 0 || cloud->tail.getNumSamples() == 0
-        || restingAtZeroMix(mix->getCurrentValue()))
+        || restingAtZeroMix(pedalOn() ? mix->getCurrentValue() : 0.f))
         return;
     juce::ScopedNoDenormals noDenormals;
     auto& e = *cloud;

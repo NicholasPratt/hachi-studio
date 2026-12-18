@@ -168,6 +168,7 @@ double EqEffect::responseDb(double hz) const
 
 void EqEffect::applyToBuffer(const te::PluginRenderContext& fc)
 {
+    if (restingAtZeroMix(pedalOn() ? 1.f : 0.f)) return;
     if (fc.destBuffer == nullptr || fc.bufferNumSamples == 0)
         return;
     juce::ScopedNoDenormals noDenormals;

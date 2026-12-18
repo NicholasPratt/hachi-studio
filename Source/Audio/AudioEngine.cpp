@@ -1600,8 +1600,25 @@ std::vector<AudioEngine::AutomationTarget> AudioEngine::getAutomationTargets(int
     add(s.eq->midGain1.get(), "EQ Gain", "Mixer");
     add(s.eq->midQ1.get(), "EQ Q", "Mixer");
     if (Pedalboard::kind(*this, track) != Pedalboard::Kind::None)
-        if (auto* filter = Pedalboard::pedals(*this, track)[0])
+    {
+        const auto pedals = Pedalboard::pedals(*this, track);
+        if (auto* filter = pedals[0])
             add(Pedalboard::parameter(*filter, "boardPreset"), "Preset", "Pedalboard");
+        auto addStage = [&](EffectPlugin* stage, const juce::String& name)
+        {
+            if (stage)
+                for (const auto& control : stage->getControls())
+                    if (control.param->paramID != "boardPreset")
+                        add(control.param, control.param->getParameterName(), name);
+        };
+        addStage(Pedalboard::gate(*this, track), "Noise Gate");
+        const char* names[] = { "QUACK", "SQUEEZE", "VOLT", "TIDAL", "ORBIT",
+                                Pedalboard::kind(*this, track) == Pedalboard::Kind::Bass ? "BRICK" : "HALL" };
+        for (size_t i = 0; i < pedals.size(); ++i)
+            addStage(pedals[i], names[i]);
+        addStage(Pedalboard::cabinet(*this, track), "Cabinet");
+        addStage(Pedalboard::mixEq(*this, track), "Mix EQ");
+    }
 
     std::vector<te::Plugin*> plugins;
     if (auto* instrument = getInstrument(track))

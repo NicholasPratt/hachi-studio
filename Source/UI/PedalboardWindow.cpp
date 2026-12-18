@@ -2,6 +2,7 @@
 #include "../Audio/Pedalboard.h"
 #include "../Audio/Drive.h"
 #include "Theme.h"
+#include "AutomationMenus.h"
 
 namespace
 {
@@ -29,7 +30,20 @@ namespace
     // The gate strip sits between the title row and the pedals.
     constexpr int gateTop = 56, pedalTop = 130;
 
-    class Dial final : public juce::Slider
+    template<class Base>
+    struct LaneControl : Base
+    {
+        std::function<void()> showLanes;
+        void mouseDown(const juce::MouseEvent& e) override
+        {
+            if (e.mods.isPopupMenu() && showLanes)
+                showLanes();
+            else
+                Base::mouseDown(e);
+        }
+    };
+
+    class Dial final : public LaneControl<juce::Slider>
     {
     public:
         Dial()
@@ -85,6 +99,20 @@ namespace
             };
             patches.setTooltip("Load the full rig. With preset automation, change the sound from the playhead.");
             addAndMakeVisible(patches);
+            patches.showLanes = [this] { showLanes(get(0), "boardPreset"); };
+            for (auto* button : { &previousPreset, &nextPreset })
+            {
+                const int step = button == &nextPreset ? 1 : -1;
+                button->setTooltip(step > 0 ? "Next preset" : "Previous preset");
+                button->setTitle(button->getTooltip());
+                button->onClick = [this, step]
+                {
+                    const int n = patches.getNumItems();
+                    if (n > 0)
+                        patches.setSelectedItemIndex((patches.getSelectedItemIndex() + n + step) % n, juce::sendNotificationSync);
+                };
+                addAndMakeVisible(*button);
+            }
             for (int i = 0; i < count; ++i)
             {
                 const auto& face = faceFor(i);
@@ -92,12 +120,13 @@ namespace
                 pedal.setTitle(juce::String(face.name) + " bypass");
                 pedal.setTooltip("Switch this pedal on or off");
                 pedal.setAlpha(0.f);
+                pedal.showLanes = [this, i] { showLanes(get(i), "pedalOn"); };
                 pedal.onClick = [this, i]
                 {
                     if (auto* effect = get(i))
                     {
                         project.getEdit().getUndoManager().beginNewTransaction("Switch pedal");
-                        effect->setEnabled(!effect->isEnabled());
+                        toggle(*effect);
                         project.markDirty();
                         refresh();
                     }
@@ -117,6 +146,7 @@ namespace
                             box.setTitle(juce::String(face.name) + " " + choice->getParameterName());
                             box.setTooltip("Swap the pedal's " + choice->getParameterName().toLowerCase());
                             box.setJustificationType(juce::Justification::centred);
+                            box.showLanes = [this, i] { showLanes(get(i), faceFor(i).type); };
                             box.onChange = [this, i, &box]
                             {
                                 if (auto* target = get(i))
@@ -146,12 +176,13 @@ namespace
             gateSwitch.setTitle("Noise gate on");
             gateSwitch.setTooltip("Switch the noise gate on or off");
             gateSwitch.setAlpha(0.f);
+            gateSwitch.showLanes = [this] { showLanes(noiseGate(), "pedalOn"); };
             gateSwitch.onClick = [this]
             {
                 if (auto* effect = noiseGate())
                 {
                     project.getEdit().getUndoManager().beginNewTransaction("Switch noise gate");
-                    effect->setEnabled(!effect->isEnabled());
+                    toggle(*effect);
                     project.markDirty();
                     refresh();
                 }
@@ -162,6 +193,7 @@ namespace
                 cabs.addItem(cabNames[i], i + 1);
             cabs.setTitle("Cabinet");
             cabs.setTooltip("The speaker cabinet at the end of the chain, after the reverb");
+            cabs.showLanes = [this] { showLanes(speakerCabinet(), "cab"); };
             cabs.onChange = [this]
             {
                 if (auto* effect = speakerCabinet())
@@ -176,12 +208,13 @@ namespace
             addAndMakeVisible(cabs);
             eqSwitch.setClickingTogglesState(false);
             eqSwitch.setTooltip("The preset's mix EQ, after the cabinet: how an engineer would finish this sound");
+            eqSwitch.showLanes = [this] { showLanes(board(), "pedalOn"); };
             eqSwitch.onClick = [this]
             {
                 if (auto* eq = board()) 
                 {
                     project.getEdit().getUndoManager().beginNewTransaction("Switch mix EQ");
-                    eq->setEnabled(!eq->isEnabled());
+                    toggle(*eq);
                     project.markDirty();
                     refresh();
                 }
@@ -213,7 +246,9 @@ namespace
 
         void resized() override
         {
-            patches.setBounds(320, 15, 250, 30);
+            previousPreset.setBounds(250, 15, 30, 30);
+            patches.setBounds(285, 15, 250, 30);
+            nextPreset.setBounds(540, 15, 30, 30);
             eqSwitch.setBounds(582, 15, 104, 30);
             eqEdit.setBounds(692, 15, 76, 30);
             eqOutput.setBounds(eqOutputX, 8, 44, 44);
@@ -238,7 +273,7 @@ namespace
             g.setFont(Theme::font(20, true));
             g.drawText(type == Kind::Bass ? "BASS GUITAR" : "GUITAR", 20, 10, 180, 38, juce::Justification::centredLeft);
             g.setFont(Theme::font(13, true));
-            g.drawText("PRESET", 224, 15, 84, 30, juce::Justification::centredRight);
+            g.drawText("PRESET", 160, 15, 80, 30, juce::Justification::centredRight);
             if (automated)
             {
                 g.setFont(Theme::font(11, true));
@@ -248,7 +283,7 @@ namespace
             if (auto* eq = board(); eq != nullptr && eqOutput.isVisible())
                 if (auto* param = parameter(*eq, "output"))
                 {
-                    g.setColour(cream.withAlpha(eq->isEnabled() ? 1.f : .5f));
+                    g.setColour(cream.withAlpha(eq->pedalOn() ? 1.f : .5f));
                     g.setFont(Theme::font(11, true));
                     g.drawText("OUTPUT", eqOutputX + 48, 14, 60, 15, juce::Justification::centredLeft);
                     g.setFont(Theme::font(11));
@@ -281,14 +316,48 @@ namespace
         juce::Rectangle<int> gateArea() const { return { 13, gateTop, 936, 60 }; }
         int gateDialX(int j) const { return gateArea().getX() + 250 + j * 150; }
 
+        void showLanes(EffectPlugin* stage, const char* id)
+        {
+            if (auto* param = stage ? parameter(*stage, id) : nullptr)
+                AutomationMenus::showForControl(engine, project, *param);
+        }
+
+        static bool canToggle(EffectPlugin* stage)
+        {
+            auto* on = stage ? parameter(*stage, "pedalOn") : nullptr;
+            return on && !on->hasAutomationPoints();
+        }
+
+        static void toggle(EffectPlugin& stage)
+        {
+            if (canToggle(&stage))
+                parameter(stage, "pedalOn")->setParameter(stage.pedalOn() ? 0.f : 1.f, juce::sendNotification);
+        }
+
         void connect(Dial& dial, std::function<te::AutomatableParameter*()> resolve, const char* gesture)
         {
             auto* param = resolve();
             if (!param) return;
             const auto& range = param->valueRange;
-            dial.setNormalisableRange({ range.start, range.end, range.interval, range.skew });
+            juce::NormalisableRange<double> dialRange { range.start, range.end, range.interval, range.skew };
+            if (param->paramID == "mix")
+            {
+                // (9^position - 1) / 8 gives 0% at minimum, 25% at noon and 100% at maximum.
+                dialRange = juce::NormalisableRange<double> {
+                    range.start, range.end,
+                    [](double lo, double hi, double pos) { return lo + (hi - lo) * std::expm1(pos * std::log(9.0)) / 8.0; },
+                    [](double lo, double hi, double value) { return std::log1p(8.0 * (value - lo) / (hi - lo)) / std::log(9.0); }
+                };
+                dialRange.interval = range.interval;
+            }
+            dial.setNormalisableRange(dialRange);
             dial.setTitle(param->getParameterName());
             dial.setTooltip(param->getParameterName());
+            dial.showLanes = [this, resolve]
+            {
+                if (auto* control = resolve())
+                    AutomationMenus::showForControl(engine, project, *control);
+            };
             dial.onDragStart = [this, resolve, gesture]
             {
                 if (auto* control = resolve())
@@ -342,7 +411,7 @@ namespace
             {
                 auto* pedal = chain[(size_t) i];
                 if (!pedal) continue;
-                switches[(size_t) i].setEnabled(!automated);
+                switches[(size_t) i].setEnabled(canToggle(pedal));
                 for (int j = 0; j < 4; ++j)
                 {
                     auto& dial = knobs[(size_t) (4 * i + j)];
@@ -364,13 +433,14 @@ namespace
                             sync(gateKnobs[j], *param);
             if (auto* eq = board())
             {
-                eqSwitch.setButtonText(eq->isEnabled() ? "Mix EQ: On" : "Mix EQ: Off");
-                eqSwitch.setToggleState(eq->isEnabled(), juce::dontSendNotification);
+                eqSwitch.setButtonText(eq->pedalOn() ? "Mix EQ: On" : "Mix EQ: Off");
+                eqSwitch.setToggleState(eq->pedalOn(), juce::dontSendNotification);
             }
             if (auto* eq = board())
                 if (auto* param = parameter(*eq, "output"))
                     sync(eqOutput, *param);
-            eqSwitch.setEnabled(board() != nullptr);
+            eqSwitch.setEnabled(canToggle(board()));
+            gateSwitch.setEnabled(canToggle(noiseGate()));
             eqEdit.setEnabled(board() != nullptr);
             auto* cabChoice = speakerCabinet() ? parameter(*speakerCabinet(), "cab") : nullptr;
             cabs.setEnabled(cabChoice && !cabChoice->hasAutomationPoints());
@@ -410,7 +480,7 @@ namespace
             g.drawText("NOISE GATE", (int) x + 20, gateTop, 130, 60, juce::Justification::centredLeft);
 
             // The power switch: the lamp shows on/off, the button over it toggles.
-            const bool on = effect.isEnabled();
+            const bool on = effect.pedalOn();
             drawLamp(g, { x + 168, mid }, on, juce::Colour(0xffff6c39));
             g.setColour(cream.withAlpha(on ? 1.f : .6f));
             g.setFont(Theme::font(11, true));
@@ -498,10 +568,7 @@ namespace
                 g.setFont(Theme::font(11, true));
                 g.drawText(effect.getName().toUpperCase(), 2, 240, 144, 17, juce::Justification::centred);
             }
-            bool lit = effect.isEnabled();
-            if (automated && (i == 0 || i == 3 || i == 4 || (i == 5 && type == Kind::Guitar)))
-                if (auto* wet = parameter(effect, "mix"))
-                    lit = wet->getCurrentValue() > .001f;
+            const bool lit = effect.pedalOn();
             const juce::Colour led(0xffff6c39);
             g.setColour(ink);
             g.fillEllipse(67.f, 262.f, 14.f, 14.f);
@@ -528,14 +595,15 @@ namespace
         Kind type;
         juce::ValueTree identity;
         bool automated = false;
-        juce::ComboBox patches;
+        juce::TextButton previousPreset { "-" }, nextPreset { "+" };
+        LaneControl<juce::ComboBox> patches;
         std::array<Dial, count * 4> knobs;
-        std::array<juce::TextButton, count> switches;
-        std::array<juce::ComboBox, count> types;
+        std::array<LaneControl<juce::TextButton>, count> switches;
+        std::array<LaneControl<juce::ComboBox>, count> types;
         std::array<Dial, 2> gateKnobs;
-        juce::TextButton gateSwitch;
-        juce::ComboBox cabs;
-        juce::TextButton eqSwitch, eqEdit;
+        LaneControl<juce::TextButton> gateSwitch, eqSwitch;
+        LaneControl<juce::ComboBox> cabs;
+        juce::TextButton eqEdit;
         Dial eqOutput;   // the mix EQ's output level, beside its buttons
         static constexpr int eqOutputX = 778;
     };

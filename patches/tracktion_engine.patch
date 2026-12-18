@@ -116,7 +116,7 @@ index b10abc63619..6f8fded0d5f 100644
      //==============================================================================
      juce::ValueTree state;          /** The state of this instance. */
 diff --git a/modules/tracktion_engine/playback/devices/tracktion_MidiInputDevice.cpp b/modules/tracktion_engine/playback/devices/tracktion_MidiInputDevice.cpp
-index 912a57e5417..fb840518546 100644
+index 912a57e5417..ec0d0a78dc8 100644
 --- a/modules/tracktion_engine/playback/devices/tracktion_MidiInputDevice.cpp
 +++ b/modules/tracktion_engine/playback/devices/tracktion_MidiInputDevice.cpp
 @@ -265,7 +265,10 @@ struct RetrospectiveMidiBuffer
@@ -206,6 +206,21 @@ index 912a57e5417..fb840518546 100644
 +                    continue;
                  clip->setOffset (TimeDuration::fromSeconds (offset));
                  clips.add (clip);
+
+@@ -1597,8 +1618,12 @@ bool MidiInputDevice::handleIncomingMessage (juce::MidiMessage& m)
+             return false;
+     }
+
+-    if (m.getTimeStamp() == 0 || (! engine.getEngineBehaviour().isMidiDriverUsedForIncommingMessageTiming()))
+-        m.setTimeStamp (juce::Time::getMillisecondCounterHiRes() * 0.001);
++    const auto now = juce::Time::getMillisecondCounterHiRes() * 0.001;
++    // Bluetooth MIDI packets can arrive with timestamps outside the host clock domain.
++    // Preserve normal driver timing, including the spacing within a buffered batch.
++    const bool plausible = std::abs (m.getTimeStamp() - now) <= 0.250;
++    if (! plausible || m.getTimeStamp() == 0 || ! engine.getEngineBehaviour().isMidiDriverUsedForIncommingMessageTiming())
++        m.setTimeStamp (now);
+
+     m.addToTimeStamp (adjustSecs);
 
 diff --git a/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp b/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp
 index 55cefedd947..4baa02e8e63 100644

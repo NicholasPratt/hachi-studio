@@ -67,6 +67,7 @@ void CompressorEffect::reset()
 
 void CompressorEffect::applyToBuffer(const te::PluginRenderContext& fc)
 {
+    if (restingAtZeroMix(pedalOn() ? 1.f : 0.f)) return;
     if (fc.destBuffer == nullptr || fc.bufferNumSamples == 0)
         return;
     juce::ScopedNoDenormals noDenormals;
@@ -257,7 +258,7 @@ LimiterEffect::~LimiterEffect() { notifyListenersOfDeletion(); }
 void LimiterEffect::initialise(const te::PluginInitialisationInfo& info)
 {
     lookahead = juce::jmax(1, (int) std::round(kLookaheadSeconds * info.sampleRate));
-    delay.setSize(2, lookahead);
+    delay.setSize(3, lookahead);   // stereo dry samples plus their input gain
     wanted.assign((size_t) lookahead + 2, 1.0f);
     minQueue.assign((size_t) lookahead + 2, 0LL);
     smoothing.assign((size_t) juce::jmax(1, lookahead - peakDelay), 1.0f);
@@ -303,6 +304,7 @@ void LimiterEffect::applyToBuffer(const te::PluginRenderContext& fc)
     const int channels = juce::jmin(2, b.getNumChannels());
 
     const float inputGain = juce::Decibels::decibelsToGain(gain->getCurrentValue());
+    const bool active = pedalOn();
     const float limit = juce::Decibels::decibelsToGain(ceiling->getCurrentValue());
     const float releaseCoef = coefficient(release->getCurrentValue(), sampleRate);
     const bool interSample = isOn(*truePeak);
@@ -316,8 +318,8 @@ void LimiterEffect::applyToBuffer(const te::PluginRenderContext& fc)
         float peak = 0.0f;
         for (int ch = 0; ch < channels; ++ch)
         {
-            const float x = b.getSample(ch, fc.bufferStartSample + i) * inputGain;
-            in[ch] = x;
+            in[ch] = b.getSample(ch, fc.bufferStartSample + i);
+            const float x = in[ch] * inputGain;
             peak = juce::jmax(peak, std::abs(x));
             auto& h = history[ch];
             h[peakPosition] = h[peakPosition + peakTaps] = x;
@@ -358,12 +360,15 @@ void LimiterEffect::applyToBuffer(const te::PluginRenderContext& fc)
         const float g = (float) (smoothSum / (double) smoothing.size());
         lowest = juce::jmin(lowest, g);
 
+        // Bypass retains the limiter's lookahead latency and unamplified signal.
+        const float delayedGain = delay.getSample(2, pos);
+        delay.setSample(2, pos, inputGain);
         for (int ch = 0; ch < channels; ++ch)
         {
             float* d = delay.getWritePointer(ch);
-            const float out = d[pos] * g;
+            const float out = active ? juce::jlimit(-limit, limit, d[pos] * delayedGain * g) : d[pos];
             d[pos] = in[ch];
-            b.setSample(ch, fc.bufferStartSample + i, juce::jlimit(-limit, limit, out));
+            b.setSample(ch, fc.bufferStartSample + i, out);
         }
         if (++pos >= lookahead)
             pos = 0;

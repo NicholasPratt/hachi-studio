@@ -1961,7 +1961,15 @@ public:
     void runTest() override
     {
         AudioEngine engine;
-        juce::MessageManager::getInstance()->runDispatchLoopUntil(300);   // Tracktion's device scan makes the inputs
+        auto& devices = engine.getTracktion().getDeviceManager();
+        auto& io = devices.getHostedAudioDeviceInterface();
+        te::HostedAudioDeviceInterface::Parameters audioSettings;
+        audioSettings.sampleRate = 48000;
+        audioSettings.blockSize = 128;
+        audioSettings.useMidiDevices = true;
+        io.initialise(audioSettings);
+        io.prepareToPlay(audioSettings.sampleRate, audioSettings.blockSize);
+        devices.dispatchPendingUpdates();
         Project project(engine);
         const int t = 2;
 
@@ -1992,6 +2000,47 @@ public:
 
         engine.setMidiRouting(t, {});
         expect(input->isChannelAllowed(4), "any channel again");
+       #if JUCE_MAC
+        beginTest("Notes played during a take survive out-of-range CoreMIDI timestamps");
+        engine.getTrack(t).armed = true;
+        engine.countInOn = false;
+        engine.syncNow();
+        const auto dir = juce::File::createTempFile("hachi-midi-timing");
+        juce::String error;
+        if (engine.record(dir, error))
+        {
+            juce::AudioBuffer<float> audio(2, audioSettings.blockSize);
+            juce::MidiBuffer midi;
+            const auto advance = [&]
+            {
+                for (int i = 0; i < 48; ++i)
+                {
+                    audio.clear();
+                    io.processBlock(audio, midi);
+                }
+            };
+            advance();
+            const auto badTime = juce::Time::getMillisecondCounterHiRes() * 0.001 + 60.0;
+            for (int pitch : { 60, 64, 67 })
+            {
+                input->handleIncomingMidiMessage(juce::MidiMessage::noteOn(1, pitch, (juce::uint8) 100).withTimeStamp(badTime), input->getMPESourceID());
+                advance();
+                input->handleIncomingMidiMessage(juce::MidiMessage::noteOff(1, pitch).withTimeStamp(badTime + 0.1), input->getMPESourceID());
+                advance();
+            }
+            engine.stop();
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(120);
+            juce::Array<int> pitches;
+            for (auto* clip : engine.getAudioTrack(t)->getClips())
+                if (auto* take = dynamic_cast<te::MidiClip*>(clip))
+                    for (auto* note : take->getSequence().getNotes())
+                        pitches.add(note->getNoteNumber());
+            expect(pitches == juce::Array<int> { 60, 64, 67 }, "all three notes in order");
+        }
+        else
+            expect(false, error);
+        dir.deleteRecursively();
+       #endif
     }
 };
 
@@ -8547,6 +8596,53 @@ public:
                                       type == Kind::Bass ? 24.f : 36.f, .01f);
         }
 
+        beginTest("Individual pedal lanes override the preset and use smart states");
+        auto bass = pedals(engine, 0);
+        auto* on = parameter(*bass[2], "pedalOn");
+        auto* tone = parameter(*bass[2], "tone");
+        auto* model = parameter(*bass[2], "model");
+        if (!on || !tone || !model) { expect(false, "Drive controls missing"); return; }
+        expect(Automation::shapeOf(*on).toggle);
+        expect(Automation::shapeOf(*model).states);
+        expect(!Automation::shapeOf(*tone).states);
+        for (auto* pedal : bass)
+            for (const auto& control : pedal->getControls())
+                expect(engine.findAutomationTarget(0, AudioEngine::parameterKey(*control.param)) == control.param);
+        engine.setLane(0, 1, AudioEngine::parameterKey(*on));
+        engine.setLane(0, 2, AudioEngine::parameterKey(*tone));
+        auto* undo = &project.getEdit().getUndoManager();
+        Automation::writeBlocks(*on, { { 0, 0 }, { 1, 1 } }, undo);
+        tone->getCurve().clear(undo);
+        tone->getCurve().addPoint(te::TimePosition(), .37f, 0.f, undo);
+        syncAutomation(*engine.getLaneTarget(0, 0), undo);
+        expectEquals((int) Automation::blocks(*on).size(), 2);
+        expectWithinAbsoluteError(tone->getCurve().getPointValue(0), .37f, .001f);
+        on->updateStream();
+        on->updateFromAutomationSources(te::TimePosition::fromSeconds(.5));
+        expect(!bass[2]->pedalOn(), "VOLT is bypassed before the switch");
+        on->updateFromAutomationSources(te::TimePosition::fromSeconds(1.5));
+        expect(bass[2]->pedalOn(), "VOLT is active after the switch");
+
+        beginTest("A bypassed bass limiter passes dry audio with its lookahead intact");
+        {
+            juce::ValueTree state(te::IDs::PLUGIN);
+            state.setProperty(te::IDs::type, LimiterEffect::xmlTypeName, nullptr);
+            state.setProperty("hachiPedalSlot", 5, nullptr);
+            auto plugin = project.getEdit().getPluginCache().createNewPlugin(state);
+            auto* limiter = dynamic_cast<LimiterEffect*>(plugin.get());
+            if (!limiter) { expect(false, "Missing limiter"); return; }
+            limiter->baseClassInitialise({ te::TimePosition(), EffectTests::kRate, 512 });
+            EffectTests::set(limiter->gain, 12.f);
+            EffectTests::set(parameter(*limiter, "pedalOn"), 0.f);
+            juce::AudioBuffer<float> audio(2, 4096);
+            audio.clear();
+            audio.setSample(0, 0, .5f);
+            EffectTests::render(*limiter, audio);
+            const int latency = juce::roundToInt(limiter->getLatencySeconds() * EffectTests::kRate);
+            expectWithinAbsoluteError(audio.getSample(0, latency), .5f, .0001f);
+            limiter->baseClassDeinitialise();
+        }
+
         beginTest("Preset automation survives reopening and clears with its lane");
         auto dir = juce::File::createTempFile("hachi-rig");
         expect(project.saveAs(dir, error), error);
@@ -8562,9 +8658,18 @@ public:
             expectEquals(drive->getCurve().getNumPoints(), 3);
             engine.setLane(0, 0, {});
             expectEquals(drive->getCurve().getNumPoints(), 0);
+            auto* restored = parameter(*pedals(engine, 0)[2], "pedalOn");
+            expect(restored && engine.getLaneTarget(0, 1) == restored);
+            if (restored)
+            {
+                expectWithinAbsoluteError(restored->getCurve().getValueAt(te::TimePosition(), 1), 0.f, .001f);
+                expectWithinAbsoluteError(restored->getCurve().getValueAt(te::TimePosition::fromSeconds(2), 0), 1.f, .001f);
+            }
+            expect(engine.getLaneTarget(0, 3) == nullptr);
         }
         expect(gate(engine, 0) != nullptr, "The gate survives reopening");
         expect(configure(engine, 0, Kind::None));
+        expect(engine.getLaneKey(0, 1).isEmpty() && engine.getLaneKey(0, 2).isEmpty());
         expectEquals((int) engine.getInserts(0).size(), 1);
         for (auto* plugin : engine.getAudioTrack(0)->pluginList)
             expect(!owns(*plugin), "Removing the board removes its gate");
