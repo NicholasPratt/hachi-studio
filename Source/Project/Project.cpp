@@ -1,4 +1,5 @@
 #include "Project.h"
+#include "../Audio/NoteDetect.h"
 #include "DrumClip.h"
 #include "LegacyNames.h"
 #include "../Audio/DrumSampler.h"
@@ -1954,6 +1955,58 @@ bool Project::canPlaceMidiRegion(int track, te::TimeRange range, bool allowEmpty
         if (clip->getPosition().time.overlaps(range))
             return false;
     return true;
+}
+
+te::MidiClip* Project::transcribe(juce::int64 source, int track, bool poly, juce::String& error)
+{
+    error = "Choose a free MIDI region or an empty track.";
+    const auto* found = getArrangement().findClip(source);
+    if (!found || found->midi)
+        return nullptr;
+    const Clip audio = *found;
+    const te::TimeRange range(engine.toTime(audio.start), engine.toTime(audio.end()));
+    if (!canPlaceMidiRegion(track, range, true))
+        return nullptr;
+
+    const double rate = engine.getSampleRate();
+    auto& formats = engine.getTracktion().getAudioFileFormatManager().readFormatManager;
+    std::vector<NoteDetect::Note> notes;
+    background("Detecting MIDI notes...", [&]
+    {
+        std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(audio.file));
+        if (reader)
+            notes = NoteDetect::analyse(*reader, std::llround((double) audio.sourceOffset * reader->sampleRate / rate),
+                                        (double) audio.length / rate, poly);
+    });
+    if (notes.empty())
+    {
+        error = "No clear notes found. Check the source file and try an isolated instrument.";
+        return nullptr;
+    }
+    if (!canPlaceMidiRegion(track, range, true))
+        return nullptr;
+
+    auto& undo = edit->getUndoManager();
+    undo.beginNewTransaction("Audio to MIDI");
+    auto clip = engine.getSequenceTrack(track)->insertMIDIClip(audio.file.getFileNameWithoutExtension(), range, nullptr);
+    if (!clip)
+        return nullptr;
+    if (engine.isExternalTrack(track))
+        clip->setMidiChannel(te::MidiChannel::fromChannelOrZero(engine.getExternalChannel(track)));
+    const auto& tempo = edit->tempoSequence;
+    const auto origin = tempo.toBeats(range.getStart());
+    for (auto& note : notes)
+    {
+        const auto start = tempo.toBeats(range.getStart() + te::TimeDuration::fromSeconds(note.start));
+        const auto end = tempo.toBeats(range.getStart() + te::TimeDuration::fromSeconds(note.end));
+        clip->getSequence().addNote(note.pitch, te::BeatPosition() + (start - origin), end - start, note.velocity, 0, &undo);
+    }
+    if (!engine.isTrackMidi(track))
+        engine.setTrackMidi(track, true);
+    undo.beginNewTransaction();
+    rebuild();
+    error.clear();
+    return clip.get();
 }
 
 te::MidiClip* Project::placeChord(int track, te::TimeRange range, const juce::String& symbol, bool allowConversion)

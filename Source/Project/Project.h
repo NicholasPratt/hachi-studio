@@ -165,6 +165,7 @@ public:
     juce::int64 songNotesEnd() const;
     te::BeatDuration chordDuration(te::BeatPosition source) const;
     bool canPlaceChord(int track, te::TimeRange) const;
+    te::MidiClip* transcribe(juce::int64 source, int track, bool poly, juce::String& error);
     te::MidiClip* placeChord(int track, te::TimeRange, const juce::String& symbol, bool allowConversion);
 
     // Files

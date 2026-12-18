@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ArrangeView.h"
+#include "../Audio/MonitorBuffer.h"
 #include "MixerPanel.h"
 #include "MiniMixer.h"
 #include "PianoRoll.h"
@@ -140,6 +141,7 @@ private:
     /** At startup: offers to open the recovery copy a crash or power cut left behind. */
     void offerRecovery();
 
+    MonitorBuffer monitorBuffer;
     AudioEngine engine { std::make_unique<PluginWindowBehaviour>() };
     Project project { engine };
     std::unique_ptr<SongLibrary> library;

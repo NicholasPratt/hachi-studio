@@ -1,4 +1,7 @@
+#include "../Source/Audio/NoteDetect.h"
+#include <FactoryKeySamples.h>
 #include "../Source/Audio/Pedalboard.h"
+#include "../Source/Audio/MonitorBuffer.h"
 #include "../Source/UI/PianoRoll.h"
 #include "../Source/Audio/Presets.h"
 #include "../Source/Audio/AutomationLanes.h"
@@ -8436,6 +8439,126 @@ public:
         AudioEngine engine;
         Project project(engine);
         juce::String error;
+        beginTest("Live monitoring uses supported smaller buffers for audio inputs only");
+        {
+            const juce::Array<int> sizes { 256, 32, 128, 64 };
+            expectEquals(MonitorBuffer::choose(512, 64, sizes), 64);
+            expectEquals(MonitorBuffer::choose(512, 32, sizes), 32);
+            expectEquals(MonitorBuffer::choose(32, 64, sizes), 32);
+            expectEquals(MonitorBuffer::choose(512, 0, sizes), 512);
+            expectEquals(MonitorBuffer::choose(512, 64, { 128, 256 }), 128);
+            TrackParams p;
+            p.monitor = (int) MonitorMode::Auto;
+            expect(!MonitorBuffer::listens(p));
+            p.armed = true;
+            expect(MonitorBuffer::listens(p));
+            p.monitor = (int) MonitorMode::On;
+            p.armed = false;
+            expect(MonitorBuffer::listens(p));
+            p.midi = true;
+            expect(!MonitorBuffer::listens(p));
+            p.midi = false;
+            p.inputType = (int) InputType::Mix;
+            expect(!MonitorBuffer::listens(p));
+        }
+
+        beginTest("Monitoring delay matches only the measured duplex setup");
+        {
+            const juce::StringArray results { "PASS Test Device 44100 Hz 32 frames 6.531 ms" };
+            juce::AudioDeviceManager::AudioDeviceSetup setup;
+            setup.inputDeviceName = setup.outputDeviceName = "Test Device";
+            setup.sampleRate = 44100;
+            setup.bufferSize = MonitorBuffer::defaultSize;
+            expectWithinAbsoluteError(MonitorBuffer::loopbackMs(results, setup), 6.531, 0.001);
+            setup.sampleRate = 48000;
+            expectEquals(MonitorBuffer::loopbackMs(results, setup), 0.0);
+            setup.sampleRate = 44100;
+            setup.bufferSize = 64;
+            expectEquals(MonitorBuffer::loopbackMs(results, setup), 0.0);
+            setup.bufferSize = 32;
+            setup.inputDeviceName = "Other Device";
+            expectEquals(MonitorBuffer::loopbackMs(results, setup), 0.0);
+        }
+
+        beginTest("Dropouts prompt once after stopping and ignore old or unavailable counters");
+        {
+            MonitorBuffer::DropoutWatch watch;
+            expect(!watch.poll(-1, true));
+            expect(!watch.poll(8, true));
+            expect(!watch.poll(0, true));
+            expect(!watch.poll(1, false));
+            expect(watch.poll(1, true));
+            expect(!watch.poll(2, true));
+        }
+
+        beginTest("Full guitar board passes the pick attack through all rigs at 44.1 and 48 kHz");
+        {
+            expect(configure(engine, 0, Kind::Guitar));
+            auto& transport = project.getEdit().getTransport();
+            transport.freePlaybackContext();
+            auto chain = pedals(engine, 0);
+            std::vector<EffectPlugin*> stages { gate(engine, 0) };
+            stages.insert(stages.end(), chain.begin(), chain.end());
+            stages.push_back(cabinet(engine, 0));
+            stages.push_back(mixEq(engine, 0));
+            for (double rate : { 44100., 48000. })
+            for (int block : { 32, 64 })
+            {
+                for (auto* stage : stages)
+                    stage->baseClassInitialise({ te::TimePosition(), rate, block });
+                int worst = 0;
+                std::vector<double> times;
+                const bool timing = std::getenv("HACHI_BOARD_TIMING") != nullptr;
+                const int frames = timing ? 8192 : 512;
+                const auto rigs = presets(Kind::Guitar);
+                for (int rig = 0; rig <= rigs.size(); ++rig)
+                {
+                    if (rig < rigs.size())
+                        expect(recall(engine, 0, rig));
+                    else
+                        for (auto* pedal : chain)
+                            parameter(*pedal, "pedalOn")->setParameter(0.f, juce::sendNotification);
+                    for (auto* stage : stages)
+                        stage->reset();
+                    juce::AudioBuffer<float> signal(2, frames);
+                    signal.clear();
+                    for (int i = 0; i < frames; ++i)
+                        for (int ch = 0; ch < 2; ++ch)
+                            signal.setSample(ch, i, 0.35f * std::cos(0.04f * (float) i));
+                    for (int s = 0; s < frames; s += block)
+                    {
+                        const te::TimeRange range(te::TimePosition::fromSeconds(s / rate), te::TimeDuration::fromSeconds(block / rate));
+                        te::PluginRenderContext fc(&signal, s, block, nullptr, 0., range, false, false, false, false);
+                        const auto start = timing ? juce::Time::getHighResolutionTicks() : 0;
+                        for (auto* stage : stages)
+                            stage->applyToBuffer(fc);
+                        if (timing)
+                            times.push_back(1000 * juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - start));
+                    }
+                    const float threshold = std::max(0.0001f, 0.05f * signal.getMagnitude(0, 512));
+                    int onset = 0;
+                    while (onset < 512 && std::abs(signal.getSample(0, onset)) < threshold)
+                        ++onset;
+                    worst = std::max(worst, onset);
+                    expect(onset < 96, juce::String(rig) + " onset " + juce::String(onset));
+                }
+                if (timing)
+                {
+                    std::sort(times.begin(), times.end());
+                    const double deadline = 1000. * block / rate;
+                    logMessage("Board p99 " + juce::String(times[times.size() * 99 / 100], 3)
+                               + " ms, over " + juce::String(deadline, 3) + " ms "
+                               + juce::String((int) (times.end() - std::lower_bound(times.begin(), times.end(), deadline)))
+                               + "/" + juce::String((int) times.size()));
+                }
+                logMessage(juce::String((int) rate) + " Hz Block " + juce::String(block) + " latest onset in samples " + juce::String(worst));
+                for (auto* stage : stages)
+                    stage->baseClassDeinitialise();
+            }
+            transport.ensureContextAllocated();
+            expect(configure(engine, 0, Kind::None));
+        }
+
         beginTest("Envelope filter follows stereo dynamics and has six standalone sounds");
         {
             EffectTests::Standalone<EnvelopeFilter> filter(project.getEdit());
@@ -9120,6 +9243,88 @@ public:
     void runTest() override
     {
         using ChordDetect::Beat;
+
+        beginTest("Audio to MIDI separates a triad, suppresses harmonics and preserves the source");
+        {
+            AudioEngine engine;
+            Project project(engine);
+            juce::TemporaryFile file(".wav");
+            constexpr int sr = 48000;
+            juce::AudioBuffer<float> signal(1, sr * 3);
+            signal.clear();
+            for (int i = 0; i < sr / 2; ++i)
+            {
+                const auto tone = [i](double hz) { return 0.2f * (float) std::sin(juce::MathConstants<double>::twoPi * i * hz / sr); };
+                signal.setSample(0, i, tone(220) + 0.7f * tone(440) + 0.4f * tone(660));
+                signal.setSample(0, sr + i, tone(261.63) + tone(329.63) + tone(392));
+                signal.setSample(0, 2 * sr + i, tone(220) + 0.8f * tone(261.63) + tone(329.63)
+                                              + 0.6f * tone(392) + 0.4f * tone(440));
+            }
+            std::unique_ptr<juce::OutputStream> stream = file.getFile().createOutputStream();
+            auto writer = juce::WavAudioFormat().createWriterFor(stream, juce::AudioFormatWriterOptions()
+                .withSampleRate(sr).withNumChannels(1).withBitsPerSample(24));
+            expect(writer && writer->writeFromAudioSampleBuffer(signal, 0, sr * 3));
+            writer.reset();
+            juce::String error;
+            if (!project.importAudio(file.getFile(), 0, 0, error))
+            {
+                expect(false, error);
+                return;
+            }
+            const auto id = project.getArrangement().tracks[0].front().id;
+            for (bool poly : { true, false })
+            {
+                auto* clip = project.transcribe(id, 1, poly, error);
+                expect(clip != nullptr, error);
+                if (!clip) continue;
+                std::multiset<int> pitches;
+                for (auto* n : clip->getSequence().getNotes())
+                    pitches.insert(n->getNoteNumber());
+                expect(pitches == (poly ? std::multiset<int>{57,57,60,60,64,64,67,67} : std::multiset<int>{57,57,60}));
+                expect(project.transcribe(id, 1, poly, error) == nullptr);
+                expect(project.undo());
+                expect(project.getArrangement().findClip(id) != nullptr);
+                expect(!engine.isTrackMidi(1));
+            }
+        }
+
+        beginTest("Poly detects a sampled upright piano minor third");
+        {
+            juce::FlacAudioFormat flac;
+            using namespace FactoryKeySamples;
+            auto load = [&](const char* bytes, int size)
+            {
+                return std::unique_ptr<juce::AudioFormatReader>(flac.createReaderFor(
+                    new juce::MemoryInputStream(bytes, (size_t) size, false), true));
+            };
+            auto c = load(upright_0_60_flac, upright_0_60_flacSize);
+            auto eb = load(upright_1_63_flac, upright_1_63_flacSize);
+            if (!c || !eb) { expect(false); return; }
+            const int length = (int) (c->sampleRate * 0.6);
+            juce::AudioBuffer<float> mix(1, length), other(1, length);
+            for (auto* buffer : { &mix, &other })
+            {
+                auto& reader = buffer == &mix ? c : eb;
+                reader->read(buffer, 0, length, 0, true, false);
+                buffer->applyGain(0.4f / std::max(0.001f, buffer->getMagnitude(0, length)));
+            }
+            mix.addFrom(0, 0, other, 0, 0, length);
+            juce::MemoryBlock data;
+            std::unique_ptr<juce::OutputStream> out = std::make_unique<juce::MemoryOutputStream>(data, false);
+            auto writer = flac.createWriterFor(out, juce::AudioFormatWriterOptions()
+                .withSampleRate(c->sampleRate).withNumChannels(1).withBitsPerSample(16));
+            expect(writer && writer->writeFromAudioSampleBuffer(mix, 0, length));
+            writer.reset();
+            auto reader = load((const char*) data.getData(), (int) data.getSize());
+            if (!reader) { expect(false); return; }
+            std::multiset<int> sustained;
+            for (auto note : NoteDetect::analyse(*reader, 0, 0.6, true))
+            {
+                expect(note.end - note.start > 0.5);
+                sustained.insert(note.pitch);
+            }
+            expect(sustained == std::multiset<int>{60, 63});
+        }
 
         beginTest("Each kind of chord is named, and the lane can play every name");
         {

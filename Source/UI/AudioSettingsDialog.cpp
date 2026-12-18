@@ -1,5 +1,6 @@
 #include "AudioSettingsDialog.h"
 #include "Theme.h"
+#include "../Audio/MonitorBuffer.h"
 
 AudioSettingsDialog::AudioSettingsDialog(AudioEngine& e) : engine(e)
 {
@@ -19,6 +20,26 @@ AudioSettingsDialog::AudioSettingsDialog(AudioEngine& e) : engine(e)
     performance.setFont(Theme::font(12.0f));
     performance.setColour(juce::Label::textColourId, Theme::text);
     addAndMakeVisible(performance);
+
+    monitorBuffer.addItem("Monitor buffer: manual", 1);
+    for (int size : { 32, 64, 128 })
+        monitorBuffer.addItem("Monitor buffer: " + juce::String(size) + " samples", size);
+    auto& prefs = engine.getTracktion().getPropertyStorage().getPropertiesFile();
+    prefs.getFile().getSiblingFile("Loopback.txt").readLines(loopbackResults);
+    monitorBuffer.setSelectedId(juce::jmax(1, prefs.getIntValue(MonitorBuffer::setting, MonitorBuffer::defaultSize)), juce::dontSendNotification);
+    monitorBuffer.setTooltip("Temporarily lower the buffer for monitored audio inputs while stopped. "
+                             "Try 64 or 128 if audio crackles. Manual keeps the device setting.");
+    monitorBuffer.onChange = [this]
+    {
+        const int id = monitorBuffer.getSelectedId();
+        engine.getTracktion().getPropertyStorage().getPropertiesFile().setValue(MonitorBuffer::setting, id == 1 ? 0 : id);
+    };
+    addAndMakeVisible(monitorBuffer);
+    latency.setFont(Theme::font(12.0f));
+    latency.setColour(juce::Label::textColourId, Theme::text);
+    latency.setTooltip("Loopback is a saved measurement for this device, rate and buffer. Otherwise Device I/O is the driver estimate. Graph is the mix processing delay. "
+                       "Lookahead, pitch and noise reduction effects can add delay.");
+    addAndMakeVisible(latency);
 
     closeButton.onClick = [this]
     {
@@ -48,9 +69,18 @@ void AudioSettingsDialog::timerCallback()
     auto* device = engine.getDeviceManager().getCurrentAudioDevice();
     if (device == nullptr || device->getCurrentSampleRate() <= 0.0)
     {
+        latency.setText({}, juce::dontSendNotification);
         performance.setText({}, juce::dontSendNotification);
         return;
     }
+
+    auto* context = engine.getEdit() ? engine.getEdit()->getCurrentPlaybackContext() : nullptr;
+    const auto ms = 1000.0 / device->getCurrentSampleRate();
+    const auto measured = MonitorBuffer::loopbackMs(loopbackResults, engine.getDeviceManager().getAudioDeviceSetup());
+    const auto io = measured > 0 ? "Loopback " + juce::String(measured, 2)
+                                : "Device I/O " + juce::String(ms * (device->getInputLatencyInSamples() + device->getOutputLatencyInSamples()), 1);
+    latency.setText(io + " ms  ·  Graph " + (context ? juce::String(ms * context->getLatencySamples(), 1) + " ms" : "unavailable"),
+                    juce::dontSendNotification);
 
     const auto stats = engine.getTracktion().getDeviceManager().getCPUStatistics();
     const auto deadline = 1000.0 * device->getCurrentBufferSizeSamples() / device->getCurrentSampleRate();
@@ -86,7 +116,7 @@ void AudioSettingsDialog::rebuildPairs()
     }
 
     const int rows = juce::jmax(1, (pairs.size() + kPairColumns - 1) / kPairColumns);
-    setSize(560, 10 + kSelectorHeight + 10 + 24 + rows * kPairRowHeight + 20 + 30 + 10);
+    setSize(560, 10 + kSelectorHeight + 10 + 24 + rows * kPairRowHeight + 20 + 34 + 30 + 10);
     resized();
 }
 
@@ -108,6 +138,9 @@ void AudioSettingsDialog::resized()
     auto footer = r.removeFromBottom(30);
     closeButton.setBounds(footer.removeFromRight(80));
     performance.setBounds(footer);
+    auto monitoring = r.removeFromBottom(34).reduced(0, 4);
+    monitorBuffer.setBounds(monitoring.removeFromLeft(230));
+    latency.setBounds(monitoring);
     r.removeFromBottom(20);
 
     selector->setBounds(r.removeFromTop(kSelectorHeight));

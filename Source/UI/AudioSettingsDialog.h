@@ -22,7 +22,9 @@ private:
 
     AudioEngine& engine;
     std::unique_ptr<juce::AudioDeviceSelectorComponent> selector;
-    juce::Label pairsTitle, performance;
+    juce::Label pairsTitle, performance, latency;
+    juce::ComboBox monitorBuffer;
+    juce::StringArray loopbackResults;
     juce::OwnedArray<juce::ToggleButton> pairs;
     juce::TextButton closeButton { "Close" };
 

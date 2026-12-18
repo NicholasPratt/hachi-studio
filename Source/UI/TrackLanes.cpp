@@ -1048,7 +1048,36 @@ void TrackLanes::showClipMenu(juce::int64 clipId, int track, juce::int64 positio
         menu.addSubMenu("Choose take", takes);
     }
     if (!c->midi && !several)
+    {
         addTakeHistory(menu, track, dragDownSample);
+        juce::PopupMenu modes;
+        const te::TimeRange range(engine.toTime(c->start), engine.toTime(c->end()));
+        for (bool poly : { false, true })
+        {
+            juce::PopupMenu destinations;
+            for (int t = 0; t < kNumTracks; ++t)
+            {
+                if (t == track || !project.canPlaceChord(t, range))
+                    continue;
+                const auto label = juce::String(t + 1) + "  " + engine.getTrack(t).name
+                                 + (engine.isTrackMidi(t) ? "" : " (convert to MIDI)");
+                destinations.addItem(label, [safe = juce::Component::SafePointer<TrackLanes>(this), clipId, t, poly]
+                {
+                    if (!safe) return;
+                    juce::String error;
+                    auto* result = safe->project.transcribe(clipId, t, poly, error);
+                    if (result && safe)
+                        safe->selectDroppedClip(result, t);
+                    else if (error.isNotEmpty())
+                        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Audio to MIDI", error);
+                });
+            }
+            if (destinations.getNumItems() == 0)
+                destinations.addItem(1, "No free destination", false);
+            modes.addSubMenu(poly ? "Poly (experimental)" : "Mono", destinations);
+        }
+        menu.addSubMenu("Audio to MIDI", modes, engine.getState() != AudioEngine::State::Recording);
+    }
     if (c->midi && !several)
     {
         menu.addItem(7, dynamic_cast<DrumSampler*>(engine.getInstrument(track)) != nullptr ? "Edit Drums..." : "Edit Notes...");

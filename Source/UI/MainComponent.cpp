@@ -300,6 +300,24 @@ void MainComponent::savePanelHeights()
 //==============================================================================
 void MainComponent::timerCallback()
 {
+    const bool canChangeBuffer = !Busy::isBusy() && engine.getState() == AudioEngine::State::Stopped
+        && engine.getLoopRecord() == AudioEngine::LoopRecord::Off && !project.getEdit().isRendering();
+    if (canChangeBuffer)
+        monitorBuffer.update(engine);
+    if (monitorBuffer.offerFallback(engine, canChangeBuffer && !isCurrentlyBlockedByAnotherModalComponent()))
+    {
+        juce::AlertWindow::showAsync(juce::MessageBoxOptions()
+            .withIconType(juce::MessageBoxIconType::WarningIcon)
+            .withTitle("Audio dropout while monitoring")
+            .withMessage("The driver reported an interruption at 32 samples. Use 64 samples for live monitoring to give effects more processing time?")
+            .withButton("Use 64 samples", 1).withButton("Keep 32", 0).withAssociatedComponent(this),
+            [safe = juce::Component::SafePointer<MainComponent>(this)](int result)
+            {
+                if (safe && result == 1)
+                    safe->engine.getTracktion().getPropertyStorage().getPropertiesFile().setValue(MonitorBuffer::setting, 64);
+            });
+    }
+
     for (int t = 0; t < kNumTracks; ++t)
     {
         auto& p = engine.getTrack(t);
